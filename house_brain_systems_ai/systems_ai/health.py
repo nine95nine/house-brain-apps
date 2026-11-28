@@ -116,9 +116,10 @@ def digest(runtime, now):
                 top += ': ' + beacon.label(app)
         parts.append(f"{len(open_)} open" + (f" (top: {top})" if open_ else ''))
         # 0.3.4 (W26-C6): a stalled investigation asks for a re-plan or your answer on the line Maintenance relays.
+        # 0.3.26 (option b): 37 characters shorter, so the App list has room ("stalled" = no new evidence).
         stalled = ((status.get('investigations') or {}).get('counts') or {}).get('STALLED')
         if isinstance(stalled, int) and stalled > 0:
-            parts.append(f"{stalled} case(s) stalled, no new evidence: re-plan or your answer needed")
+            parts.append(f"{stalled} stalled: re-plan or answer")
         db = view.get('db_mib')
         if isinstance(db, (int, float)):
             parts.append(f"database {db / 1024:.1f} GB")

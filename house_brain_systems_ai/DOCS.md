@@ -1,5 +1,13 @@
 # House Brain Systems AI
 
+Version 0.3.26 (shadow). 0.3.26 gives the `apps:` list on the family line (`sensor.house_brain_family_status`) room, so a not-OK App is named even on a busy line (owner pop-up 2026-11-23 "All: a2+b+c+fit"; record `docs/validation/SYSTEMS_AI_0_3_26_LINE_ROOM_DESIGN_REVIEW_2026-11-23.md`):
+- Every not-OK App comes first (newest first), then Apps whose version changed in the last 72 h.
+- A not-OK App reads `<name> <word>` without its version (`House Health stopped`), unless its version changed in the last 72 h (`Cooling 0.3.1 unreachable`).
+- `+N more` is always shown when a not-OK App is folded. It is left off only when every folded entry is an OK version entry and leaving it off keeps every not-OK App on the line. A version not on the line reads as Unknown, never as failed.
+- The stalled part is shorter: `3 stalled: re-plan or answer` (was `3 case(s) stalled, no new evidence: re-plan or your answer needed`; "stalled" means no new evidence). Every other part of the line keeps its words and order.
+- Known limit: with a long top reason and a just-updated broken App, the third not-OK App can fold, behind a visible `+1 more`.
+No new route, field, schema or entity.
+
 Version 0.3.25 (shadow). 0.3.25 watches the **Dashboard Steward** (installed 2026-11-22), which it did not see at all before:
 - It is in the App family and is read like Water AI: `house_brain_app_health.v1` at `/health` on its ingress port.
 - Without a local model, the Steward's own block is DEGRADED with exactly `AI_DEGRADED`. The owner has not set up a model yet, so that one reason set is an **INFO** problem and reads `OK` on the family line (`apps:`). Any other reason, an extra reason, or a failed, stale, invalid or unreachable block keeps the normal warning or error.

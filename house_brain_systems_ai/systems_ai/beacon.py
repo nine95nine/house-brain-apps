@@ -23,6 +23,11 @@ store and renders a bounded fragment for the digest text:
   problem, severity or proposal); a not-OK entry adds " since HH:MMZ" (UTC; " since MM-DD" after 24 h) when that
   costs no entry.
 
+* 0.3.26 (#942 7087428548 Q1, owner pop-up "All: a2+b+c+fit"; record SYSTEMS_AI_0_3_26_LINE_ROOM_DESIGN_REVIEW):
+  every not-OK App comes before the version news (a2); a not-OK App reads "<name> <word>" without its version
+  unless its version moved within 72 h (c, R3-1); "+N more" is left off only when the entries it would count are
+  all OK version entries and leaving it off keeps every not-OK App on the line (fit rule, R3-2).
+
 Read only: no new route, field, schema or entity. The rows are not exported as such; only the fragment text is.
 """
 import math
@@ -148,18 +153,23 @@ def _at(value, now):
     return min(float(value), now) if isinstance(value, (int, float)) and math.isfinite(value) else None
 
 
+def fresh(r, now):
+    """The version moved within the 72 h window."""
+    v_at = _at(r.get('version_at'), now)
+    return v_at is not None and now - v_at <= VERSION_WINDOW_S
+
+
 def entries(rows, now):
-    """Rows to show, best first: a version changed within 72 h (newest first, any status), then not OK now
-    (newest change first). An App whose status changed and is OK again is not listed (0.3.22)."""
+    """Rows to show, best first. 0.3.26: every App not OK now (newest change first), then a version changed within
+    72 h (newest first). An App whose status changed and is OK again is not listed (0.3.22)."""
     out = []
     for name, r in (rows or {}).items():
         if not isinstance(r, dict):
             continue
-        v_at = _at(r.get('version_at'), now)
-        if v_at is not None and now - v_at <= VERSION_WINDOW_S:
-            out.append((0, -v_at, name, r))
-        elif r.get('status') != 'OK':
-            out.append((1, -(_at(r.get('changed_at'), now) or 0), name, r))
+        if r.get('status') != 'OK':
+            out.append((0, -(_at(r.get('changed_at'), now) or 0), name, r))
+        elif fresh(r, now):
+            out.append((1, -(_at(r.get('version_at'), now) or 0), name, r))
     return [(name, r) for _, _, name, r in sorted(out, key=lambda e: e[:3])]
 
 
@@ -172,13 +182,17 @@ def since(r, now):
     return time.strftime(' since %H:%MZ' if now - at < SINCE_DAY_S else ' since %m-%d', t)
 
 
-def text(name, r, now=None):
+def text(name, r, now=None, with_version=True):
+    """0.3.26: with_version=False gives the compact not-OK form "<name> <word>" (the caller passes it only for a
+    not-OK App whose version did not move within 72 h)."""
     v = version(r.get('version'))
     run = version(r.get('running'))
-    word = f"{label(name)} {v or '?'}"
-    if run and v and run != v:
-        word += f" (running {run})"
     status = r.get('status')
+    word = label(name)
+    if with_version or status == 'OK':
+        word += f" {v or '?'}"
+        if run and v and run != v:
+            word += f" (running {run})"
     if status != 'OK':
         word += ' ' + (status.lower() if status in STATUS_WORDS else 'unknown')
         if now is not None:
@@ -186,13 +200,20 @@ def text(name, r, now=None):
     return word
 
 
-def _fit(shown, room):
-    """(line, entries kept): whole entries, then "+N more"; ('', -1) when not even that fits."""
+def _fit(shown, room, must=0):
+    """(line, entries kept): whole entries, then "+N more"; ('', -1) when not even that fits.
+
+    0.3.26 (fit rule, R3-2): the first `must` entries are the not-OK Apps. Only when all of them fit but not the
+    counter after them, and every entry left out is a version entry, the counter is left off."""
     for keep in range(len(shown), -1, -1):
         parts = shown[:keep] + ([f"+{len(shown) - keep} more"] if keep < len(shown) else [])
         line = PREFIX + ', '.join(parts)
         if len(line) <= room:
             return line, keep
+        if 0 < must == keep < len(shown):
+            line = PREFIX + ', '.join(shown[:keep])
+            if len(line) <= room:
+                return line, keep
     return '', -1
 
 
@@ -202,6 +223,8 @@ def fragment(rows, now, room):
     due = entries(rows, now)
     if not due or room <= 0:
         return ''
-    plain, kept = _fit([text(n, r) for n, r in due], room)
-    timed, kept_timed = _fit([text(n, r, now) for n, r in due], room)
+    must = sum(1 for _, r in due if r.get('status') != 'OK')
+    full = [fresh(r, now) for _, r in due]                   # 0.3.26 (R3-1): a just-updated broken App keeps its version
+    plain, kept = _fit([text(n, r, None, f) for (n, r), f in zip(due, full)], room, must)
+    timed, kept_timed = _fit([text(n, r, now, f) for (n, r), f in zip(due, full)], room, must)
     return timed if kept_timed >= kept and kept_timed >= 0 else plain
