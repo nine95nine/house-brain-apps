@@ -58,6 +58,10 @@ REVIEW_S = 3600            # one ledger review an hour: never faster than the ev
 KNOWN_FACTS = 64           # fact digests kept per live investigation
 LEDGER_KEEP = 6            # ledger entries and answer fingerprints kept per investigation
 STALLED_REASON = 'CASE_STALLED_NO_PROGRESS'
+# 0.3.28 (P-FW-CASE, owner pop-up "Same release 0.3.28"): a case made only of owner-accepted INFO rows is not
+# investigated; a live item is set aside with this outcome (no new status value) and restarts at once when any open
+# row of the case is no longer accepted. The case itself stays open: nothing is called fixed.
+PAUSED_OUTCOME = 'ACCEPTED_BY_OWNER'
 SATISFIED_KINDS = ('PLAYBOOK', 'SIMILAR_CASE')
 
 
@@ -96,9 +100,10 @@ class Investigations:
             self.state['items'] = {k: v for k, v in self.state['items'].items() if v.get('closed_at') is None}
             self.state['rule'] = 2
 
-    def update(self, cases, incidents, now, held=False, matched=None):
+    def update(self, cases, incidents, now, held=False, matched=None, open_keys=None, accepted_keys=frozenset()):
         """cases: the Cases state dict {id: case}; incidents: the Incidents list; matched: playbooks.match() this
-        cycle (0.3.3). Frozen while held."""
+        cycle (0.3.3). Frozen while held. open_keys / accepted_keys (0.3.28): the keys of the open problems and of
+        those that are owner-accepted INFO rows (incidents.accepted_info); without open_keys nothing is paused."""
         items = self.state['items']
         if held:
             return {**self.report(now), 'held': True}
@@ -106,14 +111,26 @@ class Investigations:
         for case in cases.values():
             iid = 'inv-' + case['id']
             item = items.get(iid)
+            live = set(case['problems']) & set(open_keys or ())
+            if live and live <= set(accepted_keys):
+                if item is not None and item['status'] not in ('CLOSED', 'EXPIRED'):
+                    item.update(status='CLOSED', closed_at=now, outcome=PAUSED_OUTCOME)
+                continue
+            previous = None
+            if item is not None and item.get('outcome') == PAUSED_OUTCOME and case['status'] in ACTIVE:
+                # No longer all accepted: a fresh item starts now; the set-aside one is kept inside it (one level).
+                previous = {k: item.get(k) for k in ('opened_at', 'closed_at', 'status', 'outcome', 'answer')}
+                item = None
             if item is None:
-                if not should_open(case, now):
+                if previous is None and not should_open(case, now):
                     continue
                 item = items[iid] = {
                     'id': iid, 'case': case['id'], 'opened_at': now, 'expires_at': now + EXPIRE_S,
                     'question': question(case), 'permission': 'READ_RESEARCH_ONLY', 'execution_authority': False,
                     'tier': 'T0', 'budget': {'outside_requests': 0, 'model_calls': 0, 'used': 0},
                     'status': 'WORKING', 'answer': None, 'outcome': None, 'closed_at': None}
+                if previous is not None:
+                    item['previous'] = previous
             if item['status'] in ('CLOSED', 'EXPIRED'):
                 continue
             if case['status'] not in LIVE:

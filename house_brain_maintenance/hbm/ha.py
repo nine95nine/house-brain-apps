@@ -273,6 +273,7 @@ RE_SIBLING_HOST = re.compile(r"^[0-9a-f]{8}-house-brain-systems-ai$")
 SYSTEMS_AI_PATHS = ("/digest", "/proposals")
 SYSTEMS_AI_MAX_BYTES = 16384
 FAMILY_ENTITY = "sensor.house_brain_family_status"
+CAUSE_ENTITY = "sensor.house_brain_family_cause"     # 0.9.65 family cause code (Q5-B): state only, no attributes
 SIBLING_URL = "http://{host}:{port}{path}"     # the internal Supervisor network (tests point it at the mimic)
 RE_SECRET_OPTION = re.compile(r"(?:key|token|password|secret|pass)$", re.I)
 
@@ -438,6 +439,7 @@ _STATIC_ALLOW: tuple[tuple[str, str], ...] = (
     ("POST", r"/core/api/services/notify/mobile_app_[a-z0-9_]{1,80}"),
     ("POST", r"/core/api/states/" + re.escape(STATUS_ENTITY)),
     ("POST", r"/core/api/states/" + re.escape(FAMILY_ENTITY)),        # 0.9.30: Systems AI digest, relayed
+    ("POST", r"/core/api/states/" + re.escape(CAUSE_ENTITY)),         # 0.9.65 family cause code (Q5-B)
     # Recovery Report (0.3.0), read-only except its own persistent notification:
     ("GET", r"/core/logs"),
     ("GET", r"/core/logs/boots/-1"),
@@ -1263,6 +1265,15 @@ class HomeAssistant:
         try:
             self._call("POST", f"/core/api/states/{FAMILY_ENTITY}",
                        body={"state": state[:255], "attributes": attributes}, timeout=15)
+        except (net.NetError, HAError, ForbiddenCall):
+            pass  # visibility only
+
+    def publish_cause(self, state: str) -> None:
+        """Family cause code (Q5-B): the closed cause state beside the family word; no attributes, so the
+        recorder history carries the "why" (docs/validation/FAMILY_CAUSE_CODE_BUILD_R3_2026-11-23.md)."""
+        try:
+            self._call("POST", f"/core/api/states/{CAUSE_ENTITY}", body={"state": state[:255], "attributes": {}},
+                       timeout=15)
         except (net.NetError, HAError, ForbiddenCall):
             pass  # visibility only
 

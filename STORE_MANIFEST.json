@@ -32,9 +32,9 @@
     },
     "house_brain_engineering_inspector": {
       "files": 20,
-      "source_commit": "3f6ebd78a24e8f3b6b5f9c47f5e90c306cf12af2",
-      "source_manifest_sha256": "9396bffb0c28e3e4543d9f8a63bdf7a1a93bd9dd13ed3e543e04409c945b1a6a",
-      "version": "0.2.30"
+      "source_commit": "42ee428e42c5b935a1eb6754c3c75f8171aaf8c6",
+      "source_manifest_sha256": "900406056eade1ec389da0d20c82f21f6b7e3523e4739b1f2222d15381f7a33a",
+      "version": "0.2.32"
     },
     "house_brain_engineering_observer": {
       "files": 13,
@@ -49,10 +49,10 @@
       "version": "0.1.1"
     },
     "house_brain_maintenance": {
-      "files": 79,
-      "source_commit": "964aaafb3b74c47cb6741e61e61372bad0653ed8",
-      "source_manifest_sha256": "48dd5be67db7fe5150138e5b0e5410c90e2139b6d6491f326bf0751c8074b667",
-      "version": "0.9.64"
+      "files": 80,
+      "source_commit": "42ee428e42c5b935a1eb6754c3c75f8171aaf8c6",
+      "source_manifest_sha256": "fef477bb5633666b630b0f2491505f10363bc84dd5b6d80cb3cd870389126b87",
+      "version": "0.9.65"
     },
     "house_brain_maintenance_inventory_scout": {
       "files": 7,
@@ -68,9 +68,9 @@
     },
     "house_brain_systems_ai": {
       "files": 44,
-      "source_commit": "a30ae5ca6cd2b40b52d5a065b5bbaea2a57bbc46",
-      "source_manifest_sha256": "622b4420ec1dbf55d576fa9ca92ae13d7a62205c097d09a786a1ce462d85d0c4",
-      "version": "0.3.26"
+      "source_commit": "42ee428e42c5b935a1eb6754c3c75f8171aaf8c6",
+      "source_manifest_sha256": "e1775f6478412a8c6782bd32cb3d3f3e4ea4652de9ed88389877682f6cb84e13",
+      "version": "0.3.28"
     },
     "house_brain_tang": {
       "files": 12,
@@ -86,9 +86,11 @@
     }
   },
   "released_apps": [
-    "house_brain_pool_ai"
+    "house_brain_engineering_inspector",
+    "house_brain_maintenance",
+    "house_brain_systems_ai"
   ],
   "schema_version": "house_brain_apps_store_manifest.v1",
-  "source_commit": "3d67afb5a8138045012154290ff318f935f877f3",
+  "source_commit": "42ee428e42c5b935a1eb6754c3c75f8171aaf8c6",
   "source_repository": "private engineering repository"
 }

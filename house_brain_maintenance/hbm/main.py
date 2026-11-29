@@ -423,7 +423,7 @@ class Service:
         self.scout_run_timeout = scout_run_timeout
         self.poll = poll
         self.engine: Engine | None = None
-        self.family_last: tuple | None = None           # 0.9.30: (state, when) of the last family sensor publish
+        self.family_last: tuple | None = None           # 0.9.30: ((word, cause), when) of the last family publish
         self.updater: Updater | None = None
         self.system: SystemUpdater | None = None
         self.entities: EntityUpdater | None = None         # 0.7.0: HACS and device firmware
@@ -1374,10 +1374,12 @@ class Service:
         if fam is None:
             return                                      # Systems AI not installed: no family sensor
         state, attrs = SA.family_state(fam[0])
+        cause = SA.cause_state(fam[0])                  # 0.9.65 (Q5-B): the cause first, then the word, keyed on both
         now = time.time()
-        if SA.due(self.family_last, state, now):
+        if SA.due(self.family_last, (state, cause), now):
+            self.ha.publish_cause(cause)
             self.ha.publish_family(state, attrs)
-            self.family_last = (state, now)
+            self.family_last = ((state, cause), now)
 
     def _skipped_attrs(self) -> dict:
         """0.9.15: installed-App rows the last list read skipped, by reason ({} when none)."""

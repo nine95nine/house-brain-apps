@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.65
+
+**Family cause sensor** (family cause code, prompt Q5-B; owner pop-up "Family cause code" → "Build (Recommended)",
+2026-11-23; design `docs/validation/FAMILY_CAUSE_CODE_DESIGN_REVIEW_2026-11-23.md`, R3 on the build
+`docs/validation/FAMILY_CAUSE_CODE_BUILD_R3_2026-11-23.md`). Contains 0.9.64 (slice S2) unchanged otherwise. No new option.
+
+- **New sensor `sensor.house_brain_family_cause`** beside `sensor.house_brain_family_status`: the reason for the family
+  word as a state only (no attributes), so the recorder history keeps the "why": `OK`, `UNKNOWN`, a Systems AI reason
+  code (`DISK_FREE_LOW`) or a code with its App (`APP_HEALTH_FAILED:house_health_ai`). Only codes and App names on the
+  closed list `hbm/family_cause_codes.v1.json` (byte-equal to `contracts/house_brain_family_cause_codes.v1.json`,
+  39 codes, 15 App parts) are kept; anything else, a missing field (Systems AI before 0.3.27), an unreadable list, or a
+  cause that contradicts the word is written as `UNKNOWN`. Never a false `OK`.
+- The cause is written first, then the word; a change of either publishes both (the 01:31Z case: a new cause under an
+  unchanged word). Otherwise at most every 30 minutes, as before.
+- **Every family App keeps its line** (lane review L4, pre-existing): the family sensor's per-App lines were cut at
+  12 while the family has 15 Apps, so Tang and Water AI were dropped; the cap is now 16, pinned by
+  `tests/test_house_brain_family_cause_codes.py` against Systems AI's App list.
+- One new guarded call: `POST /core/api/states/sensor.house_brain_family_cause` (that entity only).
+- $0: no new network host, no new option. `CONTROL_AUTHORITY=NONE`.
 ## 0.9.64
 
 **Decide in one sitting: the Maintenance page first, one noon push** (deep-dive review R1, slice S2; owner pop-ups

@@ -6,6 +6,10 @@ Systems AI is the read-only overseer: it has no hands. This App reads its two in
 * relays ``/digest`` into the one family status sensor ``sensor.house_brain_family_status`` for Companion (state =
   the family word, attributes = the line and one short line per App), at most every 30 minutes unless the word
   changes, so the recorder gains about 50 rows a day;
+* (0.9.65, family cause code Q5-B) relays the digest's optional ``cause`` into ``sensor.house_brain_family_cause``: state
+  only, ``OK``, ``UNKNOWN``, ``<code>`` or ``<code>:<app>`` from the embedded closed list
+  (``family_cause_codes.v1.json`` = ``contracts/house_brain_family_cause_codes.v1.json``); anything else, a missing
+  field, or a cause that contradicts the word reads ``UNKNOWN``. Published with the word, keyed on both;
 * shows each ``/proposals`` row under "Needs your decision" as a normal problem with this App's existing Fix
   button. Nothing runs without the owner's tap, and ``fix_target`` checks the target again then (never this App,
   the Scout or a manual-start App).
@@ -16,7 +20,9 @@ outside the House Brain App names, expired rows and an unhealthy source are drop
 """
 from __future__ import annotations
 
+import json
 import re
+from pathlib import Path
 
 from . import issues as I
 
@@ -29,12 +35,30 @@ RE_REASON = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
 RE_ID = re.compile(r"^[A-Za-z0-9_:.\-]{1,160}$")
 RE_UNSAFE = re.compile(r"[^\w .,:;()%/+\-–…'°]")
 MAX_PROPOSALS = 10
-MAX_APP_LINES = 12
+MAX_APP_LINES = 16          # 0.9.65 (lane review L4): the family has 15 Apps; 12 dropped Tang and Water AI
 TEXT_CHARS = 255
 LINE_CHARS = 80
 FAMILY_EVERY = 1800
 SOURCE = "systems_ai"
 UNREACHABLE_TEXT = "House Brain systems UNKNOWN: Systems AI is not reachable."
+CAUSE_FILE = Path(__file__).with_name("family_cause_codes.v1.json")
+CAUSE_SCHEMA = "house_brain_family_cause_codes.v1"
+RE_CAUSE = re.compile(r"^([A-Z][A-Z0-9_]{1,63})(?::([a-z0-9_]{1,48}))?$")
+
+
+def _load_causes(path: Path = CAUSE_FILE) -> tuple[frozenset, frozenset]:
+    """(codes, apps) of the embedded cause list; unreadable = empty, so every cause reads UNKNOWN (fail closed)."""
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if doc.get("schema_version") != CAUSE_SCHEMA:
+            return frozenset(), frozenset()
+        return (frozenset(c for c in doc["codes"] if isinstance(c, str)),
+                frozenset(a for a in doc["apps"] if isinstance(a, str)))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return frozenset(), frozenset()
+
+
+CAUSE_CODES, CAUSE_APPS = _load_causes()
 
 
 def _clean(text, limit: int) -> str:
@@ -53,7 +77,21 @@ def project_digest(doc) -> dict | None:
     apps = doc.get("apps") if isinstance(doc.get("apps"), dict) else {}
     lines = {_clean(k, 40): _clean(v, LINE_CHARS) for k, v in sorted(apps.items())[:MAX_APP_LINES]
              if isinstance(k, str) and isinstance(v, str)}
-    return {"state": doc["state"], "text": _clean(doc["text"], TEXT_CHARS), "apps": lines, "at": int(doc["at"])}
+    return {"state": doc["state"], "text": _clean(doc["text"], TEXT_CHARS), "apps": lines, "at": int(doc["at"]),
+            "cause": project_cause(doc.get("cause"), doc["state"])}
+
+
+def project_cause(value, word: str) -> str:
+    """The cause kept only when it is on the closed list and agrees with the word (an OK word has the cause OK and
+    a non-OK word never has it); anything else, a missing field included, is UNKNOWN. Unknown never reads OK."""
+    if not isinstance(value, str) or (value == "OK") != (word == "OK"):
+        return "UNKNOWN"
+    if value in ("OK", "UNKNOWN"):
+        return value
+    m = RE_CAUSE.fullmatch(value)
+    if not m or m.group(1) not in CAUSE_CODES or (m.group(2) is not None and m.group(2) not in CAUSE_APPS):
+        return "UNKNOWN"
+    return value
 
 
 def project_proposals(doc, now: float) -> list[dict] | None:
@@ -105,6 +143,12 @@ def family_state(digest: dict | None) -> tuple[str, dict]:
                              "source": "systems_ai"}
 
 
-def due(last: tuple | None, state: str, now: float) -> bool:
-    """Publish when the family word changes, else at most every FAMILY_EVERY seconds (about 48 rows a day)."""
+def cause_state(digest: dict | None) -> str:
+    """The family cause sensor's state (Q5-B); no usable digest = UNKNOWN."""
+    return "UNKNOWN" if digest is None else digest.get("cause", "UNKNOWN")
+
+
+def due(last: tuple | None, state, now: float) -> bool:
+    """Publish when the family word or its cause changes (``state`` = (word, cause) since Q5-B), else at most every
+    FAMILY_EVERY seconds (about 48 rows a day)."""
     return last is None or last[0] != state or now - last[1] >= FAMILY_EVERY

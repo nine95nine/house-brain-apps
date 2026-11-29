@@ -374,6 +374,13 @@ Only when the store House Brain Systems AI App is installed; nothing to set up.
   `DEGRADED`, `FAILED` or `UNKNOWN`) as its state, the line and one short line per App as attributes. It writes when
   the word changes, otherwise at most every 30 minutes (about 50 recorder rows a day). Systems AI stopped or not
   answering: `UNKNOWN`, never `OK`.
+- **Family cause sensor** (from 0.9.65; family cause code, Q5-B). Beside the word, the sensor `sensor.house_brain_family_cause`
+  says why, as a state only (no attributes), so its 24-hour history keeps the cause: `OK`, `UNKNOWN`, a Systems AI
+  reason code such as `DISK_FREE_LOW`, or a code with its App such as `APP_HEALTH_FAILED:house_health_ai`. Only
+  codes and App names in the closed list `contracts/house_brain_family_cause_codes.v1.json` (embedded in the App)
+  are kept; anything else, a Systems AI version that does not send a cause yet, or a cause that contradicts the
+  word (an `OK` cause with a non-OK word, or the reverse) is written as `UNKNOWN`. The cause is written first, then
+  the word, and a change of either one publishes both.
 - **Suggestions in "Needs your decision".** It reads `/proposals` the same way. Each suggestion (only *restart* or
   *start* of a House Brain App) becomes a normal problem with the Fix button, so nothing runs until you tap and
   approve. Never offered: an App this App already reports (one problem, one owner), a manual-start App, this App,

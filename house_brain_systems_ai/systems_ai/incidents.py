@@ -53,6 +53,14 @@ def flap_change(history):
     return sum(w for w, c in zip(weights, changes) if c) / sum(weights)
 
 
+def accepted_info(p):
+    """0.3.28 (P-L2, owner pop-up "Quiet but counted"): an owner-accepted row (runtime.ACCEPTED_HEALTH_REASONS) that
+    is still INFO. Both conditions: a row that lost its acceptance, worsened, or comes from an older version without
+    the key counts as usual (docs/validation/FAMILY_WORD_WATCH_DESIGN_REVIEW_2026-11-28.md F5, F6). One rule for the
+    family word (health.word_problems) and the investigation pause (Investigations.update)."""
+    return isinstance(p, dict) and p.get('accepted') is True and p.get('severity') == 'INFO'
+
+
 class Incidents:
     def __init__(self, store):
         self.store = store

@@ -25,7 +25,7 @@ from . import beacon
 from .archive import Archive
 from .cases import Cases
 from .findings import Findings
-from .incidents import Incidents
+from .incidents import Incidents, accepted_info
 from .investigations import Investigations
 from .learn import trend, days_until, freeze, score, hourly
 from .logs import LogLearner
@@ -58,6 +58,7 @@ HEALTH_PUBLISHERS = frozenset({'house_brain_energy_ai', 'house_brain_cooling_ai'
 # its own contract (owner: no model yet), so that one reason set reads as INFO for that one App; any other reason, or
 # that reason together with another, keeps the normal WARNING/ERROR. A fixed table: changing it is a reviewed release.
 ACCEPTED_HEALTH_REASONS = {'house_brain_dashboard_steward': frozenset({'AI_DEGRADED'})}
+ACCEPTED_UNUSED_S = 7 * 86400     # 0.3.28 (P-FW-UNUSED): an acceptance not seen this long is listed for review
 # 0.3.11: the Tang key server (installed 2026-11-08, boot on) has no ingress; its /health is on internal port 8099,
 # reachable only from the Supervisor network. Apps with ingress keep using their ingress port.
 FIXED_HEALTH_PORTS = {'house_brain_tang': 8099}
@@ -622,6 +623,29 @@ class Runtime:
         return {'KILL:AI_ACCESS_STOPPED': {'severity': 'CRITICAL', 'reason': 'AI_ACCESS_STOPPED_ALL_AI_HELD',
                                            'subject': slug, 'owner': 'systems_ai', 'proposal': ('start_app', slug)}}
 
+    def _accepted_seen(self, open_problems, now):
+        """0.3.28 (P-FW-UNUSED): when each App's owner-accepted reason was last seen, and when this version first ran."""
+        seen = self.store.get('accepted:last_seen', {})
+        for p in open_problems:
+            # Seen means observed in this cycle; a row kept open only until it closes does not count.
+            name = beacon.name_of(p.get('subject')) if accepted_info(p) and p.get('last_seen') == now else None
+            if name in ACCEPTED_HEALTH_REASONS:
+                seen[name] = now
+        self.store.put('accepted:last_seen', seen)
+        if self.store.get('accepted:since') is None:
+            self.store.put('accepted:since', now)
+
+    def accepted_unused(self, now):
+        """0.3.28 (P-FW-UNUSED): ACCEPTED_HEALTH_REASONS entries not seen for 7 days, counted from their last sighting
+        or from this version's first cycle. Report only: nothing reads it to act; the table changes only by a
+        reviewed release (docs/DO_NOT_REGRESS.md)."""
+        since = self.store.get('accepted:since')
+        if not isinstance(since, (int, float)):
+            return []
+        seen = self.store.get('accepted:last_seen', {})
+        return sorted(name for name in ACCEPTED_HEALTH_REASONS
+                      if now - max(since, seen.get(name) or since) > ACCEPTED_UNUSED_S)
+
     def finish(self, now):
         held = self.hold is not None
         problems = {} if held else {**getattr(self, 'problems_slow', {}), **getattr(self, 'problems_hourly', {}),
@@ -651,8 +675,13 @@ class Runtime:
         if not held:
             # 0.3.13 (A4): read-only specialist questions for live routed investigations; none while held.
             self.asker.step(self.investigations, self.cases.state['cases'], self.targets, self.client, now, held)
+        # 0.3.28 (P-FW-CASE): a case of owner-accepted INFO rows only is not investigated (the case stays open).
+        accepted_keys = frozenset(p['key'] for p in result['open'] if accepted_info(p))
         investigations = self.investigations.update(self.cases.state['cases'], self.incidents.state['incidents'], now,
-                                                    held, matched)
+                                                    held, matched, open_keys=frozenset(p['key'] for p in result['open']),
+                                                    accepted_keys=accepted_keys)
+        if not held:
+            self._accepted_seen(result['open'], now)
         forecasts = {}
         for name, threshold, rising in (('db_mib', None, True), ('disk_free_gb', DISK_FLOOR_GB, False),
                                         ('mem_free', LOW_FREE_MIB, False), ('mem_swap_pct', HIGH_SWAP_PCT, True)):
@@ -673,7 +702,8 @@ class Runtime:
             'world_changes': {**self.radar.report(now), 'last_read': self.radar_last},
             'findings': self.findings.report(now),               # 0.3.14: the page's "What the house read" only
             'error_budgets': self.incidents.slo_report(now), 'forecasts': forecasts,
-            'alert_noise': self.incidents.noise(now, SLOW_S),      # 0.3.21: how often a case was one read long
+            'alert_noise': {**self.incidents.noise(now, SLOW_S),   # 0.3.21: how often a case was one read long
+                            'accepted_unused': self.accepted_unused(now)},  # 0.3.28 (P-FW-UNUSED): report only
             'changes': self.incidents.state['changes'][-30:], 'proposals': self.proposals,
             'proposal_scorecard': self.store.get('proposal_scorecard', {}),
             'archive': {**self.archive.report(now), 'last_read': self.archive_last},

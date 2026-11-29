@@ -10,12 +10,14 @@ import re
 from . import __version__
 from . import beacon
 from .app_health import SCHEMA_VERSION, OVERDUE_CYCLES, MIN_STALE_S, validate
+from .incidents import accepted_info
 from .runtime import RESCUE_HOLDS, AI_ACCESS
 
 APP = 'house_brain_systems_ai'
 INTERVAL_S = 60
 ADDRESS_CAP_MB = 256
 DIGEST_SCHEMA = 'house_brain_systems_ai_digest.v1'
+RE_CAUSE_CODE = re.compile(r'^[A-Z][A-Z0-9_]{1,63}$')
 PROPOSALS_SCHEMA = 'house_brain_systems_ai_proposals.v1'
 DIGEST_CHARS = 255
 LINE_CHARS = 80
@@ -97,11 +99,14 @@ def digest(runtime, now):
     elif me['activity'] == 'HELD':
         state = 'HELD'
     else:
-        open_ = [p for p in status.get('open_problems') or [] if p.get('owner') != 'maintenance']
+        open_ = word_problems(status)
         state = 'PROBLEMS' if any(p['severity'] in ('ERROR', 'CRITICAL') for p in open_) else \
             'WATCH' if open_ else 'OK'
     parts = []
-    open_ = status.get('open_problems') or []
+    # 0.3.28 (P-L2, lane L10): the count and its top come from the same list as the word; Maintenance's own count
+    # stays in its own part below. Owner-accepted INFO rows leave the word but are counted on the line (F2).
+    open_ = word_problems(status)
+    accepted = accepted_problems(status)
     access = view.get('ai_access') or {}
     if state == 'HELD' and access.get('state') not in (None, 'started'):
         word = 'stopped' if access['state'] != 'UNREADABLE' else 'not readable or not installed'
@@ -115,6 +120,8 @@ def digest(runtime, now):
             if app:
                 top += ': ' + beacon.label(app)
         parts.append(f"{len(open_)} open" + (f" (top: {top})" if open_ else ''))
+        if accepted:
+            parts.append(f"{len(accepted)} accepted")
         # 0.3.4 (W26-C6): a stalled investigation asks for a re-plan or your answer on the line Maintenance relays.
         # 0.3.26 (option b): 37 characters shorter, so the App list has room ("stalled" = no new evidence).
         stalled = ((status.get('investigations') or {}).get('counts') or {}).get('STALLED')
@@ -147,7 +154,46 @@ def digest(runtime, now):
         apps[a.get('name')] = _fit(f"{name}: {str(word).lower()}" + (f" ({a['activity'].lower()})" if a.get('activity')
                                    and a.get('activity') != 'RUNNING' else ''), LINE_CHARS)
     return {'schema_version': DIGEST_SCHEMA, 'at': me['at'], 'state': state, 'text': text, 'apps': apps,
-            'physical_actions': False}
+            'cause': cause_of(state, me, status, runtime.hold), 'physical_actions': False}
+
+
+def word_problems(status):
+    """The open problems that set the family word: every one except those Maintenance owns (it reports them).
+    0.3.27 (lane review L3): the word and the cause both read this one list, so they cannot drift apart.
+    0.3.28 (P-L2): an owner-accepted INFO row does not hold the word either; the line counts it as "K accepted"."""
+    return [p for p in status.get('open_problems') or [] if p.get('owner') != 'maintenance' and not accepted_info(p)]
+
+
+def accepted_problems(status):
+    """0.3.28 (P-L2): the owner-accepted INFO rows word_problems() leaves out; shown as a count, never hidden."""
+    return [p for p in status.get('open_problems') or [] if p.get('owner') != 'maintenance' and accepted_info(p)]
+
+
+def cause_of(state, me, status, hold):
+    """0.3.27 (family cause code, Q5-B): one closed cause beside the word, never text. OK with an OK word; Systems
+    AI's own first health reason for DEGRADED/FAILED; the AI Access problem, else the hold reason, for HELD; the top
+    of word_problems() for WATCH/PROBLEMS, with its App for APP_* codes; else UNKNOWN. Maintenance keeps it only if
+    it is on contracts/house_brain_family_cause_codes.v1.json (docs/validation/FAMILY_CAUSE_CODE_BUILD_R3_2026-11-23.md)."""
+    if state == 'OK':
+        return 'OK'
+    if state in ('DEGRADED', 'FAILED'):
+        reasons = [r for r in me.get('reasons') or [] if isinstance(r, str) and RE_CAUSE_CODE.fullmatch(r)]
+        return reasons[0] if reasons else 'UNKNOWN'
+    open_ = word_problems(status)
+    if state == 'HELD':
+        access = [p['reason'] for p in open_ if str(p.get('reason')).startswith('AI_ACCESS_')]
+        code = access[0] if access else hold
+        return code if isinstance(code, str) and RE_CAUSE_CODE.fullmatch(code) else 'UNKNOWN'
+    if state not in ('WATCH', 'PROBLEMS') or not open_:
+        return 'UNKNOWN'
+    code = open_[0].get('reason')
+    if not isinstance(code, str) or not RE_CAUSE_CODE.fullmatch(code):
+        return 'UNKNOWN'
+    if code.startswith('APP_'):
+        name = beacon.name_of(open_[0].get('subject'))
+        if name:
+            return f"{code}:{name[len('house_brain_'):] if name in beacon.NAMES else 'other'}"
+    return code
 
 
 def proposals(runtime, now):
