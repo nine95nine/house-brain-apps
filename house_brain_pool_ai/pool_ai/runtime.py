@@ -137,7 +137,11 @@ class Runtime:
         self.inputs['salt'] = number(val(SALT['last_known']), 500, 10000) is not None
         self.inputs['pump'] = val(PUMP['switch']) in ('on', 'off')
         self.inputs['sense'] = number(val(PUMP['sense_w']), 0, 200000) is not None
-        return {'pump': val(PUMP['switch']) if val(PUMP['switch']) in ('on', 'off') else 'UNKNOWN',
+        # 0.1.2: the boxes held FC 0 and CYA 0 right now (a restart reset them). Page line only: the tests
+        # input above and health stay as they are (design A3).
+        boxes = {'fc': number(val(TESTS['fc']), *demand.FC_RANGE), 'cya': number(val(TESTS['cya']), *demand.CYA_RANGE)}
+        return {'test_boxes_reset': demand.zero_reset(boxes),
+                'pump': val(PUMP['switch']) if val(PUMP['switch']) in ('on', 'off') else 'UNKNOWN',
                 'spa_mode': val(GENERATION['spa']) if val(GENERATION['spa']) in ('on', 'off') else 'UNKNOWN',
                 'salt_last_known_ppm': number(val(SALT['last_known']), 500, 10000),
                 'on_peak': val(PUMP['on_peak']) if val(PUMP['on_peak']) in ('on', 'off') else 'UNKNOWN',
@@ -149,13 +153,19 @@ class Runtime:
         cut = now - WINDOW_S + 86400          # the first day of the window is only partly backfilled
         pts = lambda e: self.series.points(e, cut)
         rate, spa = pts(GENERATION['rate']), pts(GENERATION['spa'])
-        # Tests and pairs: recomputed inside the window, kept as recorded once older.
-        fresh = [t for t in demand.tests(pts(TESTS['logged']), pts(TESTS['fc']), pts(TESTS['cya']), pts(TESTS['ph']))
-                 if cut <= t['at'] <= now]
-        test_rows = merge(self.store.get('ledger:tests', []), fresh, 'at', cut, KEEP_TESTS)
+        # Tests and pairs: recomputed inside the window, kept as recorded once older. A 0 / 0 test (the boxes
+        # reset by a restart) is never learned from: a fresh one is dropped, a stored one is ignored on read
+        # and stays in the store (0.1.2). Both are counted.
+        dropped = []
+        fresh = [t for t in demand.tests(pts(TESTS['logged']), pts(TESTS['fc']), pts(TESTS['cya']), pts(TESTS['ph']),
+                                         dropped) if cut <= t['at'] <= now]
+        dropped = [t for t in dropped if cut <= t['at'] <= now]
+        stored_tests = merge(self.store.get('ledger:tests', []), fresh, 'at', cut, KEEP_TESTS)
+        test_rows = demand.usable(stored_tests, dropped)
+        ignored = demand.ignored_counts(dropped)
         pair_rows = merge(self.store.get('ledger:pairs', []),
                           [p for p in demand.pairs(test_rows, rate, spa) if p['start'] >= cut], 'start', cut, KEEP_PAIRS)
-        demand_view = demand.view(test_rows, pair_rows, rate, spa, now)
+        demand_view = demand.view(test_rows, pair_rows, rate, spa, now, ignored)
         cell_view = {'factor': cell.factor_trend(pair_rows),
                      'dates': cell.dates(lambda k: val({**CELL, 'hours': GENERATION['hours']}[k]),
                                          self.series.points(GENERATION['hours'], now - cell.RATE_WINDOW_S), now)}
@@ -172,7 +182,7 @@ class Runtime:
         run_rows = merge(self.store.get('ledger:runs', []), runs, 'start', cut, KEEP_RUNS)
         pump_view = pump.view(run_rows)
         best = nextbest.view(test_rows, pair_rows, rate, spa, now)
-        self.store.put('ledger:tests', test_rows)
+        self.store.put('ledger:tests', stored_tests)
         self.store.put('ledger:pairs', pair_rows)
         self.store.put('ledger:salt', salt_rows)
         self.store.put('ledger:runs', run_rows)

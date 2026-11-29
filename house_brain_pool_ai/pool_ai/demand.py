@@ -16,6 +16,11 @@ plan): median |error| <= 0.5 ppm, 90 % within 1.0 ppm, and no false-safe, i.e. n
 above the Advisor's FC minimum when the test is below it. The minimum is the Advisor 1.4-R2 rule:
 max(1, 7.5 % of CYA rounded up to the next 0.5 ppm). Until 8 paired tests, demand is "learning (n of 8)".
 Shadow only: a forecast is never advice in 0.1.
+
+0.1.2 (design POOL_AI_ZERO_TEST_DESIGN_REVIEW_2026-11-29, owner pick "Ignore 0 / 0"): a logged test with FC 0
+and CYA 0 together is the test boxes reset to their minimum by a Home Assistant restart, not a test. It is
+dropped before pairing as "no test taken" and counted as ZERO_TEST_RESET; a stored row like it is ignored
+on read and kept in the store.
 """
 from bisect import bisect_left, bisect_right
 import math
@@ -36,6 +41,7 @@ BAR_SHARE = 0.9
 FC_RANGE = (0., 20.)          # the Advisor's input_number range
 CYA_RANGE = (0., 200.)
 PH_RANGE = (6.5, 8.5)
+ZERO_TEST_RESET = 'ZERO_TEST_RESET'
 
 
 def fc_minimum(cya):
@@ -45,16 +51,39 @@ def fc_minimum(cya):
     return max(1.0, math.ceil(round(cya * 15 / 100, 9)) / 2)
 
 
+def zero_reset(row):
+    """True for a test row with FC 0 and CYA 0 together: the boxes' reset value, never a real test (owner,
+    2026-11-29). FC 0 with a real CYA, or CYA 0 with a real FC, is kept."""
+    return row.get('fc') == 0 and row.get('cya') == 0
+
+
+def usable(rows, dropped=None):
+    """The rows that are real tests; each 0 / 0 row is left out and added to `dropped` (if given)."""
+    out = []
+    for row in rows:
+        if not zero_reset(row):
+            out.append(row)
+        elif dropped is not None:
+            dropped.append(row)
+    return out
+
+
+def ignored_counts(dropped):
+    """The page's count of logged tests left out of learning, by reason."""
+    return {ZERO_TEST_RESET: len(dropped)} if dropped else {}
+
+
 def held(points, at):
     """The (value, word) a change-point series held at `at`, or (None, None)."""
     i = bisect_right(points, at, key=lambda p: p[0])
     return (points[i - 1][1], points[i - 1][2]) if i else (None, None)
 
 
-def tests(logged, fc, cya, ph):
+def tests(logged, fc, cya, ph, dropped=None):
     """The logged water tests: each distinct log-button time (its state IS the test time), with the FC, CYA
     and pH the inputs held at that moment, as the Advisor's logbook entry pairs them. Presses within 30
-    minutes are one test (the later wins: a corrected entry)."""
+    minutes are one test (the later wins: a corrected entry). Then a 0 / 0 test is dropped as "no test
+    taken" and added to `dropped` (0.1.2)."""
     times = sorted({at for at in (stamp(s) for _, _, s in logged) if at is not None})
     out = []
     for at in times:
@@ -64,7 +93,7 @@ def tests(logged, fc, cya, ph):
             out[-1] = row
         else:
             out.append(row)
-    return out
+    return usable(out, dropped)
 
 
 def window(points, a, b):
@@ -227,8 +256,9 @@ def by_month(pair_rows, model):
     return {m: round(median(v), 3) for m, v in sorted(groups.items())}
 
 
-def view(test_rows, pair_rows, rate, spa, now):
-    """Everything the page shows for demand, the forecast for the next test, and the scorecard."""
+def view(test_rows, pair_rows, rate, spa, now, ignored=None):
+    """Everything the page shows for demand, the forecast for the next test, and the scorecard. `ignored`:
+    logged tests left out of learning, by reason (0.1.2: ZERO_TEST_RESET)."""
     model = fit(pair_rows)
     n = model['n']
     scored = walk_forward(pair_rows)
@@ -236,7 +266,7 @@ def view(test_rows, pair_rows, rate, spa, now):
     out = {'tests': len(test_rows), 'paired': n, 'model': model, 'by_month': by_month(pair_rows, model),
            'status': 'LEARNING' if n < MIN_PAIRS else 'READY' if score['status'] == 'MET' else 'NOT_MET',
            'label': f'learning ({n} of {MIN_PAIRS} tests)' if n < MIN_PAIRS else None,
-           'skipped': {}, 'forecast': None, 'scorecard': score, 'recent_scores': scored[-5:], 'advice': False}
+           'skipped': {}, 'ignored': dict(ignored or {}), 'forecast': None, 'scorecard': score, 'recent_scores': scored[-5:], 'advice': False}
     for p in pair_rows:
         if p['status'] != 'VALID':
             out['skipped'][p['reason']] = out['skipped'].get(p['reason'], 0) + 1
