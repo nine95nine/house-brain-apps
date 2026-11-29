@@ -397,8 +397,10 @@ def render_messages(items: list[dict], nonce: str, action: str, base: str, show:
         state = str(m.get("state") or "info")
         when = _when(float(m.get("at") or 0))
         sev = str(m.get("severity") or "info")
+        known = (" · known, left alone until " + time.strftime("%Y-%m-%d", time.localtime(float(m["known_until"])))
+                 if isinstance(m.get("known_until"), (int, float)) else "")              # 0.9.64
         out.append(f'<div id="msg-{e(str(m.get("id", "")))}" class="msg {e(sev)}"><p><b>{e(str(m.get("title", "")))}'
-                   f'</b><br><span class="m">{e(when)} · {e(STATE_TEXT.get(state, state))}</span></p>')
+                   f'</b><br><span class="m">{e(when)} · {e(STATE_TEXT.get(state, state))}{e(known)}</span></p>')
         if m.get("happened"):
             out.append(f"<p>{e(str(m['happened']))}</p>")
         for d in m.get("detail") or []:
@@ -437,7 +439,10 @@ def render_messages(items: list[dict], nonce: str, action: str, base: str, show:
         if state in ("open", "info") and m.get("key"):
             out.append(f'<form method="post" action="{e(action)}"><input type="hidden" name="nonce" value="{e(nonce)}">'
                        f'<input type="hidden" name="id" value="{e(str(m.get("id", "")))}">'
-                       '<button class="a" name="choice" value="handled">I\'ve handled this</button></form>')
+                       '<button class="a" name="choice" value="handled">I\'ve handled this</button>'
+                       + ('<button class="a" name="choice" value="known">Known, leave it (30 days)</button>'
+                          if state == "open" and sev != "critical" and not known else "")     # 0.9.64
+                       + '</form>')
         out.append("</div>")
     if len(items) > MESSAGES_SHOWN:
         out.append(f'<p class="m">and {len(items) - MESSAGES_SHOWN} older ones (kept, not shown).</p>')
@@ -644,10 +649,14 @@ def make_handler(board: ApprovalBoard, allowed_peer: str, recovery=None, connect
                     owner = owner_fn() if callable(owner_fn) else None
                 except Exception:  # noqa: BLE001 - unknown owner: nobody may mark
                     owner = None
-                status = (messages.request_handled(nonce, user, owner, (form.get("id") or [""])[0])
-                          if choice == "handled" else 400)
+                msg_id = (form.get("id") or [""])[0]
+                status = (messages.request_handled(nonce, user, owner, msg_id) if choice == "handled"
+                          else messages.request_known(nonce, user, owner, msg_id) if choice == "known"   # 0.9.64
+                          else 400)
                 pending, last = board.snapshot()
-                notes = {200: "Marked as handled.", 403: "Only the owner account can do this.",
+                notes = {200: ("Known: it leaves the noon summary and the health score for 30 days (back sooner if it "
+                               "turns critical)." if choice == "known" else "Marked as handled."),
+                         403: "Only the owner account can do this.",
                          409: "This button has expired; reload the page.", 404: "That message is gone; reload.",
                          400: "Unknown choice."}
                 return self._send(status, render(pending, last, self._action(), notes.get(status, ""),

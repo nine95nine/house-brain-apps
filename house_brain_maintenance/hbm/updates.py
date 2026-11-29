@@ -76,6 +76,8 @@ def utc_iso(ts: float) -> str:
 def missed_note(ha: HomeAssistant, notify_service: str, what: str, next_at: float, url: str | None = None) -> None:
     """0.7.2: one informational push after an update ask timed out (no actions; its own tag, so the result push
     that follows does not replace it). 0.9.0: it points to Approve / Decline on the Maintenance page."""
+    if approval.last_was_page():                 # 0.9.64: listed on the page with no push: no "missed" push either
+        return
     lt = time.localtime(next_at)
     approval.inform(ha, notify_service, "Maintenance: missed update ask",
                     f"Missed: update {what}. Tap to approve or decline it on the Maintenance page, or I'll ask again "

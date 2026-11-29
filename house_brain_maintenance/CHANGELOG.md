@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.9.64
+
+**Decide in one sitting: the Maintenance page first, one noon push** (deep-dive review R1, slice S2; owner pop-ups
+2026-11-16 "build all slices, your order", 2026-11-28 "Review now, S2 lands first" and "Build it as designed"; design
+review `docs/validation/HB454_MAINTENANCE_0_9_64_S2_DIGEST_DESIGN_REVIEW_2026-11-28.md`). Contains 0.9.63 unchanged
+otherwise. No new option.
+
+- **Page first.** An ask that the Maintenance page can decide (updates, Core/OS, Pi firmware, fixes, chat-filed jobs,
+  key changes, moves) is listed on the page at once ("Needs your decision") with no push and no one-hour wait. It
+  reads as "no answer yet" (`TIMEOUT`), so every engine keeps its tested no-answer path: re-asks on the same back-off
+  refresh the page row, a page decision runs it. Why: 26 of 27 phone asks timed out (R1) and about 40 ended
+  `TIMEOUT` on 2026-11-08..15 (`AUDIT_LOOKUP` 7064622138); every approval came from the page.
+- **Still rings the phone at once:** a Core update whose installed version has a security advisory; a safe fix for a
+  critical problem; the reload or undo after an update broke something (`AFTER`); the OS roll-back after a failed boot
+  (`OSBACK`); anything the owner starts from the page ("Ask me again"); and every ask the page cannot decide (staging,
+  weekly batch, restore drill, ESPHome switch, App moves) as before.
+- **No more follow-up pushes for page items:** no "missed ask" note, no "updates waiting" push, no "no answer" result
+  push. Each is still kept in the Messages list; page-first asks do not use the daily phone-ask limit.
+- **The noon summary is the one "decide these" push:** "Maintenance: N to decide" (or "N to look at, M to decide")
+  lists each item with its AI review verdict and opens the page; a line gives phone asks in 24 h, page decisions in
+  7 days with their median wait, and how many wait (oldest in hours). The `PROBLEM_SUMMARY` audit record gains
+  `decide`.
+- **"Known, leave it (30 days)"** on an open, non-critical problem in the Messages list (owner only, single-use
+  code): it leaves the noon summary and the health score for 30 days and stays on the page marked "known, left alone
+  until …". It ends early when the problem clears or turns critical. Audit `KNOWN_SET`.
+- **Two-part health score:** the weekly score leaves out known problems, and a second line says "Waiting on you: N
+  decisions, oldest D days".
+- **N5 `SENTINEL_SILENT`** (owner pop-up 2026-11-28 "Add to 0.9.64", design item N5 of
+  `docs/validation/VERSION_BEACON_READBACK_REVIEW_RUN10_2026-11-28.md`; `hbm/sentinel.py`): once an hour the App reads
+  the newest comments of #454 and #1261. No "### Nightly main suite sentinel" report on #454 in 30 hours, or no
+  "**Weekly Sense audit" on #1261 in 8 days: one WARNING problem `sentinel:<name>` in the normal problem list
+  (Messages, noon summary, AI review); it clears when a fresh report appears. Why: the nightly sentinel posted nothing
+  from 2026-11-22 while its scheduled task showed SUCCEEDED. A failed read raises nothing and clears nothing.
+- $0: no new post. New reads: at most 2 issues an hour, 1 page of comments each (at most 3), about 48 GitHub reads a
+  day, read-only. The security check reads the cached security feed. `CONTROL_AUTHORITY=NONE`.
+
 ## 0.9.63
 
 **Read the App's own audit record; a timing line in the morning summary** (Maintenance chat 2026-11-18, follow-up to

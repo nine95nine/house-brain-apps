@@ -134,7 +134,8 @@ class Journal:
         count = 0
         for rec in self.audit_events():
             # 0.9.0: an ask answered from the owner's page decision sent no push; it does not count.
-            if str(rec.get("event", "")).startswith("APPROVAL_") and rec.get("channel") == "inbox":
+            # 0.9.64: nor does an ask listed on the page without a push (page first).
+            if str(rec.get("event", "")).startswith("APPROVAL_") and rec.get("channel") in ("inbox", "page"):
                 try:
                     ts = calendar.timegm(time.strptime(rec["ts"], "%Y-%m-%dT%H:%M:%SZ"))
                 except (KeyError, ValueError):

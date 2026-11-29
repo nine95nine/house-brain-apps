@@ -410,8 +410,10 @@ def report_markdown(request_id: str, job: str, result: Result, dry_run: bool) ->
 class Service:
     def __init__(self, opts: Options, ha: HomeAssistant, gh: GitHub, journal: Journal,
                  approval_timeout: float, board: ApprovalBoard | None = None,
-                 scout_run_timeout: float = 600.0, poll: float = 5.0, health_scale: float = 1.0) -> None:
+                 scout_run_timeout: float = 600.0, poll: float = 5.0, health_scale: float = 1.0,
+                 page_first: bool = True, sentinel: bool = True) -> None:
         self.o = opts
+        self.sentinel_on = bool(sentinel)                # 0.9.64 N5: SENTINEL_SILENT (tests opt out)
         self.step_errors: dict[str, str] = {}           # 0.9.22: shared with the Watcher (a failing step = a problem)
         self.ha = ha
         self.gh = gh
@@ -469,6 +471,8 @@ class Service:
         self.wake = threading.Event()
         self.inbox = Inbox(self.j.dir, self._owner_id, wake=self.wake.set)
         approval.INBOX = self.inbox
+        # 0.9.64 (deep-dive R1 slice S2): page first. Non-urgent asks go to the page; the noon summary is the push.
+        approval.PAGE_FIRST = bool(page_first)
         # 0.9.18 Messages: every push kept (page + bell), own tags, quiet hours, "Handled" (owner pop-ups 2026-10-18)
         from .messages import Messages, Messenger, parse_quiet
         self.messages = Messages(self.j)
@@ -670,6 +674,11 @@ class Service:
             self.watcher = Watcher(self.ha, self.j, settings, watch, self.report_text)
             self.watcher.settings_line = lambda: SL.line(self.o.update_mode, self.outbox.status())   # 0.9.61
             self.watcher.step_errors = self.step_errors                   # 0.9.22
+            self.watcher.decisions = self.inbox.items                     # 0.9.64: the noon "decide these" list
+            self.watcher.ask_stats = self._ask_stats                      # 0.9.64: the S2 measures line
+            if self.sentinel_on and self.o.report_issue and hasattr(self.gh, "issue_comments"):   # 0.9.64 N5
+                from .sentinel import SentinelWatch
+                self.watcher.sentinel = SentinelWatch(self.gh, self.j)
             if self.o.report_issue:                                        # 0.9.26: after-update reports
                 self.after_reports = AfterReports(self.j, self.report_text)
                 self.watcher.after_report = self.after_reports
@@ -893,6 +902,8 @@ class Service:
             if not url and hasattr(self.gh, "issue_url"):
                 url = self.gh.issue_url(issue)
         if notify:                                      # 0.9.18: kept in the Messages list, own tag
+            # 0.9.64: page first: a "no answer" result is kept in the Messages list without a push (the item waits
+            # on the page and the noon summary names it).
             reasons = "; ".join(str(r)[:120] for r in result.reasons[:3])
             failed = result.outcome in (FAILED, FAILED_MANUAL)
             msg = self.messages.add(
@@ -901,12 +912,19 @@ class Service:
                 done=f"{result.outcome}: {reasons}" if reasons else result.outcome,
                 todo=(("Read the full report: the link below." if url else "Details are in the App log."),)
                 if failed else (), severity="warning" if failed else "info", link=url)
-            self.messenger.send(msg)
+            if not (no_answer and approval.page_first_now()):
+                self.messenger.send(msg)
         if result.outcome == FAILED_MANUAL:
             self.j.freeze(request_id)
         elif result.outcome in (DONE, RESTORED, ROLLED_BACK) and self.j.frozen_by() == request_id:
             self.j.clear_freeze()
             self.j.audit(request_id, "FREEZE_CLEARED_BY_RECOVERY")
+
+    def _ask_stats(self) -> dict:
+        """0.9.64 (S2 measures): page list numbers plus phone asks sent in the last 24 hours."""
+        out = self.inbox.stats()
+        out["pushes_24h"] = max(0, int(self.j.approvals_requested_since(86400)))
+        return out
 
     def frozen(self) -> str | None:
         rid = self.j.frozen_by()
@@ -1806,7 +1824,8 @@ class Service:
                 "today's approval-ask limit (max_approval_requests_per_day) is reached; nothing asked. The App asks "
                 "again by itself at the re-ask time"], facts), notify=False)
             return True
-        self._ask_now(rid, PAGE_JOB, digest, issue, kind, slug, version, {"asked_via": "page"})
+        with approval.owner_started():               # 0.9.64: the owner started it on the page: the phone rings
+            self._ask_now(rid, PAGE_JOB, digest, issue, kind, slug, version, {"asked_via": "page"})
         return True
 
 

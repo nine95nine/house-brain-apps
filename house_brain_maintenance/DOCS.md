@@ -1186,3 +1186,30 @@ What lands there, one commit per day: `days/YYYY/MM/YYYY-MM-DD.jsonl.xz` (the fu
 a secret becomes `[redacted]`. At most 10 days are uploaded a night; a file over 50 MB is skipped with the reason.
 If the upload fails (for example the token expired), a problem "The nightly history upload could not run" appears and
 the App tries again the next night. To stop: empty `history_upload_repo`.
+
+## Decide in one sitting: the Maintenance page first, one noon push — from 0.9.64
+
+Your phone no longer asks about each item. Anything the Maintenance page can decide is listed there at once under
+**Needs your decision** (approve or decline it there). At the summary hour (`digest_hour`, noon in this house) one
+push says **"Maintenance: N to decide"** and opens the page; the summary on the tracking issue lists the same items
+with their AI review verdict, and one line counts phone asks in 24 hours, page decisions in 7 days (median wait) and
+how many still wait.
+
+Your phone still asks at once for: a Core update that fixes a security advisory in the installed version, a safe fix
+for a **critical** problem, the reload or undo after an update broke something, the OS roll-back after a failed boot,
+anything you start from the page ("Ask me again"), and asks the page cannot decide (staging a local App source, the
+weekly batch, a restore drill, the ESPHome switch, moving an App to the store build).
+
+**Known, leave it (30 days):** on an open problem in the Messages list that is not critical. It leaves the noon
+summary and the weekly health score for 30 days and stays listed as "known, left alone until …". It comes back
+earlier if the problem turns critical, and ends when the problem clears. It changes nothing in Home Assistant.
+
+**Health score:** the weekly post shows the house score (known problems not counted) and a second number, "Waiting
+on you: N decisions, oldest D days".
+
+**Silent scheduled reports (`SENTINEL_SILENT`):** once an hour the App checks that the nightly main test suite report
+("### Nightly main suite sentinel") appeared on #454 in the last 30 hours and the weekly Sense audit ("**Weekly Sense
+audit") on #1261 in the last 8 days. A missing one is a warning in the problem list with what to look at; it clears
+when the next report appears. It only reads GitHub.
+
+To go back to the old behaviour, install 0.9.63 from the store (no option switches page first off).

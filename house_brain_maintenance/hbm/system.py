@@ -451,9 +451,21 @@ class SystemUpdater:
                                 message="\n".join(self._lines(rid, info, facts)) + f"\n\nRequest: {rid}",
                                 timeout=self.s.approval_timeout, require_auth=self.s.require_auth,
                                 board=self.s.board, open_url=self.s.open_url,
-                                should_stop=getattr(self.s, "should_stop", None))
+                                should_stop=getattr(self.s, "should_stop", None),
+                                urgent=self.security_urgent(info))
         self.j.audit(rid, "APPROVAL_" + decision.outcome, channel=decision.channel, ignored=decision.ignored_events)
         return decision.outcome
+
+    def security_urgent(self, info: SystemInfo) -> bool:
+        """0.9.64: a Core update whose installed version has a security advisory still rings the phone at once (page
+        first otherwise). Read from the security feed only (cached a day); unknown is not urgent."""
+        feeds = getattr(self.evidence, "feeds", None) if self.evidence is not None else None
+        if info.kind != "core" or feeds is None:
+            return False
+        try:
+            return bool(EV.security_check(feeds.security("PyPI", "homeassistant", str(info.version)))[2])
+        except Exception:  # noqa: BLE001 - not known: not urgent (it waits on the page)
+            return False
 
     # -- the transaction (after Approve) -------------------------------------------------------
     def apply(self, rid: str, info: SystemInfo, facts: dict) -> Outcome | None:
@@ -856,7 +868,7 @@ class SystemUpdater:
                                 title="Maintenance: roll back the OS?", message="\n".join(lines),
                                 timeout=self.s.approval_timeout, require_auth=self.s.require_auth,
                                 board=self.s.board, open_url=self.s.open_url,
-                                should_stop=getattr(self.s, "should_stop", None))
+                                should_stop=getattr(self.s, "should_stop", None), urgent=True)   # 0.9.64
         self.j.audit(rid, "APPROVAL_" + decision.outcome, channel=decision.channel, job="OS_ROLLBACK")
         if decision.outcome == approval.TIMEOUT:
             return None

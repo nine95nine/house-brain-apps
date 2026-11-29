@@ -15,6 +15,8 @@ import hashlib
 import json
 import time
 
+from . import approval
+
 DOC = "update_queue"
 POST_EVERY = 3600.0
 MAX_ROWS = 40
@@ -109,7 +111,7 @@ class UpdateQueue:
         new = [r for r in rows if r["item"] not in known]
         doc.update(sig=sig, at=now, items=sorted(r["item"] for r in rows)[:200])
         self.j.save_doc(DOC, doc)
-        if new:
+        if new and not approval.page_first_now():            # 0.9.64: page first: the noon summary names them
             names = ", ".join(f"{r.get('name')} {r.get('to')}" for r in new[:4])[:160]
             self.inform("Maintenance: updates waiting",
                         f"New: {names}. {len(need)} wait for the AI review; the list is on GitHub.")

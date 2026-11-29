@@ -26,6 +26,51 @@ INBOX_CHANNEL = "inbox"   # 0.9.0: answered by the owner's decision on the Maint
 # 0.9.0 Approve from the page: the App's one decision inbox (inbox.Inbox), set by main.py; None = no inbox.
 INBOX = None
 
+# 0.9.64 (deep-dive R1 slice S2, "decide in one sitting"): page first. Set by main.py (on in production). A
+# non-urgent ask is listed on the Maintenance page at once, with no push and no wait, and reads as TIMEOUT ("no
+# answer yet") so every caller keeps its tested no-answer path (a new outcome would read as Reject in several
+# callers: design review F1). The noon summary is the one daily "decide these" push.
+PAGE_FIRST = False
+PAGE_CHANNEL = "page"
+PAGE_FIRST_DETAIL = "page first"
+URGENT_STAGES = frozenset({"AFTER", "OSBACK"})   # a repair after an update broke something; OS roll-back after a
+#                                                  failed boot: these still ring the phone at once
+_OWNER_STARTED = [False]                         # an ask the owner started from the page ("Ask me again")
+
+
+class owner_started:
+    """0.9.64: ``with approval.owner_started():`` around an ask the owner started on the page: it rings the phone."""
+
+    def __enter__(self):
+        self._prev = _OWNER_STARTED[0]
+        _OWNER_STARTED[0] = True
+        return self
+
+    def __exit__(self, *exc):
+        _OWNER_STARTED[0] = self._prev
+        return False
+
+
+def rings(stage: str, urgent: bool = False) -> bool:
+    """0.9.64: may this ask ring the phone? Always before page first; then only urgent, owner-started, a stage in
+    ``URGENT_STAGES``, or a stage the page cannot decide and resume (``inbox.RESUMABLE``: those keep their push)."""
+    from .inbox import RESUMABLE
+    return (not PAGE_FIRST or bool(urgent) or _OWNER_STARTED[0] or stage in URGENT_STAGES
+            or stage not in RESUMABLE)
+
+
+def page_first_now() -> bool:
+    """0.9.64: True while page first is on: the "updates waiting" push stays off the phone (page + noon summary)."""
+    return bool(PAGE_FIRST)
+
+
+_LAST_CHANNEL = [""]
+
+
+def last_was_page() -> bool:
+    """0.9.64: the last ask was listed on the page without a push (so no "missed" note follows it)."""
+    return _LAST_CHANNEL[0] == PAGE_CHANNEL
+
 
 def decided(stage: str, rid: str) -> bool:
     """0.9.0: the owner decided this exact item on the page; its job should ask (and so get the answer) now."""
@@ -80,12 +125,17 @@ def resolve_owner(ha: HomeAssistant, username: str) -> str:
 def ask(ha: HomeAssistant, notify_service: str, owner_user_id: str, *, stage: str,
         title: str, message: str, timeout: float, require_auth: bool = True,
         board: ApprovalBoard | None = None, open_url: str | None = None,
-        should_stop=None) -> Decision:
+        should_stop=None, urgent: bool = False) -> Decision:
     from .inbox import key_of
     key = key_of(stage, message, title)
     early = _from_inbox(key)
     if early is not None:                       # 0.9.0: decided on the page already: no push
         return Decision(early, channel=INBOX_CHANNEL)
+    _LAST_CHANNEL[0] = ""
+    if not rings(stage, urgent) and INBOX is not None:
+        INBOX.missed(key, stage, title, message)          # 0.9.64: on the page now; the noon summary names it
+        _LAST_CHANNEL[0] = PAGE_CHANNEL
+        return Decision(TIMEOUT, detail=PAGE_FIRST_DETAIL, channel=PAGE_CHANNEL)
     decision = _ask(ha, notify_service, owner_user_id, stage=stage, title=title, message=message, timeout=timeout,
                     require_auth=require_auth, board=board, open_url=open_url, should_stop=should_stop, key=key)
     if INBOX is not None:

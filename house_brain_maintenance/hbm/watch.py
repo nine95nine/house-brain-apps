@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from . import backupcheck as B, housekeeping as K, pihealth as P, approval, issues as I, net, drivesettings as DS
+from . import digest as DG
 from . import autofix as AF
 from . import devicekeys as DK
 from . import retired as RT
@@ -152,6 +153,9 @@ class Watcher:
         self.review_waits: Callable[[], list | None] | None = None
         self.queued: list[str] = []                           # 0.9.12: problem keys in the queue line being posted
         self.messenger = None                                 # 0.9.18: kept messages + pushes (set by the Service)
+        self.decisions: Callable[[], list] | None = None      # 0.9.64: the page's "Needs your decision" rows
+        self.ask_stats: Callable[[], dict] | None = None      # 0.9.64: S2 measures (asks, waits)
+        self.sentinel = None                                  # 0.9.64 N5: sentinel.SentinelWatch (set by the Service)
         self.queue_posts = True                               # 0.9.19: "problems waiting for AI review" posts
         self.issue_url = ""                                   # 0.9.23: the tracking issue (set by the Service)
         self.last_post_url = ""                               # 0.9.23: the newest report this App posted there
@@ -395,6 +399,8 @@ class Watcher:
         if self._keys.changed:
             self.j.save_doc(DK.DOC, self._keys.doc)
         findings += I.from_liveness(self.j.load_doc(LIVENESS_DOC, {}), now)
+        if self.sentinel is not None:                                       # 0.9.64 N5: silent scheduled reports
+            findings += self.sentinel.findings(now, failed)
         findings += self._credential_findings(failed)
         findings += self._reviewer_findings(st, now, failed)    # 0.9.12: reviewer watchdog
         findings += I.from_step_errors(self.step_errors)       # 0.9.22: a failing update step is a problem
@@ -958,11 +964,35 @@ class Watcher:
         m = self.messenger
         if m is None or self.s.dry_run:
             return
-        for step in (m.store.apply_handled, m.flush_held, m.repeat_critical, m.sync_bell):
+        for step in (m.store.apply_handled, self._apply_known, m.flush_held, m.repeat_critical, m.sync_bell):
             try:
                 step()
             except Exception as err:  # noqa: BLE001 - messages never stop the problem watch
                 self.j.audit("messages", "MESSAGES_FAILED", step=step.__name__, error=type(err).__name__)
+
+    def _apply_known(self) -> None:
+        """0.9.64: the owner's "Known, leave it" taps (owner checked on the page), audited."""
+        for key in self.messenger.store.apply_known():
+            self.j.audit("messages", "KNOWN_SET", key=key[:120])
+
+    def _known(self) -> dict:
+        """0.9.64: problem key -> "known until" ({} when messages are off or unreadable)."""
+        try:
+            return self.messenger.store.known() if self.messenger is not None else {}
+        except Exception:  # noqa: BLE001 - nothing is left out when it cannot be read
+            return {}
+
+    def _digest_parts(self) -> tuple[int, list[str], str]:
+        """0.9.64: (decisions waiting, their lines, the S2 measures line); (0, [], "") when not known."""
+        try:
+            count, lines = DG.decision_lines(self.decisions() if self.decisions is not None else [])
+        except Exception:  # noqa: BLE001 - the summary goes out without the list
+            count, lines = 0, []
+        try:
+            asks = DG.ask_line(self.ask_stats() if self.ask_stats is not None else None)
+        except Exception:  # noqa: BLE001 - the summary goes out without the measures
+            asks = ""
+        return count, lines, asks
 
     def _alert(self, f: I.Finding) -> None:
         item = self._summary_item(f)
@@ -1084,11 +1114,17 @@ class Watcher:
         if not P.weekly_due(doc, now, self.p.digest_hour):
             return
         from . import VERSION
-        score, parts = P.health_score(self._state()["open"])
+        known = self._known()                                    # 0.9.64: two numbers; known problems not counted
+        score, parts = P.health_score(DG.without_known(self._state()["open"], known))
+        try:
+            stats = self.ask_stats() if self.ask_stats is not None else None
+        except Exception:  # noqa: BLE001 - "not known"
+            stats = None
         history = doc.get("scores") or []
         text, phone = P.weekly_text(score, parts, history, self.pi_now.get("temp"), self.pi_now.get("rate"),
                                     self.pi_now.get("throttled"), VERSION, dict(self.sysfs.why),
-                                    ai=I.activity_line(getattr(self, "ai_activity_now", None)))  # 0.9.17
+                                    ai=I.activity_line(getattr(self, "ai_activity_now", None)),   # 0.9.17
+                                    waiting=DG.waiting_part(stats), known=len(known))
         doc["score_day"] = time.strftime("%Y-%m-%d", time.localtime(now))
         doc["scores"] = (history + [[doc["score_day"], score]])[-12:]
         self.j.save_doc(P.DOC, doc)
@@ -1125,6 +1161,8 @@ class Watcher:
         if local.tm_hour < self.p.digest_hour or st["last_summary_day"] == day:
             return
         summary, cleared_all = summary_lists(st["summary"], st["cleared"], set(st["open"]))
+        known = self._known()                                            # 0.9.64: "Known, leave it" is left out
+        summary = [it for it in summary if not (it.get("key") and it["key"] in known)]
         grouped = I.group_network(summary)
         total = len(grouped)
         items, cleared = grouped[:MAX_SUMMARY_ITEMS], cleared_all[:MAX_SUMMARY_ITEMS]
@@ -1150,6 +1188,15 @@ class Watcher:
         needs_line, needs_machine = self.free_lane.needs_you_summary() if self.free_lane is not None else ("", "")   # 0.9.50 B4
         if needs_line:
             extra.append(needs_line)
+        n_decide, decide_lines, asks = (self._digest_parts() if approval.page_first_now()   # 0.9.64: decide in
+                                        else (0, [], ""))                                  # one sitting
+        extra += decide_lines
+        if asks and (items or cleared or extra):
+            extra.append(asks)
+        if known:
+            titles = {m.get("key"): m.get("title") for m in self.messenger.store.items() if m.get("key")} \
+                if self.messenger is not None else {}
+            extra.append(DG.known_line(known, titles))
         if self.evidence is not None and (items or cleared or extra):   # 0.9.56: the one-time tiers reminder rides a
             reminder = self.evidence.reminder_line(self.update_mode)     # morning summary that goes out anyway
             if reminder:
@@ -1164,6 +1211,7 @@ class Watcher:
         timing = SL.timing_line(now, self.p.digest_hour, prev) if (items or cleared or extra) else ""   # 0.9.63
         tail = ([settings] if settings else []) + ([timing] if timing else [])
         due = {"due_hour": int(self.p.digest_hour), "prev_check_s": None if prev is None else int(now - prev)}
+        due["decide"] = n_decide
         if not items and not cleared:
             if extra:
                 text = self._markdown("morning summary", [], [])
@@ -1171,7 +1219,13 @@ class Watcher:
                     text = text.replace("\n\n_Posted by", f"\n- {line}\n\n_Posted by", 1)
                 if needs_machine:
                     text += "\n" + needs_machine
-                self._post(text)
+                url = self._post(text)
+                if n_decide:                         # 0.9.64: the one daily "decide these" push opens the page
+                    self._say("summary", f"Maintenance: {n_decide} to decide",
+                              happened="\n".join(decide_lines + ([asks] if asks else []))[:600],
+                              done="Nothing yet: each one waits on the Maintenance page (Needs your decision).",
+                              todo=("Open the Maintenance page and approve or decline each one.",),
+                              old_text="\n".join(decide_lines)[:900], link=url or self.issue_url)
                 self.j.audit("issues", "PROBLEM_SUMMARY", items=0, cleared=0, reviewer_silent=bool(silent),
                              auto_fixed=len(overnight), **due)
             return
@@ -1182,6 +1236,9 @@ class Watcher:
             lines.append(f"Fixed/cleared: {len(cleared)} ({'; '.join(c[:40] for c in cleared[:3])})")
         lines += extra
         title = f"Maintenance: {total} to look at" if items else "Maintenance: problems cleared"
+        if n_decide:                                                         # 0.9.64
+            title = (f"Maintenance: {total} to look at, {n_decide} to decide" if items
+                     else f"Maintenance: {n_decide} to decide")
         text = self._markdown("morning summary", items, cleared)
         for line in extra + tail:
             text = text.replace("\n\n_Posted by", f"\n- {line}\n\n_Posted by", 1)
@@ -1242,14 +1299,16 @@ class Watcher:
             auto = self._auto_fix(st, f, now)
             if auto is not None:
                 return auto
-        if len(st["asks"]) >= self.p.max_fix_asks_per_day and not approval.decided("FIX", f"fix-{f.key}"[:80]):
+        rings = approval.rings("FIX", f.severity == I.CRITICAL)   # 0.9.64: page first lists it without a push
+        if rings and len(st["asks"]) >= self.p.max_fix_asks_per_day and not approval.decided("FIX", f"fix-{f.key}"[:80]):
             # Daily limit reached: tell (once) instead of asking.
             if not st["asked"].get(f.key):
                 st["asked"][f.key] = now
                 self.j.save_doc(DOC, st)
                 self._alert(f)
             return "LIMIT"
-        st["asks"].append(now)
+        if rings:                                                 # 0.9.64: only a phone ask uses the daily limit
+            st["asks"].append(now)
         st["asked"][f.key] = now
         self.j.save_doc(DOC, st)
         rid = f"fix-{f.key}"[:80]
@@ -1263,7 +1322,8 @@ class Watcher:
                                 title=f"Maintenance: fix {f.title[:60]}?", message="\n".join(lines),
                                 timeout=self.s.approval_timeout, require_auth=self.s.require_auth,
                                 board=self.s.board, open_url=self.s.open_url,
-                                should_stop=getattr(self.s, "should_stop", None))
+                                should_stop=getattr(self.s, "should_stop", None),
+                                urgent=f.severity == I.CRITICAL)        # 0.9.64: a critical problem's fix rings
         self.j.audit(rid, "APPROVAL_" + decision.outcome, channel=decision.channel)
         if decision.outcome == approval.REJECT:
             st = self._state()

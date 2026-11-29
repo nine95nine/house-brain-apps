@@ -42,6 +42,8 @@ GROUPS = {"problem": "maintenance-problems", "ai": "maintenance-ai", "summary": 
 SEVERITIES = ("critical", "warning", "info")
 MAX_TEXT = 600
 MAX_REFS = 12                       # 0.9.23: problems a summary message links to on the page
+KNOWN_DAYS = 30                     # 0.9.64 "Known, leave it": out of the noon summary and the score for 30 days
+MAX_KNOWN = 50
 RE_REF = re.compile(r"[a-z_]{1,24}:[A-Za-z0-9_.:@/+-]{1,200}")
 
 
@@ -75,9 +77,12 @@ class Messages:
         self.clock = clock
         self._lock = threading.Lock()
         self._requests: list[str] = []          # "handled" requests from the page / push listener threads
+        self._known_requests: list[str] = []    # 0.9.64: "Known, leave it" requests from the page
         self.nonce = secrets.token_hex(12)      # the page button's single-use code
         self.owner = None                       # the owner's user id lookup (set by the Service)
-        self._view: list[dict] = list(self._doc()["items"])
+        doc = self._doc()
+        self._view: list[dict] = list(doc["items"])
+        self._known_view: dict[str, float] = dict(doc["known"])
 
     # -- storage ------------------------------------------------------------------------------------------
     def _doc(self) -> dict:
@@ -85,8 +90,11 @@ class Messages:
         doc = doc if isinstance(doc, dict) else {}
         items = doc.get("items") if isinstance(doc.get("items"), list) else []
         bell = doc.get("bell") if isinstance(doc.get("bell"), list) else []
+        known = doc.get("known") if isinstance(doc.get("known"), dict) else {}
         return {"items": [m for m in items if isinstance(m, dict) and RE_ID.fullmatch(str(m.get("id", "")))],
-                "bell": [b for b in bell if isinstance(b, str) and RE_ID.fullmatch(b)]}
+                "bell": [b for b in bell if isinstance(b, str) and RE_ID.fullmatch(b)],
+                "known": {k: float(v) for k, v in known.items()                  # 0.9.64: problem key -> until
+                          if isinstance(k, str) and isinstance(v, (int, float))}}
 
     def _save(self, doc: dict) -> None:
         now = self.clock()
@@ -96,9 +104,12 @@ class Messages:
             drop = {id(m) for m in sorted(closed, key=lambda m: float(m.get("at") or 0))[:len(items) - MAX_MESSAGES]}
             items = [m for m in items if id(m) not in drop][-MAX_MESSAGES:]
         doc["items"] = items
+        known = {k: v for k, v in (doc.get("known") or {}).items() if v > now}       # 0.9.64: an ended one is dropped
+        doc["known"] = dict(sorted(known.items(), key=lambda kv: kv[1])[-MAX_KNOWN:])
         self.j.save_doc(DOC, doc)
         with self._lock:
             self._view = [dict(m) for m in items]
+            self._known_view = dict(doc["known"])
 
     # -- writes (poll loop) ---------------------------------------------------------------------------------
     def add(self, kind: str, title: str, *, happened: str = "", done: str = "", todo=(), if_ignored: str = "",
@@ -106,6 +117,8 @@ class Messages:
         """Keep one message. A problem (``key``) that is still open is updated, never kept twice."""
         now = self.clock()
         doc = self._doc()
+        if key and severity == "critical" and doc["known"].pop(key, None) is not None:
+            self._save(doc)                     # 0.9.64: a problem that turns critical is never "known" any more
         if key:
             for m in reversed(doc["items"]):
                 if m.get("key") == key and m.get("state") == OPEN:
@@ -153,9 +166,11 @@ class Messages:
             if m.get("key") == key and m.get("state") == OPEN:
                 m.update(state=RESOLVED, resolved_at=now, held=False)
                 out.append(dict(m))
+        if doc["known"].pop(key, None) is not None:      # 0.9.64: cleared: "Known, leave it" ends with it
+            out = out or [{"key": key}]
         if out:
             self._save(doc)
-        return out
+        return [m for m in out if m.get("id")]
 
     def apply_handled(self) -> list[str]:
         """Apply the queued "handled" requests (owner already checked). Returns the ids marked."""
@@ -171,6 +186,28 @@ class Messages:
         if done:
             self._save(doc)
         return done
+
+    def apply_known(self) -> list[str]:
+        """0.9.64: apply the queued "Known, leave it" requests (owner already checked). Returns the problem keys
+        marked known until now + ``KNOWN_DAYS``. Only an open, non-critical problem message qualifies."""
+        with self._lock:
+            ids, self._known_requests = self._known_requests, []
+        if not ids:
+            return []
+        doc, now, done = self._doc(), self.clock(), []
+        for m in doc["items"]:
+            if m.get("id") in ids and known_eligible(m):
+                doc["known"][m["key"]] = now + KNOWN_DAYS * 86400
+                done.append(m["key"])
+        if done:
+            self._save(doc)
+        return done
+
+    def known(self) -> dict[str, float]:
+        """0.9.64: problem key -> "known until" (epoch seconds), only the ones not ended yet."""
+        now = self.clock()
+        with self._lock:
+            return {k: v for k, v in self._known_view.items() if v > now}
 
     # -- requests (page / listener threads) ---------------------------------------------------------------
     def queue_handled(self, msg_id: str) -> bool:
@@ -195,17 +232,41 @@ class Messages:
                 self._requests.append(msg_id)
         return 200
 
+    def request_known(self, nonce: str, user_id: str, owner: str | None, msg_id: str) -> int:
+        """0.9.64 page button "Known, leave it": 200 queued; 403 not the owner; 409 stale code; 404 unknown message
+        or one that may not be marked known (not an open problem, or critical)."""
+        if not owner or not user_id or not secrets.compare_digest(user_id, owner):
+            return 403
+        with self._lock:
+            if not nonce or not secrets.compare_digest(nonce, self.nonce):
+                return 409
+            if not RE_ID.fullmatch(msg_id or "") or not any(m.get("id") == msg_id and known_eligible(m)
+                                                            for m in self._view):
+                return 404
+            self.nonce = secrets.token_hex(12)      # single use
+            if msg_id not in self._known_requests:
+                self._known_requests.append(msg_id)
+        return 200
+
     # -- reads --------------------------------------------------------------------------------------------
     def items(self) -> list[dict]:
         """Newest first (what the page shows)."""
+        now = self.clock()
         with self._lock:
-            return [dict(m) for m in reversed(self._view)]
+            known = {k: v for k, v in self._known_view.items() if v > now}
+            return [{**m, **({"known_until": known[m["key"]]} if m.get("key") in known else {})}
+                    for m in reversed(self._view)]
 
     def open_items(self) -> list[dict]:
         return [m for m in self.items() if m.get("state") == OPEN]
 
     def held(self) -> list[dict]:
         return [m for m in self.items() if m.get("held")]
+
+
+def known_eligible(m: dict) -> bool:
+    """0.9.64: only an open problem message that is not critical may be marked "Known, leave it"."""
+    return bool(m.get("key")) and m.get("state") == OPEN and m.get("severity") != "critical"
 
 
 def _https(link) -> bool:

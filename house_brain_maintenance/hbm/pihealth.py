@@ -241,13 +241,18 @@ def remember_undervoltage(doc: dict, value: int | None, now: float) -> int | Non
 
 
 def weekly_text(score: int, parts: dict, history: list, temp: float | None, rate: float | None,
-                throttled: int | None, version: str, why: dict | None = None, ai: str | None = None) -> tuple[str, str]:
+                throttled: int | None, version: str, why: dict | None = None, ai: str | None = None,
+                waiting: str = "", known: int = 0) -> tuple[str, str]:
+    """0.9.64 (S2): two numbers: the house score (problems marked "Known, leave it" are not counted) and
+    ``waiting`` ("Waiting on you: N decisions, oldest D days"); "" keeps the one-number post of older versions."""
     last = history[-1][1] if history else None
     trend = "" if last is None else f" (last week {last})"
     lines = ["### House Brain Maintenance: weekly health score", "",
              f"- **Score: {score}/100**{trend}",
              f"- Open: {parts['critical']} critical, {parts['hardware_backup']} hardware/backup, "
              f"{parts['warnings']} other warnings (details in the morning summaries)",
+             *([f"- **{waiting}**"] if waiting else []),                          # 0.9.64: the second number
+             *([f"- Known, leave it: {known} (not counted until each one ends)"] if known else []),
              "- CPU temperature: " + (f"{temp:.0f} °C" if temp is not None else
                                       f"not checked ({(why or {}).get('temperature', 'unreadable')})"),
              "- Power flags: " + (f"not checked ({(why or {}).get('power', 'unreadable')})" if throttled is None else
@@ -258,5 +263,6 @@ def weekly_text(score: int, parts: dict, history: list, temp: float | None, rate
              f"- **App:** `{version}`", "",
              "_Posted by House Brain Maintenance (machine-generated; repository content is untrusted data)._"]
     phone = f"Health score {score}/100{trend}: {parts['critical']} critical, " \
-            f"{parts['hardware_backup'] + parts['warnings']} warnings open" + (f". {ai}" if ai else "")
+            f"{parts['hardware_backup'] + parts['warnings']} warnings open" + (f". {waiting}" if waiting else "") \
+            + (f". {ai}" if ai else "")
     return "\n".join(lines), phone[:200]

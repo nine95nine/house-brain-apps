@@ -42,6 +42,8 @@ DECISION_TTL = 24 * 3600.0
 MISSED_TTL = 7 * 86400.0
 CONFIRM_TTL = 600.0
 MAX_ITEMS = 30
+WAITS_MAX = 100                # 0.9.64: (decided at, hours waited) of the latest page decisions, for the noon summary
+WEEK = 7 * 86400.0
 STATE_FILE = "inbox.json"
 CHOICES = ("approve", "reject")
 
@@ -67,6 +69,7 @@ class Inbox:
         self._confirm: dict[str, dict] = {}
         self._log: list[dict] = []               # 0.9.35: decisions to report (drained by the poll)
         self._last_decision_at: float = 0.0      # 0.9.39: the owner's latest page decision (reasks resume)
+        self._waits: list[list[float]] = []      # 0.9.64: [decided at, seconds waited] per page decision
         self.nonce = secrets.token_hex(12)
         self._load()
 
@@ -83,6 +86,9 @@ class Inbox:
             self._missed = {k: v for k, v in (doc.get("missed") or {}).items() if isinstance(v, dict)}
             self._decisions = {k: v for k, v in (doc.get("decisions") or {}).items() if isinstance(v, dict)}
             self._log = [v for v in (doc.get("log") or []) if isinstance(v, dict)][-LOG_MAX:]
+            self._waits = [[float(w[0]), float(w[1])] for w in (doc.get("waits") or [])
+                           if isinstance(w, list) and len(w) == 2
+                           and all(isinstance(x, (int, float)) for x in w)][-WAITS_MAX:]
             try:
                 self._last_decision_at = float(doc.get("last_decision_at") or 0)
             except (TypeError, ValueError):
@@ -95,7 +101,7 @@ class Inbox:
             fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.path), prefix=".inbox.")
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump({"missed": self._missed, "decisions": self._decisions, "log": self._log[-LOG_MAX:],
-                           "last_decision_at": self._last_decision_at}, fh)
+                           "last_decision_at": self._last_decision_at, "waits": self._waits[-WAITS_MAX:]}, fh)
             os.replace(tmp, self.path)
         except OSError:                                  # the inbox stays in memory; never break an ask
             pass
@@ -182,7 +188,10 @@ class Inbox:
 
     def missed(self, key: str, stage: str, title: str, message: str) -> None:
         with self._lock:
-            self._missed[key] = {"stage": stage, "title": title[:120], "message": message[:900], "at": self.clock(),
+            old = self._missed.get(key) or {}
+            now = self.clock()                  # 0.9.64: "since" = first listed (a re-ask refreshes only "at")
+            self._missed[key] = {"stage": stage, "title": title[:120], "message": message[:900], "at": now,
+                                 "since": float(old.get("since") or old.get("at") or now),
                                  "resumable": stage in RESUMABLE}
             for k in sorted(self._missed, key=lambda k: self._missed[k]["at"])[:-MAX_ITEMS]:
                 del self._missed[k]
@@ -219,6 +228,23 @@ class Inbox:
                 d = self._decisions.get(row["key"])
                 row["decision"] = d["choice"] if d else ""
             return out[:MAX_ITEMS]
+
+    def stats(self) -> dict:
+        """0.9.64 (S2 measures, R1 §5.6): items waiting, hours the oldest has waited, page decisions in 7 days and
+        their median wait in hours (None when there were none)."""
+        with self._lock:
+            self._expire()
+            now = self.clock()
+            firsts = [float(m.get("since") or m.get("at") or now) for m in self._missed.values()]
+            missed_requests = {k.split("|", 1)[0] for k in self._missed}
+            waiting = len(self._missed) + sum(1 for k in self._offered if k.split("|", 1)[0] not in missed_requests)
+            week = sorted(w for at, w in self._waits if now - at < WEEK)
+            median = None
+            if week:
+                mid = len(week) // 2
+                median = week[mid] if len(week) % 2 else (week[mid - 1] + week[mid]) / 2
+            return {"waiting": waiting, "oldest_h": round((now - min(firsts)) / 3600.0, 1) if firsts else None,
+                    "decided_7d": len(week), "median_wait_h": None if median is None else round(median / 3600.0, 1)}
 
     # ------------------------------------------------------------------ the page side (two steps)
     def _owner_ok(self, user_id: str) -> bool:
@@ -258,6 +284,9 @@ class Inbox:
             self._decisions[c["key"]] = {"choice": c["choice"], "at": self.clock(), "by": "page"}
             self._last_decision_at = self.clock()                 # 0.9.39
             item = self._missed.get(c["key"]) or self._offered.get(c["key"]) or {}
+            since = item.get("since") or item.get("at")                  # 0.9.64: how long it waited on the page
+            if since is not None:
+                self._waits = (self._waits + [[self.clock(), max(0.0, self.clock() - float(since))]])[-WAITS_MAX:]
             self._log = (self._log + [{"key": c["key"], "choice": c["choice"], "at": self.clock(),
                                        "stage": str(item.get("stage") or c["key"].split(":", 1)[0])[:16],
                                        "title": str(item.get("title") or "")[:120]}])[-LOG_MAX:]   # 0.9.35
