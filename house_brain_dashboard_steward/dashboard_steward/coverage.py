@@ -1,7 +1,8 @@
 """Live coverage ledger, data health, usage view and dashboard export (0.1.1). Pure computation, no I/O.
 
-* ``ledger``       the deletion-readiness ledger of ``tools/dashboard_steward/coverage_ledger.py`` (same rules,
-                   same output keys), run against the dashboards the Steward already read live (M2).
+* ``ledger``       the deletion-readiness ledger (0.1.3: ``dashboard_ledger``, entity ids plus content units; the
+                   offline tool ``tools/dashboard_steward/coverage_ledger.py`` imports the same module), run
+                   against the dashboards the Steward already read live (M2).
 * ``liveness``     which entity ids are live now: in the entity registry or in states, and not unavailable or
                    unknown for longer than ``dead_after_s`` (default 24 h).
 * ``data_health``  entities the main dashboard references that are unavailable, unknown or missing, with how
@@ -12,7 +13,7 @@
                    secret-looking values replaced by ``<set>`` (DATA_RETENTION_STANDARD AI-copy rule), with the
                    live canonical hash so the repository copy can be checked against Deployer scans.
 
-A dashboard is ``ready`` only when nothing live is missing. Readiness is necessary, not sufficient: deleting a
+A dashboard is ``ready`` only when no live entity and no content unit is missing (0.1.3). Readiness is necessary, not sufficient: deleting a
 dashboard still needs the owner's pop-up and an archive copy first.
 """
 from __future__ import annotations
@@ -21,10 +22,12 @@ import json
 import re
 from datetime import datetime, timezone
 
+from . import dashboard_ledger as DL
 from . import lovelace as L
 from .contracts import timestamp
+from .redact import _redact  # 0.1.3: the shared rules live in redact.py
 
-LEDGER_SCHEMA = "dashboard_steward_coverage_ledger.v1"
+LEDGER_SCHEMA = DL.SCHEMA                   # 0.1.3: v2 (v1 keys plus content units)
 DATA_HEALTH_SCHEMA = "dashboard_steward_data_health.v1"
 USAGE_SCHEMA = "dashboard_steward_usage.v1"
 EXPORT_SCHEMA = "dashboard_steward_export.v1"
@@ -32,31 +35,12 @@ BAD_STATES = ("unavailable", "unknown")
 DEAD_AFTER_S = 24 * 3600
 TIME_CATEGORIES = ("morning", "afternoon", "evening", "night")
 RE_URL_PATH = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
-_SECRET_KEY = re.compile(r"(token|password|passwd|secret|api_?key|access_?key|auth|credential|bearer)", re.I)
-_SECRET_QUERY = re.compile(r"((?:access_token|token|api_key|apikey|key|auth|password|signature|sig)=)[^&#\s\"']+",
-                           re.I)
 
 
-def ledger(candidate: dict, old: dict, live: set | None = None, retired: frozenset = frozenset()) -> dict:
-    """Byte-for-byte the rules of tools/dashboard_steward/coverage_ledger.ledger (a test proves parity)."""
-    have = set(L.walk(candidate).entity_ids())
-    out, total_missing = {}, set()
-    for name, cfg in old.items():
-        refs = set(L.walk(cfg).entity_ids())
-        dead = refs - live if live is not None else set()
-        alive = refs - dead
-        missing = alive - have - retired
-        out[name] = {
-            "refs": len(refs), "dead": len(dead), "covered": len(alive & have), "retired": len(alive & retired),
-            "missing": sorted(missing),
-            "missing_controls": sorted(e for e in missing if L.domain(e) in L.ACTUATOR_DOMAINS),
-            "ready": not missing,
-        }
-        total_missing |= missing
-    return {"schema": LEDGER_SCHEMA, "dashboards": out,
-            "total_missing": len(total_missing),
-            "total_missing_controls": sum(1 for e in total_missing if L.domain(e) in L.ACTUATOR_DOMAINS),
-            "live_list_used": live is not None}
+def ledger(candidate: dict, old: dict, live: set | None = None, retired: frozenset = frozenset(),
+           retired_units: frozenset = frozenset()) -> dict:
+    """0.1.3: the one implementation of the rules is ``dashboard_ledger.ledger`` (entity + content-unit ledger)."""
+    return DL.ledger(candidate, old, live, retired, retired_units)
 
 
 def _since(row: dict):
@@ -152,34 +136,19 @@ def usage_view(usage: dict, main_cfg: dict | None) -> dict:
             "pins": sorted(first), "by_category": cats}
 
 
-def _redact(v, count: list):
-    if isinstance(v, dict):
-        out = {}
-        for k, x in v.items():
-            if isinstance(k, str) and _SECRET_KEY.search(k) and isinstance(x, (str, int, float)) and x != "":
-                out[k] = "<set>"
-                count[0] += 1
-            else:
-                out[k] = _redact(x, count)
-        return out
-    if isinstance(v, list):
-        return [_redact(x, count) for x in v]
-    if isinstance(v, str):
-        new, n = _SECRET_QUERY.subn(lambda mt: mt.group(1) + "<set>", v)
-        count[0] += n
-        return new
-    return v
-
-
 def export(url_path: str, config, captured_at: float, version: str) -> dict:
     count = [0]
     redacted = _redact(config, count)
     return {"schema": EXPORT_SCHEMA, "url_path": url_path, "steward_version": version,
             "captured_at": datetime.fromtimestamp(captured_at, timezone.utc).isoformat(),
-            "live_config_sha256": L.config_sha256(config), "exported_config_sha256": L.config_sha256(redacted),
+            # 0.1.3 (review R1): the unredacted hash only when nothing was redacted; otherwise a file handed to a chat
+            # would let anyone recover a short PIN or password by trying candidates at the <set> place.
+            "live_config_sha256": L.config_sha256(config) if count[0] == 0 else None,
+            "exported_config_sha256": L.config_sha256(redacted),
             "redactions": count[0],
             "hash_note": ("exported == live: the file is the exact live config" if count[0] == 0 else
-                          "values were replaced by <set>; compare live_config_sha256 with the Deployer scan"),
+                          "values were replaced by <set>; the live hash is withheld; compare exported_config_sha256 with a "
+                          "Deployer snapshot (same redaction)"),
             "views": len(config.get("views", [])) if isinstance(config, dict) and isinstance(config.get("views"), list) else 0,
             "config": redacted}
 

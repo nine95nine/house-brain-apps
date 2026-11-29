@@ -52,17 +52,27 @@ def coverage_html(cov: dict) -> bytes:
                                  f"<b>{_E(str((cov or {}).get('main', '')))}</b>.</p>")
     rows = "".join(
         f"<tr><td>{_E(k)}</td><td>{d['refs']}</td><td>{d['dead']}</td><td>{d['covered']}</td>"
-        f"<td>{len(d['missing'])}</td><td>{len(d['missing_controls'])}</td><td>{'yes' if d['ready'] else 'no'}</td></tr>"
+        f"<td>{len(d['missing'])}</td><td>{len(d['missing_controls'])}</td>"
+        f"<td>{d.get('units', 0)}</td><td>{len(d.get('units_missing', []))}</td>"
+        f"<td>{'yes' if d['ready'] else 'no'}</td></tr>"
         for k, d in sorted(cov["dashboards"].items()))
     detail = "".join(
         f"<details><summary>{_E(k)}: {len(d['missing'])} missing</summary><p>"
         + "<br>".join(_E(e) + (" <b>(control)</b>" if e in d["missing_controls"] else "") for e in d["missing"])
         + "</p></details>" for k, d in sorted(cov["dashboards"].items()) if d["missing"])
+    # 0.1.3: content units (text, templates, conditional, picture, iframe, custom cards) not on the main dashboard
+    units = "".join(
+        f"<details><summary>{_E(k)}: {len(d['units_missing'])} content units missing</summary><p>"
+        + "<br>".join(f"<code>{_E(u['hash'])}</code> {_E(u['preview'])}" for u in d["units_missing"])
+        + "</p></details>" for k, d in sorted(cov["dashboards"].items()) if d.get("units_missing"))
     return _page("Coverage", f"<p>Against the main dashboard <b>{_E(cov['main'])}</b>. Missing in total: "
-                 f"{cov['total_missing']} (controls {cov['total_missing_controls']}). Dead = {_E(cov['dead_rule'])}."
-                 f" Ready is necessary, not sufficient: deleting still needs your pop-up and an archive copy.</p>"
+                 f"{cov['total_missing']} (controls {cov['total_missing_controls']}), content units "
+                 f"{cov.get('total_units_missing', 0)}. Dead = {_E(cov['dead_rule'])}."
+                 f" Ready needs both lists empty, and is necessary, not sufficient: deleting still needs your "
+                 f"pop-up and an archive copy.</p>"
                  f"<table><tr><th>Dashboard</th><th>Refs</th><th>Dead</th><th>Covered</th><th>Missing</th>"
-                 f"<th>Controls</th><th>Ready</th></tr>{rows}</table>{detail}"
+                 f"<th>Controls</th><th>Units</th><th>Units missing</th><th>Ready</th></tr>{rows}</table>"
+                 f"{detail}{units}"
                  f"<p><a href='coverage.json'>JSON</a></p>")
 
 
