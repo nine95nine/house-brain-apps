@@ -504,6 +504,7 @@ class AppDetail:
     privileges: tuple[tuple[str, str], ...]
     services: tuple[str, ...]      # e.g. ("mqtt:provide",)
     installed: bool
+    update_available: bool | None = None   # 0.9.66: the Supervisor's own flag; None when the reply has no bool
 
 
 @dataclass(frozen=True)
@@ -856,7 +857,9 @@ def _detail(slug: str, data: Any, *, installed: bool) -> AppDetail:
                      state=state if state in SAFE_STATES else "unknown", stage=str(data.get("stage") or "")[:16],
                      homeassistant=_min_core(data.get("homeassistant")),
                      available=data.get("available") if isinstance(data.get("available"), bool) else None,
-                     privileges=privileges, services=services, installed=installed)
+                     privileges=privileges, services=services, installed=installed,
+                     update_available=(data.get("update_available")
+                                       if isinstance(data.get("update_available"), bool) else None))
 
 
 def fingerprint(secret: str) -> str:

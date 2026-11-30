@@ -89,6 +89,28 @@ def VERSION_OF() -> str:
     return VERSION
 
 
+def _offer_changed(current, rev: Review, *, automatic: bool) -> str:
+    """0.9.66 apply guard (Saturday improvement 1, owner-accepted 2026-11-28, "Stack after 0.9.65"): re-read the
+    live offer after the backup and right before the Supervisor write. Returns a short reason code when the
+    reviewed offer no longer stands, else "". A missing ``version_latest`` is a refusal (the old fallback to
+    ``rev.to_version`` is removed). An automatic install also refuses when the Supervisor itself says there is no
+    update (``update_available`` False; unknown is not a refusal) and a non-routine (``unknown``) bump such as an
+    older version re-advertised; the explicit owner path (``automatic=False``) keeps exact unusual offers."""
+    if automatic and getattr(current, "update_available", None) is False:
+        return "no_update_available"
+    if current.version_latest is None:
+        return "latest_missing"
+    if current.version_latest == current.version:
+        return "no_update_available"
+    if current.version != rev.from_version:
+        return "installed_changed"
+    if current.version_latest != rev.to_version:
+        return "offer_changed"
+    if automatic and rev.bump == "unknown":
+        return "automatic_unknown_bump"
+    return ""
+
+
 def request_id_for(slug: str, version: str) -> str:
     rid = re.sub(r"[^a-z0-9-]+", "-", f"upd-{slug[:36]}-{version[:20]}".lower()).strip("-")
     return rid[:64]
@@ -529,10 +551,12 @@ class Updater:
                 txn.update(stage="BACKED_UP", backup=bslug)
                 self.j.save_txn(txn)
                 current = self.ha.app_detail(slug)
-                if current.version != rev.from_version or (current.version_latest or rev.to_version) != rev.to_version:
+                stale = _offer_changed(current, rev, automatic=automatic)
+                if stale:
+                    self.j.audit(rid, "UPDATE_OFFER_CHANGED", slug=slug, reason=stale)
                     self.j.clear_txn()
-                    return Outcome(rid, REFUSED, ["the App or its offered version changed since the review; "
-                                                  "nothing was updated"], {"backup": bslug})
+                    return Outcome(rid, REFUSED, ["the App or its offered version changed since the review "
+                                                  f"({stale}); nothing was updated"], {"backup": bslug})
                 if lease is not None:
                     lease.check()                          # 0.9.1: still ours, before the update starts
                 txn["stage"] = "UPDATING"

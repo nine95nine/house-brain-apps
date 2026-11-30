@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.9.66
+
+**What changed:** right before Maintenance updates one of your Apps, it now checks the update offer one last time.
+If the update was pulled, replaced by a different version, already installed, or Home Assistant no longer shows the
+new version, it stops, keeps the backup it just made, and updates nothing.
+
+**Why it helps you:** an update that changed in the last moment is never installed by mistake. Until now, if Home
+Assistant briefly stopped showing the new version, the update still went ahead. Automatic installs are stricter:
+they also stop when Home Assistant says there is no update or when the "new" version is not a normal step up.
+Updates you approve yourself work as before.
+
+**Anything to watch:** nothing to set up. Now and then an update may show "the App or its offered version changed
+since the review (reason)" and be offered again later; that is the new check doing its job, not a fault.
+
+Technical details: **Apply guard: check the offer again right before the update** (Saturday improvement 1, owner-accepted 2026-11-28,
+"Stack after 0.9.65"; brief P3 of #2029 7258182172; build review
+`docs/validation/HB454_MAINTENANCE_0_9_66_APPLY_GUARD_DESIGN_REVIEW_2026-11-29.md`). Contains 0.9.65 unchanged
+otherwise. No new option.
+
+- After the App backup and right before the one Supervisor update call, the live offer is read again
+  (`_offer_changed`). The update stops, the backup is kept and nothing is updated when: Home Assistant reports no
+  newer version (`latest_missing`; until now a missing latest version fell back to the reviewed one and the update
+  went ahead), the offer was withdrawn or already applied (`no_update_available`), the installed version changed
+  (`installed_changed`) or another version is offered (`offer_changed`). An **automatic** install also stops on the
+  Supervisor's own "no update" flag and on a version that is not a normal step up, such as an older version
+  offered again (`automatic_unknown_bump`). The owner's explicit approval of an exact unusual offer still proceeds.
+- One new journal line `UPDATE_OFFER_CHANGED` with the reason code; the refusal text keeps its old wording and adds
+  the reason in brackets.
+- `AppDetail` gains the Supervisor's `update_available` flag (a bool, or none when the reply has none). Read only.
+- No new call, host, option or entity. $0. `CONTROL_AUTHORITY` unchanged (it only refuses more).
 ## 0.9.65
 
 **Family cause sensor** (family cause code, prompt Q5-B; owner pop-up "Family cause code" → "Build (Recommended)",

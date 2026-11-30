@@ -20,7 +20,10 @@ bug-fix updates at night.
    - *low risk*: none of the above.
 2. **Ask.** Your phone shows the App, versions, the review and the plan. Approve needs Face ID.
 3. **Backup.** A backup of **that App only** is made and checked before anything changes.
-4. **Update.** Only that App is updated. Home Assistant itself is not updated or restarted.
+4. **Update.** Only that App is updated. Home Assistant itself is not updated or restarted. Right before the update (from 0.9.66) it
+   reads the offer again and stops, keeping the backup, if the update is gone, was replaced by another version,
+   was already installed, or Home Assistant no longer reports a newer version; an automatic install also stops
+   when Home Assistant says there is no update or the new version is not a normal step up.
 5. **Health watch** (3 minutes by default). The App must be running (if it was running before),
    Home Assistant must answer and stay healthy, and Apps that rely on it must still be running.
 6. **Automatic restore.** If the watch fails, that App's backup is restored and the version is
