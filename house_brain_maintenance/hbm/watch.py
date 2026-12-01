@@ -62,6 +62,11 @@ NOT_FIXED = "NOT_FIXED"
 # 0.9.41 (fail-safe chat hand-off 2026-10-31): a fix the owner approved that left no result within this long gets a
 # terminal "no result" line on the tracking issue and the problem's message (the App restarted while it ran).
 FIX_RESULT_SECONDS = 30 * 60
+# 0.9.67 (P-HBM-CRIT, owner pop-up 2026-11-29 "Page after 3 misses"): a critical fix ask that rang this many times in
+# a row with no answer (same problem, same severity and title) stops ringing and waits on the page (page first).
+MISSED_RINGS_TO_PAGE = 3
+# 0.9.67: an approved power cycle whose problem stays open is not offered again for this long (it stays visible).
+POWER_CYCLE_HOLD_SECONDS = 24 * 3600
 REVIEWER_SILENT_SECONDS = 24 * 3600      # 0.9.41: the morning summary says so every day of a long reviewer outage
 # 0.9.23: a report comment this App posted (its address is the message link)
 PAGE_FIX_KINDS = ("restart_app", "start_app", "reload_entry", "apply_suggestion", "relabel_stats", "auto_backup",
@@ -180,6 +185,8 @@ class Watcher:
         st.setdefault("core_quiet_until", 0.0)        # 0.9.45: no auto-fix within 10 min after Core was unreadable
         st.setdefault("stopped_since", {})
         st.setdefault(PR.FP_DOC_KEY, {})               # 0.9.19: problem fingerprints (what each one says)
+        st.setdefault("missed_rings", {})              # 0.9.67: key -> {n, sig}: rung fix asks with no answer in a row
+        st.setdefault("cycle_hold", {})                # 0.9.67: key -> when an approved power cycle of it ran
         return st
 
     def _since(self, st: dict) -> dict:
@@ -541,6 +548,8 @@ class Watcher:
             del st["open"][key]
             st["declined"].pop(key, None)
             st["asked"].pop(key, None)
+            st["missed_rings"].pop(key, None)                              # 0.9.67: a new episode rings again
+            st["cycle_hold"].pop(key, None)
             if self.messenger is not None:      # 0.9.18: its message says "resolved" (no new push)
                 self.messenger.store.resolve(key)
         for f in push_now[:MAX_PUSH_PER_CHECK]:
@@ -1234,14 +1243,17 @@ class Watcher:
             lines.append(f"- and {total - 6} more (details on GitHub)")
         if cleared:
             lines.append(f"Fixed/cleared: {len(cleared)} ({'; '.join(c[:40] for c in cleared[:3])})")
-        lines += extra
+        if extra:                                                            # 0.9.67 D1: a block of their own
+            lines += [""] + extra
         title = f"Maintenance: {total} to look at" if items else "Maintenance: problems cleared"
         if n_decide:                                                         # 0.9.64
             title = (f"Maintenance: {total} to look at, {n_decide} to decide" if items
                      else f"Maintenance: {n_decide} to decide")
         text = self._markdown("morning summary", items, cleared)
-        for line in extra + tail:
-            text = text.replace("\n\n_Posted by", f"\n- {line}\n\n_Posted by", 1)
+        block = extra + tail                  # 0.9.67 D1: their own block, never under "Cleared since last report"
+        if block:
+            also = "\n".join(f"- {line}" for line in block)
+            text = text.replace("\n\n_Posted by", f"\n\n**Also in this report:**\n{also}\n\n_Posted by", 1)
         if needs_machine:
             text += "\n" + needs_machine                                     # 0.9.50 B4: never a review line
         url = self._post(text)                                               # 0.9.23: first, for the link
@@ -1277,6 +1289,7 @@ class Watcher:
         st["asks"] = [t for t in st["asks"] if now - t < 86400]
         st["power_cycles"] = [t for t in st["power_cycles"] if now - t < 86400]
         cycles = st["power_cycles"]
+        st["cycle_hold"] = {k: t for k, t in st["cycle_hold"].items() if now - float(t) < POWER_CYCLE_HOLD_SECONDS}
         power_ok = len(cycles) < self.p.power_cycles_per_day and \
             (not cycles or now - max(cycles) >= self.p.power_cycle_gap_seconds)
 
@@ -1284,7 +1297,8 @@ class Watcher:
             if approval.decided("FIX", f"fix-{f.key}"[:80]):    # 0.9.0: decided on the Maintenance page
                 return True
             if f.action.kind == "power_cycle":
-                return power_ok and now - st["asked"].get(f.key, 0) >= self.p.power_cycle_gap_seconds
+                return (power_ok and now - st["asked"].get(f.key, 0) >= self.p.power_cycle_gap_seconds
+                        and f.key not in st["cycle_hold"])          # 0.9.67: approved, did not help: 24 h hold
             return now - st["asked"].get(f.key, 0) >= self.p.reask_hours * 3600
         candidates = [f for f in current.values()
                       if f.action and st["open"].get(f.key, {}).get("polls", 0) >= CONFIRM_POLLS
@@ -1299,7 +1313,11 @@ class Watcher:
             auto = self._auto_fix(st, f, now)
             if auto is not None:
                 return auto
-        rings = approval.rings("FIX", f.severity == I.CRITICAL)   # 0.9.64: page first lists it without a push
+        sig = f"{f.severity}|{f.title}"[:200]                     # 0.9.67: "got worse" = a changed severity/title
+        mr = st["missed_rings"].get(f.key)
+        misses = int(mr.get("n") or 0) if isinstance(mr, dict) and mr.get("sig") == sig else 0
+        urgent = f.severity == I.CRITICAL and misses < MISSED_RINGS_TO_PAGE   # 0.9.67: 3 misses -> page only
+        rings = approval.rings("FIX", urgent)                    # 0.9.64: page first lists it without a push
         if rings and len(st["asks"]) >= self.p.max_fix_asks_per_day and not approval.decided("FIX", f"fix-{f.key}"[:80]):
             # Daily limit reached: tell (once) instead of asking.
             if not st["asked"].get(f.key):
@@ -1317,14 +1335,15 @@ class Watcher:
                  f"Fix: {f.action.label}. Nothing else is changed.",
                  "Approve to run it now; Reject and I won't ask again while this problem stays.",
                  f"Request: {rid}"]
-        self.j.audit(rid, "APPROVAL_REQUESTED", job="FIX", fix=f.action.kind)
+        self.j.audit(rid, "APPROVAL_REQUESTED", job="FIX", fix=f.action.kind, missed_rings=misses)
         decision = approval.ask(self.ha, self.s.notify_service, self.s.owner_user_id, stage="FIX",
                                 title=f"Maintenance: fix {f.title[:60]}?", message="\n".join(lines),
                                 timeout=self.s.approval_timeout, require_auth=self.s.require_auth,
                                 board=self.s.board, open_url=self.s.open_url,
                                 should_stop=getattr(self.s, "should_stop", None),
-                                urgent=f.severity == I.CRITICAL)        # 0.9.64: a critical problem's fix rings
+                                urgent=urgent)        # 0.9.64: a critical problem's fix rings (0.9.67: 3 misses)
         self.j.audit(rid, "APPROVAL_" + decision.outcome, channel=decision.channel)
+        self._count_missed_ring(f.key, sig, misses, urgent and rings, decision, rid)
         if decision.outcome == approval.REJECT:
             st = self._state()
             st["declined"][f.key] = True
@@ -1335,6 +1354,7 @@ class Watcher:
         if f.action.kind == "power_cycle":
             st = self._state()
             st["power_cycles"].append(self.clock())
+            st["cycle_hold"][f.key] = self.clock()             # 0.9.67: not offered again for 24 h while it stays
             self.j.save_doc(DOC, st)
         st = self._state()                      # 0.9.41: every approved fix ends in a result line, whatever happens
         st["fix_running"][rid] = {"at": self.clock(), "key": f.key, "label": f.action.label[:80], "title": f.title[:120],
@@ -1346,8 +1366,10 @@ class Watcher:
             outcome, note = NOT_FIXED, net.redact(f"the fix stopped with an error ({type(err).__name__})")[:200]
         self.j.audit(rid, "FIX_" + outcome, fix=f.action.kind, note=note[:200])
         if self.messenger is not None:          # 0.9.23: the result on the problem's own message too
+            held = (" I will not offer the power cycle again for 24 hours while this problem stays open."
+                    if f.action.kind == "power_cycle" else "")            # 0.9.67: the hold is said where it shows
             self.messenger.store.note_fix(f.key, (f"Fixed: {note}" if outcome == FIXED
-                                                  else f"The fix did not help: {note}"))
+                                                  else f"The fix did not help: {note}{held}"))
         title = f"Maintenance: {'fixed' if outcome == FIXED else 'not fixed'}"
         body = f"{f.title}\n{note}" + ("" if outcome == FIXED else "\nNext: " + " ".join(f.steps[:2]))
         self._say("result", title, happened=f.title,
@@ -1361,6 +1383,22 @@ class Watcher:
         st["fix_running"].pop(rid, None)
         self.j.save_doc(DOC, st)
         return outcome
+
+    def _count_missed_ring(self, key: str, sig: str, misses: int, rang: bool, decision, rid: str) -> None:
+        """0.9.67: an answer (Approve or Reject, any channel) clears the count; a rung critical ask that timed out with
+        no answer adds one (a lost socket or a shutdown is not the owner's miss). The third miss in a row is audited
+        once (``FIX_RINGS_PAUSED``): from then on this problem waits on the page until it changes or clears."""
+        st = self._state()
+        if decision.outcome in (approval.APPROVE, approval.REJECT):
+            if st["missed_rings"].pop(key, None) is not None:
+                self.j.save_doc(DOC, st)
+            return
+        if not rang or decision.outcome != approval.TIMEOUT or decision.channel:
+            return
+        st["missed_rings"][key] = {"n": misses + 1, "sig": sig}
+        self.j.save_doc(DOC, st)
+        if misses + 1 == MISSED_RINGS_TO_PAGE and approval.page_first_now():
+            self.j.audit(rid, "FIX_RINGS_PAUSED", misses=misses + 1)
 
     def _fix_watchdog(self, st: dict, now: float) -> None:
         """0.9.41: an approved fix whose result never landed (the App or Core restarted while it ran) gets its

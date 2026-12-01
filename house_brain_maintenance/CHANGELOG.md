@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.9.67
+
+**What changed:** when Maintenance asks your phone to approve a fix for a critical problem and 3 asks in a row for that
+same problem go unanswered, it stops ringing for it. The ask waits on the Maintenance page (Needs your decision) and in
+the noon "to decide" list. It rings again only if the problem gets worse or changes, clears and comes back, or you
+start it from the page. After you approve a power cycle of the pool Wi-Fi extender that does not bring iAquaLink back,
+it is not offered again for 24 hours. In the noon summary, the extra lines ("Decide:", "Asks:", settings, "Timing:")
+now have their own heading instead of sitting under "Cleared since last report".
+
+**Why it helps you:** your phone was asked about 12 times a day, through the night, to approve the same extender power
+cycle. Now it asks at most 3 times and then waits for you on the page, and a power cycle that did not help is not
+repeated every 30 minutes.
+
+**Anything to watch:** nothing to set up. A critical problem that you leave unanswered three times no longer rings;
+look at the Maintenance page or the noon summary for it. Repairs after a failed update, the OS roll-back and asks you
+start yourself still ring as before.
+
+Technical details: brief P-HBM-CRIT (#2029 7265946951; owner pop-ups "Page after 3 misses (Recommended)" 2026-11-29 and
+"Build it (Recommended)" 2026-11-30); build review `docs/validation/MAINTENANCE_0_9_67_DESIGN_REVIEW_2026-11-30.md`.
+`watch.py`: `missed_rings` (3, reset on an answer, a changed severity or title, or a clear), `cycle_hold` (24 h),
+audit `FIX_RINGS_PAUSED` and `missed_rings` on `APPROVAL_REQUESTED`; summary block D1. Contains 0.9.66 unchanged
+otherwise. No new option.
+
 ## 0.9.66
 
 **What changed:** right before Maintenance updates one of your Apps, it now checks the update offer one last time.

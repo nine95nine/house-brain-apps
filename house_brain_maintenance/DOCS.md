@@ -252,7 +252,9 @@ updates **to**. The result is posted on the tracking issue.
 - It never reboots, stops, removes or updates anything as a fix, and never touches itself.
 - **Pool Wi-Fi extender** (`extender_plug_entity`): when iAquaLink has been offline for 10 minutes it can
   offer to power-cycle the extender's smart plug (off 10 s, on, checked). Only that plug, only after your
-  Approve, at most 3 times a day. Leave the option empty to get the manual steps instead.
+  Approve, at most 3 times a day. Leave the option empty to get the manual steps instead. From 0.9.67, after a power
+  cycle you approved that did not bring iAquaLink back, it is not offered again for 24 hours while the problem stays
+  (the problem's message says so); it is offered again after that, or at once if the problem clears and comes back.
 - **UPnP router not found** (0.4.1): when the UPnP/IGD integration can't find the router, it reads, for a few
   seconds and without changing anything, what Home Assistant hears announced on the network. The alert then says
   the real cause and the right steps: the router stopped announcing UPnP (turn UPnP on / restart the router), the
@@ -1206,7 +1208,9 @@ with their AI review verdict, and one line counts phone asks in 24 hours, page d
 how many still wait.
 
 Your phone still asks at once for: a Core update that fixes a security advisory in the installed version, a safe fix
-for a **critical** problem, the reload or undo after an update broke something, the OS roll-back after a failed boot,
+for a **critical** problem (from 0.9.67: until 3 of those asks in a row for the same problem go unanswered; then it
+waits on the page and in the noon "to decide" list, and rings again only if the problem changes, clears and comes
+back, or you start it), the reload or undo after an update broke something, the OS roll-back after a failed boot,
 anything you start from the page ("Ask me again"), and asks the page cannot decide (staging a local App source, the
 weekly batch, a restore drill, the ESPHome switch, moving an App to the store build).
 
@@ -1221,5 +1225,9 @@ on you: N decisions, oldest D days".
 ("### Nightly main suite sentinel") appeared on #454 in the last 30 hours and the weekly Sense audit ("**Weekly Sense
 audit") on #1261 in the last 8 days. A missing one is a warning in the problem list with what to look at; it clears
 when the next report appears. It only reads GitHub.
+
+From 0.9.67 the extra lines of the noon summary ("Decide:", "Asks:", settings, "Timing:" and the like) have their
+own heading, **Also in this report**, on the tracking issue, and their own block in the phone text, instead of
+appearing under "Cleared since last report".
 
 To go back to the old behaviour, install 0.9.63 from the store (no option switches page first off).
