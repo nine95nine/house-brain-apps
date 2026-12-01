@@ -7,13 +7,16 @@ the old names stay reserved for the spa, so dashboards must be re-pointed, not t
 ``house_brain_dashboard_scan_request.v1`` (read-only, lookup allowance, asks first like every lookup)
     Lists the dashboards (``lovelace/dashboards/list`` plus the default one), reads each config
     (``lovelace/config``) and counts whole-name occurrences of each requested entity id in its strings. It also
-    asks ``search/related`` which automations, scripts, scenes and groups use each entity. Output (``DBS1``):
-    per dashboard its url path, mode, config SHA-256 and counts; per entity the related ids. Never dashboard
-    content: no titles of cards, no other entity ids, no text.
+    asks ``search/related`` which automations, scripts, scenes and groups use each entity. Output (``DBS2``,
+    0.3.56): per dashboard its url path, mode, config **tag** and counts; per entity the related ids. Never
+    dashboard content: no titles of cards, no other entity ids, no text. The tag is an HMAC-SHA256 of the canonical
+    config under a key kept only in this App's ``/data`` (``dashboard_tag_key``): 0.3.43-0.3.55 posted a plain
+    SHA-256, which with a redacted copy let a short secret (a PIN) be found by trying candidates (finding P1,
+    ``docs/validation/DEPLOYER_0_3_56_SCAN_HASH_DESIGN_REVIEW_2026-11-29.md``). No plain config hash is posted.
 
 ``house_brain_dashboard_rename_request.v1`` (changes Home Assistant; asks first, DEPLOY stage)
-    For one storage-mode dashboard: the config must still hash to ``expect_config_sha256`` (else nothing is
-    changed); every whole-name occurrence of each ``renames`` key is replaced by its value, and the count must
+    For one storage-mode dashboard: the config's tag must still equal ``expect_config_sha256`` (the ``tag=`` the
+    scan printed; a value from a scan before 0.3.56 refuses as stale, and nothing is changed); every whole-name occurrence of each ``renames`` key is replaced by its value, and the count must
     equal ``expect_replacements``. After Approve: a partial Home Assistant backup, the old config saved in this
     App's ``/data`` (the Undo copy), ``lovelace/config/save``, then a read-back that must hash to the new config.
     If the read-back differs, the old config is saved back. No file under ``/config/packages`` changes and nothing
@@ -22,13 +25,18 @@ the old names stay reserved for the spa, so dashboards must be re-pointed, not t
 ``house_brain_dashboard_undo_request.v1`` (asks first, DEPLOY stage)
     Puts back the config saved by an earlier rename, only while the dashboard still hashes to what that rename
     wrote (so a later owner edit is never overwritten).
+
+``house_brain_dashboard_snapshot_request.v1`` (0.3.54, read-only, lookup allowance, asks first like every lookup)
+    Parsed here (closed shape: no field but the common ones); run by ``hbd/dashboard_snapshot.py``.
 """
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 from dataclasses import dataclass
 
 from . import approval, net
@@ -37,7 +45,9 @@ from .manifest import RE_REQUEST_ID, REQUESTERS, ManifestError
 SCAN_SCHEMA = "house_brain_dashboard_scan_request.v1"
 RENAME_SCHEMA = "house_brain_dashboard_rename_request.v1"
 UNDO_SCHEMA = "house_brain_dashboard_undo_request.v1"
-KINDS = {SCAN_SCHEMA: "scan", RENAME_SCHEMA: "rename", UNDO_SCHEMA: "undo"}
+SNAPSHOT_SCHEMA = "house_brain_dashboard_snapshot_request.v1"   # 0.3.54, read-only (hbd/dashboard_snapshot.py)
+KINDS = {SCAN_SCHEMA: "scan", RENAME_SCHEMA: "rename", UNDO_SCHEMA: "undo", SNAPSHOT_SCHEMA: "snapshot"}
+READ_ONLY_KINDS = ("scan", "snapshot")
 
 SCAN_OK = "DASHBOARD_SCAN_OK"
 SCAN_FAILED = "DASHBOARD_SCAN_FAILED"
@@ -57,6 +67,9 @@ RE_URL_PATH = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 RE_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 RELATED_KINDS = ("automation", "script", "scene", "group")
 UNDO_DIR = "dashboard_undo"
+TAG_KEY_FILE = "dashboard_tag_key"       # 0.3.56: 32 random bytes, 0600, never posted, logged or journalled
+TAG_KEY_BYTES = 32
+TAG_DOMAIN = b"hbd-dashboard-config-tag-v1\n"
 
 
 @dataclass(frozen=True)
@@ -116,7 +129,8 @@ def parse(raw_bytes: bytes) -> DashboardRequest:
         raise ManifestError("SCHEMA_VERSION")
     required = {"schema", "request_id", "requested_by", "tracking_issue"}
     required |= {"scan": {"entities"}, "rename": {"dashboard", "expect_config_sha256", "renames",
-                                                   "expect_replacements"}, "undo": {"undo_of"}}[which]
+                                                   "expect_replacements"}, "undo": {"undo_of"},
+                 "snapshot": set()}[which]
     if required - set(data):
         raise ManifestError("MISSING_KEY", sorted(required - set(data))[0])
     if set(data) - required - {"note", "title"}:
@@ -133,6 +147,8 @@ def parse(raw_bytes: bytes) -> DashboardRequest:
         if not isinstance(data.get(text_key, ""), str) or len(data.get(text_key, "")) > 2000:
             raise ManifestError("TYPE", text_key)
     digest = hashlib.sha256(raw_bytes).hexdigest()
+    if which == "snapshot":     # 0.3.54: no field steers what is read; every dashboard, always
+        return DashboardRequest("snapshot", rid, data["requested_by"], issue, digest)
     if which == "scan":
         ents = data["entities"]
         if (not isinstance(ents, list) or not ents or len(ents) > MAX_ENTITIES or len(set(map(str, ents))) != len(ents)
@@ -172,8 +188,41 @@ def parse(raw_bytes: bytes) -> DashboardRequest:
 # ---------------------------------------------------------------- pure helpers (tested directly)
 def config_sha256(config) -> str:
     """Canonical JSON (sorted keys, no spaces, UTF-8): the same dashboard always hashes the same."""
-    return hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":"),
-                                     ensure_ascii=False).encode("utf-8")).hexdigest()
+    return hashlib.sha256(_canonical(config)).hexdigest()
+
+
+def _canonical(config) -> bytes:
+    return json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def config_tag(config, key: bytes) -> str:
+    """0.3.56: the keyed fingerprint that leaves the house (scan lines, rename facts and reasons). Without the key
+    a guess at a secret in the config cannot be checked against it, unlike a plain SHA-256 (finding P1)."""
+    if not isinstance(key, bytes) or len(key) != TAG_KEY_BYTES:
+        raise ValueError("tag key must be 32 bytes")
+    return hmac.new(key, TAG_DOMAIN + _canonical(config), hashlib.sha256).hexdigest()
+
+
+def tag_key(data_dir: str) -> bytes:
+    """The tag key in ``data_dir``; created on first use, replaced when damaged (old scans then refuse as stale)."""
+    path = os.path.join(data_dir, TAG_KEY_FILE)
+    try:
+        with open(path, "rb") as fh:
+            key = fh.read(TAG_KEY_BYTES + 1)
+        if len(key) == TAG_KEY_BYTES:
+            return key
+    except FileNotFoundError:
+        pass
+    key = secrets.token_bytes(TAG_KEY_BYTES)
+    os.makedirs(data_dir, exist_ok=True)
+    tmp = f"{path}.tmp-{secrets.token_hex(4)}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(key)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    return key
 
 
 def _token(entity: str) -> re.Pattern:
@@ -257,9 +306,9 @@ class DashboardError(RuntimeError):
         self.code = code
 
 
-def scan_lines(ha, entities) -> list[str]:
+def scan_lines(ha, entities, key: bytes) -> list[str]:
     dashboards = list_dashboards(ha)
-    lines = [f"DBS1 dashboards={len(dashboards)} entities={len(entities)}"]
+    lines = [f"DBS2 dashboards={len(dashboards)} entities={len(entities)}"]
     for d in dashboards:
         name = d["url_path"] or "(default)"
         try:
@@ -272,7 +321,7 @@ def scan_lines(ha, entities) -> list[str]:
         total = sum(counts.values())
         views = len(cfg.get("views", [])) if isinstance(cfg.get("views"), list) else 0
         found = " ".join(f"{e}={n}" for e, n in counts.items() if n)
-        lines.append(f"D {name} mode={d['mode']} sha={config_sha256(cfg)} views={views} refs={total}"
+        lines.append(f"D {name} mode={d['mode']} tag={config_tag(cfg, key)} views={views} refs={total}"
                      + (f" {found}" if found else ""))
     for e in entities:
         try:
@@ -308,7 +357,7 @@ def _write_undo(data_dir: str, request_id: str, payload: dict) -> None:
 
 
 # ---------------------------------------------------------------- runners (called from main after parsing)
-def run_scan(engine, req: DashboardRequest):
+def run_scan(engine, req: DashboardRequest, data_dir: str):
     from .engine import REJECTED, TIMED_OUT, Result
 
     engine.j.audit(req.request_id, "RECEIVED", digest=req.digest, requested_by=req.requested_by, kind="dashboard_scan")
@@ -320,7 +369,7 @@ def run_scan(engine, req: DashboardRequest):
     if outcome != approval.APPROVE:
         return Result(REJECTED if outcome == approval.REJECT else TIMED_OUT, [outcome])
     try:
-        lines = scan_lines(engine.ha, req.entities)
+        lines = scan_lines(engine.ha, req.entities, tag_key(data_dir))
     except Exception as err:  # noqa: BLE001
         return Result(SCAN_FAILED, [f"scan stopped: {net.redact(str(err))[:200]}"])
     return Result(SCAN_OK, [], {"lookup_output": "\n".join(lines)[:20000]})
@@ -337,15 +386,23 @@ def run_rename(engine, req: DashboardRequest, data_dir: str, dry_run: bool):
     except Exception as err:  # noqa: BLE001
         return Result(RENAME_FAILED, [f"dashboard {name} could not be read: "
                                       f"{getattr(err, 'code', type(err).__name__)}; nothing changed"])
-    sha_before = config_sha256(before)
+    try:
+        key = tag_key(data_dir)
+    except OSError as err:
+        return Result(RENAME_FAILED, [f"tag key unavailable ({type(err).__name__}); nothing changed"])
+    raw_before = config_sha256(before)          # plain hashes stay in this App (Undo copy, read-back)
+    # 0.3.56: the binding is the keyed tag (HMAC-SHA256) the scan posted; only tags are ever posted.
+    sha_before = config_tag(before, key)
     if sha_before != req.expect_config_sha256:
-        return Result(RENAME_FAILED, [f"dashboard {name} changed since the scan (sha {sha_before[:12]}); "
-                                      "nothing changed. Scan again."], {"config_sha256": sha_before})
+        return Result(RENAME_FAILED, [f"dashboard {name} does not match the scan (changed since, or scanned before "
+                                      f"0.3.56; tag {sha_before[:12]}); nothing changed. Scan again."],
+                      {"config_tag": sha_before})
     after, n = apply_renames(before, req.renames)
     if n != req.expect_replacements:
         return Result(RENAME_FAILED, [f"{n} replacements, expected {req.expect_replacements}; nothing changed"],
                       {"replacements": n})
-    sha_after = config_sha256(after)
+    raw_after = config_sha256(after)
+    sha_after = config_tag(after, key)
     message = (f"{req.request_id} from {req.requested_by}\nDashboard {name}: replace {n} references\n"
                + "\n".join(f"{o} -> {nw}" for o, nw in req.renames)
                + "\nA Home Assistant backup is taken first and the old dashboard is kept for Undo. No restart.")
@@ -353,7 +410,7 @@ def run_rename(engine, req: DashboardRequest, data_dir: str, dry_run: bool):
                           engine.s.timing.approval_timeout)
     if outcome != approval.APPROVE:
         return Result(REJECTED if outcome == approval.REJECT else TIMED_OUT, [outcome])
-    facts = {"dashboard": name, "replacements": n, "config_sha256_before": sha_before, "config_sha256_after": sha_after}
+    facts = {"dashboard": name, "replacements": n, "config_tag_before": sha_before, "config_tag_after": sha_after}
     if dry_run:
         return Result("DRY_RUN_OK", ["Dry-run mode: the dashboard was not changed."], facts)
     try:
@@ -362,20 +419,21 @@ def run_rename(engine, req: DashboardRequest, data_dir: str, dry_run: bool):
         return Result(RENAME_FAILED, [f"backup failed ({getattr(err, 'code', type(err).__name__)}); nothing changed"],
                       facts)
     _write_undo(data_dir, req.request_id, {"dashboard": req.dashboard, "config": before,
-                                           "sha_before": sha_before, "sha_after": sha_after})
+                                           "sha_before": raw_before, "sha_after": raw_after})
     try:
         save_config(engine.ha, req.dashboard, after)
-        readback = config_sha256(read_config(engine.ha, req.dashboard))
+        read = read_config(engine.ha, req.dashboard)
+        readback, shown = config_sha256(read), "tag " + config_tag(read, key)[:12]
     except Exception as err:  # noqa: BLE001
-        readback = f"error:{getattr(err, 'code', type(err).__name__)}"
-    if readback == sha_after:
+        readback = shown = f"error:{getattr(err, 'code', type(err).__name__)}"
+    if readback == raw_after:
         return Result(RENAMED, [f"Dashboard {name}: {n} references renamed. Undo: file a dashboard undo request "
                                 f"with undo_of {req.request_id}."], facts)
-    reasons = [f"read-back did not match ({readback[:24]})"]
+    reasons = [f"read-back did not match ({shown[:40]})"]
     try:
         save_config(engine.ha, req.dashboard, before)
         reasons.append("the old dashboard was saved back" if config_sha256(read_config(engine.ha, req.dashboard))
-                       == sha_before else "UNDO CHECK FAILED: compare the dashboard with the backup")
+                       == raw_before else "UNDO CHECK FAILED: compare the dashboard with the backup")
     except Exception as err:  # noqa: BLE001
         reasons.append(f"UNDO FAILED ({getattr(err, 'code', type(err).__name__)}): restore from the backup")
     return Result(RENAME_FAILED, reasons, facts)

@@ -130,7 +130,8 @@ def _message(req, before, source) -> str:
         have = set(dashboard_d5.inventory([before])["controls"])
         new = [c for c in inv["controls"] if c not in have]
         n = len(req.plan["operations"])
-        body = (f"COPY {n} section/card(s) verbatim from {req.source_dashboard} "
+        what = f"{n} section/card(s)" if not _badge_ops(req) else _parts(req, before, source)
+        body = (f"COPY {what} verbatim from {req.source_dashboard} "
                 f"({req.expect_source_config_sha256[:12]}) to the end. Source not changed.\n"
                 f"Templates: {'yes' if inv['templates'] else 'no'}; custom cards: "
                 f"{'yes' if inv['custom_cards'] else 'no'}; entities: {len(inv['entities'])}.\n"
@@ -155,6 +156,13 @@ def _message(req, before, source) -> str:
                 + (("Removes controls: " + _compact(diff["removed"]) + "\n") if diff["removed"]
                    else "Removes no control.\n")
                 + (("New actions: " + ", ".join(diff["actions_added"]) + "\n") if diff["actions_added"] else ""))
+        # 0.3.55 (item f): readouts the promote drops. Listed when it fits one tap; otherwise the count only
+        # (a count is never a cut list).
+        gone = diff["readouts_removed"]
+        listed = ("Removes readouts: " + _compact(gone) + "\n") if gone else "Removes no readout.\n"
+        if gone and len(head + body + listed + tail) > APPROVAL_MESSAGE_LIMIT:
+            listed = f"Removes readouts: {len(gone)} (too many for one tap; the done report lists up to 60).\n"
+        body += listed
         text = head + body + tail
         if len(text) > APPROVAL_MESSAGE_LIMIT:
             raise dashboard_d5.D5Refused("PROMOTE_DIFF_TOO_LONG_FOR_ONE_TAP")
@@ -176,6 +184,19 @@ def _message(req, before, source) -> str:
     if len(text) > APPROVAL_MESSAGE_LIMIT:
         raise dashboard_d5.D5Refused("APPROVAL_TEXT_TOO_LONG")
     return text
+
+
+def _badge_ops(req) -> int:
+    return sum(1 for op in req.plan["operations"] if op.get("op") == "append_view_badges")
+
+
+def _parts(req, before, source) -> str:
+    """0.3.55: what a transplant with badge ops copies, by part type ("1 section(s), 22 badge(s))."""
+    ops = req.plan["operations"]
+    badges = sum(1 for p, _t in dashboard_d5.transplant_copies(req, before, source) if p[2] == "badges")
+    counts = [(sum(1 for op in ops if op.get("op") == "copy_section"), "section(s)"),
+              (sum(1 for op in ops if op.get("op") == "copy_card"), "card(s)"), (badges, "badge(s)")]
+    return ", ".join(f"{n} {name}" for n, name in counts if n)
 
 
 def _canon(value) -> bytes:
@@ -324,7 +345,9 @@ def run(engine, req: dashboard_d5.D5Request, data_dir: str, dry_run: bool, *,
                 diff = dashboard_d5.control_diff(before, result)
                 facts["navigation_rebased"] = rebased
                 facts.update({"source_dashboard": req.source_dashboard,
-                              "controls_added": diff["added"][:60], "controls_removed": diff["removed"][:60]})
+                              "controls_added": diff["added"][:60], "controls_removed": diff["removed"][:60],
+                              "readouts_removed_total": len(diff["readouts_removed"]),
+                              "readouts_removed": diff["readouts_removed"][:60]})
                 return Result(PROMOTED, ["D5 promoted its own dashboard byte for byte; Undo is available."], facts)
             try:
                 same, source_unchanged = _transplant_readback(engine.ha, req, before, source)
@@ -338,12 +361,15 @@ def run(engine, req: dashboard_d5.D5Request, data_dir: str, dry_run: bool, *,
                           "source_config_sha256": req.expect_source_config_sha256,
                           "source_unchanged_after": source_unchanged,
                           "copied_count": len(req.plan["operations"]),
+                          "copied_badges": sum(1 for p, _t in dashboard_d5.transplant_copies(req, before, source)
+                                               if p[2] == "badges"),
                           "copied_controls": inv["controls"][:60],
                           "copied_entities_total": len(inv["entities"]),
                           "copied_entities": inv["entities"][:60],
                           "copied_actions": inv["actions"][:20],
                           "templates": inv["templates"], "custom_cards": inv["custom_cards"]})
-            return Result(TRANSPLANTED, ["D5 copied the sections/cards verbatim; Undo is available."], facts)
+            return Result(TRANSPLANTED, ["D5 copied the sections/cards/badges verbatim; Undo is available."]
+                          if _badge_ops(req) else ["D5 copied the sections/cards verbatim; Undo is available."], facts)
         if current_hash == req.expect_config_sha256:
             return Result(FAILED, ["D5 write not applied; original remains unchanged."])
         return Result(FAILED_MANUAL, [

@@ -26,6 +26,7 @@ from . import (
     dashboard_d5_owned,
     dashboard_d5_runner,
     dashboard_d5_recovery,
+    dashboard_snapshot,
     dashboards,
     diagnose,
     forensics,
@@ -525,7 +526,7 @@ class Service:
             self._reask_refused(request_id, digest, rq.reask_of, "REASK_ORIGINAL_CHANGED", "changed", issue)
             return False
         dash = dashboards.kind(original_raw)
-        if dash == "scan":   # 0.3.46: a read-only scan is re-filed, like a lookup
+        if dash in dashboards.READ_ONLY_KINDS:   # 0.3.46: a read-only scan is re-filed, like a lookup (0.3.54: snapshot)
             self._reask_refused(request_id, digest, rq.reask_of, "REASK_LOOKUP", "", issue)
             return False
         if dash is not None:
@@ -671,7 +672,8 @@ class Service:
         self.finish(request_id, req.digest, req.tracking_issue, result, key=key)
 
     def _dashboard(self, request_id: str, raw: bytes, digest: str, key: str) -> None:
-        """0.3.43: the read-only dashboard scan, or the owner-approved dashboard rename / undo."""
+        """0.3.43: the read-only dashboard scan, or the owner-approved dashboard rename / undo; 0.3.54: the read-only
+        dashboard snapshot (hbd/dashboard_snapshot.py)."""
         try:
             req = dashboards.parse(raw)
         except ManifestError as err:
@@ -681,7 +683,7 @@ class Service:
             self.finish(request_id, digest, req.tracking_issue,
                         Result(REFUSED, ["request_id does not match its directory"]), key=key)
             return
-        limited = self._limit_reason(request_id, lookup=req.kind == "scan")
+        limited = self._limit_reason(request_id, lookup=req.kind in dashboards.READ_ONLY_KINDS)
         if limited:
             self.j.audit(request_id, "RATE_LIMITED")
             self.diag.add(limited)
@@ -690,7 +692,10 @@ class Service:
             return
         engine = self.ensure_engine()
         if req.kind == "scan":
-            result = dashboards.run_scan(engine, req)
+            result = dashboards.run_scan(engine, req, self._data_dir())   # 0.3.56: tag key in /data
+        elif req.kind == "snapshot":   # 0.3.54: read-only; parts are posted on the tracking issue before the result
+            result = dashboard_snapshot.run(engine, req, lambda body: self.gh.comment(req.tracking_issue, body),
+                                            VERSION)
         elif req.kind == "rename":
             result = dashboards.run_rename(engine, req, self._data_dir(), self.o.dry_run)
         else:
@@ -1340,7 +1345,7 @@ class Service:
             probe = writer_probe.is_probe(raw)      # 0.3.21: likewise
             legacy = legacy_migrate.kind(raw)       # 0.3.23 (#985 M4/M5): likewise
             companion = companion_setup.kind(raw)   # 0.3.30: "key" (lookup-like) or "setup" (owner-approved change)
-            dash = dashboards.kind(raw)              # 0.3.43: "scan" (lookup-like) or "rename"/"undo" (changes)
+            dash = dashboards.kind(raw)              # 0.3.43: "scan" (lookup-like) or "rename"/"undo" (changes); 0.3.54 "snapshot" (lookup-like)
             d5 = dashboard_d5.is_d5(raw)            # 0.3.50: closed dashboard create/patch; 0.3.52 replace/transplant
             if selected and legacy != legacy_migrate.UNSELECT:
                 # A selection waits for the next start; new results would not be in the moved history.

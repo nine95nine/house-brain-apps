@@ -47,6 +47,14 @@ existing dashboard stay refused, as in R1.
   live toggle/slider), and such a card must set ``show_header_toggle: false``
   (hui-entities-card.ts computeShowHeaderToggle shows a toggle-all switch
   when a titled card holds two toggleable entities, whatever the row type).
+
+0.3.55 (record DEPLOYER_0_3_55_BADGE_APPEND_DESIGN_REVIEW_2026-11-23): a third
+transplant op, ``append_view_badges``, appends view badges verbatim from a
+source view's ``badges`` or ``header.badges`` onto the TARGET view's
+``badges`` list. The pinned frontend (113f90eb) renders badges only from
+``view.badges``; ``header`` is never written. A badge already on the target
+view (canonical JSON) is refused, never skipped. Each badge is one copied
+subtree, so inventory, owner tap, read-back and Undo are the transplant's.
 """
 from __future__ import annotations
 
@@ -83,6 +91,8 @@ RE_PROPOSAL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,100}$")
 RE_VIEW_PATH = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 RE_SOURCE_URL = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")   # any storage/YAML dashboard address (not the default)
 MAX_TRANSPLANT_CONTROLS = 200
+MAX_BADGES_PER_OP = 40                      # 0.3.55
+BADGE_SOURCE_KEYS = ("badges", "header.badges")   # 0.3.55: where a source view keeps badges
 # Domains read when listing the entities a transplant copies (strings, templates included).
 READ_DOMAINS = frozenset({
     "sensor", "binary_sensor", "weather", "person", "sun", "zone", "device_tracker", "camera", "image",
@@ -319,7 +329,7 @@ def parse(raw: bytes) -> D5Request:
                "PLAN_OPERATIONS")
     kinds = {"patch": {"add_card", "add_section", "add_view", "set_view_field"},
              "create": {"new_dashboard"}, "replace": {"replace_config"},
-             "transplant": {"copy_section", "copy_card"},
+             "transplant": {"copy_section", "copy_card", "append_view_badges"},
              "promote": {"promote"}, "adopt": {"adopt"}}[kind]
     for op in ops:
         _refuse_if(not isinstance(op, dict) or op.get("op") not in kinds,
@@ -695,12 +705,55 @@ def _transplant(plan: dict, before, source):
             target_cards.append(copy.deepcopy(subtree))
             pointer = (("views", ti, "cards", len(target_cards) - 1) if tsec is None
                        else ("views", ti, "sections", tsec, "cards", len(target_cards) - 1))
-        else:   # parse admits only the two kinds above
+        elif kind == "append_view_badges":
+            copied.extend(_append_badges(op, cfg, source, seen))
+            continue
+        else:   # parse admits only the three kinds above
             raise D5Refused("PLAN_KIND_REFUSED")
         _refuse_if(key in seen, "TRANSPLANT_DUPLICATE")
         seen.add(key)
         copied.append((pointer, copy.deepcopy(subtree)))
     return cfg, copied
+
+
+def _append_badges(op: dict, cfg: dict, source: dict, seen: set) -> list:
+    """0.3.55: append the selected source badges verbatim to the target view's ``badges``."""
+    _refuse_if(set(op) != {"op", "source_view", "source_key", "badges", "target_view"}, "OP_FIELDS")
+    key_name = op["source_key"]
+    _refuse_if(key_name not in BADGE_SOURCE_KEYS, "BADGE_SOURCE_KEY")
+    _, sview = _source_view(source, op["source_view"])
+    holder = sview if key_name == "badges" else sview.get("header")
+    items = holder.get("badges") if isinstance(holder, dict) else None
+    if not isinstance(items, list) or not items:     # an if (not _refuse_if) so the type checker narrows
+        raise D5Refused("SOURCE_BADGES_NOT_FOUND")
+    want = op["badges"]
+    if want == "all":
+        picks = list(range(len(items)))
+    else:
+        _refuse_if(not isinstance(want, list) or not want
+                   or any(type(i) is not int for i in want)
+                   or any(b <= a for a, b in zip(want, want[1:], strict=False))
+                   or not 0 <= want[0] or not want[-1] < len(items), "BADGE_SELECTION")
+        picks = list(want)
+    _refuse_if(len(picks) > MAX_BADGES_PER_OP, "TOO_MANY_BADGES")
+    ti, tview = _source_view(cfg, op["target_view"])
+    _refuse_if("strategy" in tview, "TARGET_VIEW_IMMUTABLE")
+    target = tview.setdefault("badges", [])
+    _refuse_if(not isinstance(target, list), "TARGET_BADGES_SHAPE")
+    have = {_canonical(b) for b in target}
+    out = []
+    for i in picks:
+        badge = items[i]
+        _refuse_if(not isinstance(badge, (dict, str)), "SOURCE_BADGE_SHAPE")
+        ident = ("append_view_badges", op["source_view"], key_name, i)
+        _refuse_if(ident in seen, "TRANSPLANT_DUPLICATE")
+        seen.add(ident)
+        canon = _canonical(badge)
+        _refuse_if(canon in have, "BADGE_ALREADY_ON_TARGET_VIEW")
+        have.add(canon)
+        target.append(copy.deepcopy(badge))
+        out.append((("views", ti, "badges", len(target) - 1), copy.deepcopy(badge)))
+    return out
 
 
 def at_pointer(config, pointer):
@@ -808,6 +861,9 @@ def control_diff(before, after) -> dict:
     old, new = inventory([before]), inventory([after])
     return {"added": sorted(set(new["controls"]) - set(old["controls"])),
             "removed": sorted(set(old["controls"]) - set(new["controls"])),
+            # 0.3.55 (brief item f): readouts (entities that cannot change the house) the new config drops.
+            "readouts_removed": sorted((set(old["entities"]) - set(old["controls"]))
+                                       - set(new["entities"])),
             "actions_added": sorted(set(new["actions"]) - set(old["actions"])),
             "templates": new["templates"], "custom_cards": new["custom_cards"]}
 

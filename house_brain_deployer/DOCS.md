@@ -17,6 +17,19 @@ lease (and, if Home Assistant was already restarted, it is restarted once more o
 If the write lease is lost, it stops touching files and keeps the recovery intent for a fresh,
 authorized recovery. You get a result notification.
 
+## D5 view badges and promote readouts (source v0.3.55)
+
+A transplant request (`house_brain_dashboard_transplant_request.v1`) can also carry `append_view_badges` operations:
+`{"op": "append_view_badges", "source_view": "<path or index>", "source_key": "badges" | "header.badges",
+"badges": "all" | [ascending indices], "target_view": "<path or index>"}`. The chosen badges are copied unchanged from
+the source view onto the end of the target view's **`badges`** list, at most 40 per operation. That is the only place
+Home Assistant draws badges; a view's `header` is never written. A badge already on that target view is refused
+(`BADGE_ALREADY_ON_TARGET_VIEW`), never skipped silently, so name the indices you want. Your phone counts the parts
+("3 badge(s)") and lists every entity, control and action as for any transplant. After any transplant, revise that
+dashboard with another transplant or a promote: replace re-checks everything with the card rules and refuses copied
+content. Promote now also tells you which **readouts** (entities that cannot change the house) it removes: the list
+when it fits one tap, otherwise the count.
+
 ## D5 promote and adopt (source v0.3.53)
 
 `house_brain_dashboard_promote_request.v1` makes one D5-created dashboard an exact copy of another D5-created dashboard
@@ -95,14 +108,23 @@ one lookup.
 ## Dashboards: scan and rename (0.3.43)
 
 - **Scan** (`house_brain_dashboard_scan_request.v1`): read-only. After your Approve, it lists your dashboards and
-  counts where the named entities appear, and which automations and scripts use them. Only counts, SHA-256
-  fingerprints and entity ids are posted; no dashboard content.
+  counts where the named entities appear, and which automations and scripts use them. Only counts, keyed
+  fingerprints (`tag=`, 0.3.56) and entity ids are posted; no dashboard content. The tag is an HMAC-SHA256 under a
+  key kept only in this App's `/data`, so it cannot be used to guess a PIN or password in a dashboard (0.3.43-0.3.55
+  posted a plain SHA-256, which could).
 - **Rename** (`house_brain_dashboard_rename_request.v1`): one dashboard, named entity ids replaced by new ones. It runs
-  only if the dashboard is unchanged since the scan and the number of replacements matches. Your phone shows the
+  only if the dashboard is unchanged since the scan (its tag equals the `expect_config_sha256` you copied from the
+  scan; a scan made before 0.3.56 is refused, scan again) and the number of replacements matches. Your phone shows the
   dashboard, the renames and the count. After Approve: a Home Assistant backup, the old dashboard kept for Undo, the
   save, and a check that the saved dashboard is exactly the renamed one. No restart.
 - **Undo** (`house_brain_dashboard_undo_request.v1` with `undo_of`): puts the old dashboard back, but only if nobody
   has edited it since the rename. YAML-mode dashboards cannot be changed (Home Assistant refuses the save).
+- **Snapshot** (`house_brain_dashboard_snapshot_request.v1`, 0.3.54): read-only. After your Approve it reads every
+  dashboard and the entity list and posts a copy of all dashboards on the request's issue, as `DSNAP1` comment parts
+  followed by the usual result. Values that look secret (tokens in addresses, keys named like `api_key`) are replaced by
+  `<set>`. Nothing in Home Assistant changes. At most one posted snapshot per 24 hours; a re-ask is refused (file a new
+  request). A chat rebuilds and checks it with `tools/dashboard_steward/snapshot_unpack.py`, which also computes the
+  coverage ledger with the Dashboard Steward's own rules.
 
 ## Stop recording busy entities (0.3.31)
 

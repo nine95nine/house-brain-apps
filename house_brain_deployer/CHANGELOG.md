@@ -1,5 +1,104 @@
 # Changelog
 
+## 0.3.56 — 2026-11-29: dashboard scans no longer give away hints about PINs or passwords
+
+**What changed.** When the Deployer looks through your dashboards (a "scan"), it posts a short summary on GitHub. Until
+now that summary included a plain fingerprint of each dashboard. If a dashboard held a short secret, such as an alarm
+PIN, someone could use that fingerprint to work the secret out by trying guesses. The fingerprint is now locked with a
+private key that never leaves this App, so it can't be used to guess anything. The same fix covers three other places
+that showed the fingerprint: rename results, the "dashboard changed" message and the "save check failed" message.
+
+**Why it helps you.** Secrets inside your dashboards stay private, and renaming entities in a dashboard still checks
+that the dashboard hasn't changed since you scanned it.
+
+**Anything to watch.**
+- If you scanned a dashboard **before** this update and then ask for a rename, it will say "Scan again" and change
+  nothing. Just run the scan again (one read-only tap) and use the new result.
+- Undo of a rename made before this update still works.
+- Nothing else changes: no restart and no new settings.
+
+<details><summary>Technical details</summary>
+
+Not merged, published, installed or live qualified merely because this changelog is present. Design review (R3 v3):
+`docs/validation/DEPLOYER_0_3_56_SCAN_HASH_DESIGN_REVIEW_2026-11-29.md`. Owner pop-ups 2026-11-29 "Design and build
+now", "Build it (Recommended)", "Merge after #1961 (Recommended)". Finding P1 (High, since 0.3.43).
+- Scan lines are `DBS2 … tag=<HMAC-SHA256 of the canonical config>` (were `DBS1 … sha=<plain SHA-256>`). Key: 32 random
+  bytes in `/data/dashboard_tag_key` (0600), created on first use, replaced when damaged, never posted, logged or
+  journalled.
+- A rename binds to the tag (`expect_config_sha256`, name and shape unchanged); a pre-0.3.56 value refuses as stale,
+  with no migration window and no different reply.
+- Facts `config_tag_before/after` (were `config_sha256_*`); stale and read-back reasons carry tags or an error code.
+  Undo copy shape unchanged; no new outcome, ledger field or history file (rollback-safe).
+- Tests `tests/house_brain_deployer/test_dashboard_scan_tag_0356.py`; mutants ST01-ST08
+  (`tests/house_brain_deployer/mutation_scan_tag_0356.py`); `mutation.py` DB01-DB11 unchanged and killed.
+
+</details>
+
+## 0.3.55 — 2026-11-23 (D5 view badges appended verbatim; promote tap states removed readouts; SOURCE ONLY; built on 0.3.54)
+
+**In plain words.** This update lets the House Brain copy the small status chips (for example "Indoor", "Outdoor",
+"Hottest") from your old Home, Environmental and Engineering dashboards onto Home Center, so you can later delete those
+old dashboards without losing anything.
+- The chips are copied exactly as they are and shown in the normal badge row at the top of the Home Center page.
+- On the old dashboards they were saved in a spot Home Assistant never draws, so you may be seeing them for the first
+  time.
+- Nothing is copied until you approve it on your phone. Each copy keeps a backup and an Undo.
+- When a dashboard is replaced by a newer test version, your phone now also lists the sensor readings that would
+  disappear, not only the controls.
+- This update also includes 0.3.54, which was never released on its own. It lets an AI ask for a read-only copy of
+  every dashboard (with secrets blanked out), posted to GitHub only after you tap Approve, at most once a day. It
+  changes nothing in your house.
+- **Watch for:** nothing changes by itself. The first chip copy to Home Center will arrive as a separate request on
+  your phone.
+
+**Not merged, published, installed or live qualified merely because this changelog is present.** Design review (R3 v3)
+before the build: `docs/validation/DEPLOYER_0_3_55_BADGE_APPEND_DESIGN_REVIEW_2026-11-23.md`. Owner pop-ups 2026-11-23
+"Separate small update" and "Visible badge row (Recommended)".
+- **`append_view_badges`**, a third op of the transplant request: copies view badges unchanged from a source view's
+  `badges` or `header.badges` onto the end of a D5-owned target view's `badges`. The pinned frontend (`113f90eb`)
+  draws badges only from `view.badges`, so `header` is never written (finding R-1). Each badge is one copied part with
+  its own pointer, so source hash binding, D5 ownership, the owner's tap (entities, controls, actions), backup, Undo,
+  re-check after the tap, per-part read-back and restart recovery are the transplant's, unchanged. Refused:
+  `BADGE_SOURCE_KEY`, `SOURCE_BADGES_NOT_FOUND`, `BADGE_SELECTION`, `TOO_MANY_BADGES` (over 40 per op),
+  `TARGET_BADGES_SHAPE`, `TARGET_VIEW_IMMUTABLE`, `SOURCE_BADGE_SHAPE`, `BADGE_ALREADY_ON_TARGET_VIEW` (never skipped),
+  `TRANSPLANT_DUPLICATE`.
+- **NDEC:** view `badges` may be added or extended, the old list kept as an exact prefix (`NDEC_BADGES_TYPE`,
+  `NDEC_BADGE_REMOVED`, `NDEC_BADGE_CHANGED_OR_MOVED`). `header` and every other view key stay frozen.
+- **Tap text:** a transplant with badges counts its parts ("1 section(s), 22 badge(s)"); a section/card-only transplant
+  shows the 0.3.54 text byte for byte. New fact `copied_badges`.
+- **Promote** (brief item f): the tap also states the readouts it removes (the list, or the count when the list does not
+  fit one tap; never a cut list). Facts `readouts_removed_total`, `readouts_removed` (first 60).
+- No new outcome, WebSocket method, permission or request schema. Tests:
+  `tests/test_hbd_dashboard_d5_badge_append.py` (incl. a composition run on the three archived live configs and the
+  Steward ledger); mutants M55-01 to M55-15 in `tests/house_brain_deployer/mutation_d5_0352.py`.
+
+## 0.3.54 — 2026-11-23 (read-only dashboard snapshot posted as issue comments; SOURCE ONLY; built on 0.3.53)
+
+**Not merged, published, installed or live qualified merely because this changelog is present.** Record:
+`docs/validation/DASHBOARD_SNAPSHOT_KIND_2026-11-23.md` (design D-A, owner pop-up 2026-11-23 "Build D-A"); Home Center
+deep dive R2 build 1.
+- **Snapshot** (`house_brain_dashboard_snapshot_request.v1`, new `hbd/dashboard_snapshot.py`): read-only, lookup
+  allowance, the owner's Approve first like every lookup. Reads `lovelace/dashboards/list`, `lovelace/config` (force
+  false) for each dashboard and `config/entity_registry/list`: all three were already allowed, with their guards
+  unchanged. **No new WebSocket or HTTP method; no write.** Posts every dashboard's config, redacted, with its live and
+  exported SHA-256, as `DSNAP1` comment parts (canonical JSON, zlib, base64, 58,000 characters a part, per-part and
+  whole sha256) on the tracking issue, then the result with the summary. The request has no field that steers what is
+  read.
+- **Why comments (finding F1):** this App's GitHub permissions stay `contents: read`, `issues: write`. A file on
+  `deploy/requests` would have needed `contents: write`, which reaches every branch.
+- **Redaction:** new `hbd/dashboard_redact.py` is a byte-identical copy of the Dashboard Steward's `redact.py`
+  (test-enforced), so the snapshot and the Steward export hash alike; `net.redact` also runs over the JSON.
+- **Bounds:** one posted snapshot per 24 hours (checked before asking); at most 16 parts, else no part posted; a part
+  that fails stops the run; 32 MiB of JSON; the 0.3.43 limits of 64 dashboards and 3 MiB per config; listed
+  dashboards it cannot take are counted (`dashboards_not_read`).
+- **Rollback-safe outcomes** (owner pop-up 2026-11-23 "Reuse scan results", R3 review N2): the snapshot records only
+  `DASHBOARD_SCAN_OK` / `DASHBOARD_SCAN_FAILED`, admitted since 0.3.44, so reinstalling 0.3.53 or older after a
+  snapshot still starts. The failure kind is the first word of the first reason (`SNAPSHOT_DAILY_LIMIT`,
+  `SNAPSHOT_READ_FAILED`, `SNAPSHOT_TOO_LARGE`, `SNAPSHOT_PARTIAL`). A snapshot re-ask is refused `REASK_LOOKUP`, like a
+  scan.
+- **No hash oracle:** the unredacted config hash is posted only when nothing was redacted (independent review R1).
+- Tests: `tests/house_brain_deployer/test_dashboard_snapshot.py`; mutants SN01–SN11 in `mutation.py`.
+
 ## 0.3.53 — 2026-11-23 (D5 promote and adopt: revise a dashboard that holds copied sections, and let the owner's own edits back in; SOURCE ONLY; built on 0.3.52)
 
 **Not merged, published, installed or live qualified merely because this changelog is present.** Design review run 2,
