@@ -108,6 +108,8 @@ class SystemUpdater:
         self.tiers = False                  # 0.9.57: update_mode tiers (Core x.y.1+ and OS join the weekly batch)
         self.evidence = None                # 0.9.57: evidence.Evidence
         self.batch = None                   # 0.9.57: batch.Batch
+        self.offers_at = 0.0                # 0.9.68: time of the last complete read of the Core/OS offers
+        self._read_ok = False
 
     # -- memory ------------------------------------------------------------------------
     def _mem(self) -> dict:
@@ -122,15 +124,24 @@ class SystemUpdater:
     # -- detection (read-only) -------------------------------------------------------------
     def pending(self) -> list[SystemInfo]:
         out = []
+        self._read_ok = True
         for kind in KINDS:
             try:
                 info = self.ha.system_info(kind)
             except (HAError, net.NetError):
+                self._read_ok = False           # 0.9.68: an incomplete read decides nothing about batch rows
                 continue                        # e.g. no /os/info on a non-OS install: nothing to offer
             if info.update_available and info.version and info.version_latest and info.version != info.version_latest:
                 out.append(info)
         self.offered = {i.kind: str(i.version_latest) for i in out}
         return out
+
+    def offer_snapshot(self):
+        """0.9.68: (time of the last complete read of the offers, the exact batch items offered then), or None before
+        the first complete read. Read only; the weekly batch uses it to drop rows that are settled."""
+        if not self.offers_at:
+            return None
+        return self.offers_at, frozenset(r["item"] for r in self.queue.values() if isinstance(r, dict) and r.get("item"))
 
     def waiting(self) -> list[dict]:
         """0.7.2: Core/OS updates still offered whose ask timed out (``waiting_reask``) or whose review is posted
@@ -231,6 +242,8 @@ class SystemUpdater:
             "kind": i.kind, "item": f"{i.kind}@{i.version_latest}", "name": LABEL[i.kind], "from": i.version,
             "to": i.version_latest, "state": (old.get(f"{i.kind}@{i.version_latest}") or {}).get("state", "")}
             for i in pending}
+        if self._read_ok:
+            self.offers_at = time.time()
 
         def note(key: str, state: str) -> None:
             if key in self.queue:
@@ -297,6 +310,7 @@ class SystemUpdater:
                     c = self.card(info, float(reviewed))
                     if c["verdict"] != EV.CLEAN:
                         note(key, "weekly batch: the evidence card is not clean; waits for the next batch: " + "; ".join(c["reasons"])[:160])
+                        self.batch.card_held(key, "; ".join(c["reasons"]))
                         self.evidence.post_once(c, VERSION_OF(), "held before the install")
                         continue
                     self.evidence.post_once(c, VERSION_OF(), "installing by itself (weekly batch)")

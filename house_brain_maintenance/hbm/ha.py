@@ -206,6 +206,12 @@ RECOVERY_READ_ENTITIES = frozenset({
     "binary_sensor.any_smoke_detected", "binary_sensor.any_co_detected", "climate.ecobee_thermostat",
     "sensor.sense_51446_l1_voltage", "sensor.enphase_solar_power_now",
 })
+# 0.9.68 (owner improvement 4 of 2026-11-27, #454 7221878250): the weather inputs read before and after a GoveeLife
+# (Marketplace/HACS) update, read only, so a changed weather feed is reported next to the install result.
+WEATHER_READ_ENTITIES = frozenset({
+    "binary_sensor.climate_outdoor_govee_units_valid", "binary_sensor.climate_thermal_weather_inputs_valid",
+    "binary_sensor.evap_local_weather_disagreement",
+})
 # 0.9.11: the one other entity it may read (credential heads-up), kept apart from the Recovery Report's own list.
 CREDENTIAL_READ_ENTITIES = frozenset({AI_CONNECTORS_ENTITY, AI_ACTIVITY_ENTITY,   # 0.9.17: + weekly AI activity
                                       AI_TILE_ENTITY})                           # 0.9.55: + AI heartbeat health
@@ -444,7 +450,8 @@ _STATIC_ALLOW: tuple[tuple[str, str], ...] = (
     ("GET", r"/core/logs"),
     ("GET", r"/core/logs/boots/-1"),
     ("GET", r"/core/api/states/(?:" + "|".join(re.escape(e) for e in sorted(RECOVERY_READ_ENTITIES
-                                                                           | CREDENTIAL_READ_ENTITIES)) + r")"),
+                                                                           | CREDENTIAL_READ_ENTITIES
+                                                                           | WEATHER_READ_ENTITIES)) + r")"),
     ("GET", r"/core/api/states/" + re.escape(DRIVE_BACKUP_ENTITY)),
     # 0.5.4 App log window: House Brain App logs by boot, and the host boot list (ids only)
     ("GET", r"/addons/(?:local|[0-9a-f]{8})_house_brain_[a-z0-9_]{1,60}/logs/boots/(?:0|-[1-5])"),
@@ -2520,7 +2527,8 @@ class HomeAssistant:
     # -- Recovery Report (0.3.0): read-only + its own persistent notification ----------
     def entity_state(self, entity_id: str) -> dict | None:
         """``{"state", "last_changed"}`` of one pinned entity, or None when it does not exist."""
-        if entity_id not in RECOVERY_READ_ENTITIES and entity_id not in CREDENTIAL_READ_ENTITIES:
+        if (entity_id not in RECOVERY_READ_ENTITIES and entity_id not in CREDENTIAL_READ_ENTITIES
+                and entity_id not in WEATHER_READ_ENTITIES):
             raise ForbiddenCall(f"entity {entity_id[:80]}")
         try:
             data = self._call("GET", f"/core/api/states/{entity_id}", timeout=15)

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import math
 import re
 import time
 
@@ -144,6 +145,20 @@ def crowd_check(count, threshold: int = FD.CROWD_THRESHOLD) -> tuple[str, str]:
     if int(count) >= threshold:
         return HOLD, f"{int(count)} new issues name this version on GitHub in {FD.CROWD_DAYS} days (threshold {threshold})"
     return CLEAN, f"{int(count)} new issues name this version on GitHub in {FD.CROWD_DAYS} days"
+
+
+def crowd_compare_check(info) -> tuple[str, str]:
+    """0.9.68 (D8 fault 1): the new release's issue count against the installed release's count at the same age.
+    Hold at ``max(CROWD_THRESHOLD, CROWD_RATIO x baseline + CROWD_MARGIN)``; unknown = wait (fail closed)."""
+    if not isinstance(info, dict) or not isinstance(info.get("count"), int) or not isinstance(info.get("baseline"), int):
+        return WAIT, "crowd regressions unknown (release dates, search or today's cap; no baseline)"
+    count, base, hours = int(info["count"]), int(info["baseline"]), int(info.get("hours") or 0)
+    limit = max(FD.CROWD_THRESHOLD, math.ceil(FD.CROWD_RATIO * base) + FD.CROWD_MARGIN)
+    age = f"{hours // 24} days" if hours >= 48 else f"{hours} hours"
+    state, _ = crowd_check(count, limit)
+    text = (f"{count} new issues name this version in its first {age}; {base} named {info.get('base_version')} "
+            f"at the same age")
+    return state, text + (f" (holds at {limit})" if state == HOLD else "")
 
 
 def security_check(info) -> tuple[str, str, bool]:
@@ -264,7 +279,8 @@ class Evidence:
         if kind in ("core", "os"):
             checks["held boards"] = boards_check(self.feeds.stable() if self.feeds is not None else None, kind, self.board, to_version)
         if crowd_repo:
-            checks["crowd regressions"] = crowd_check(self.feeds.crowd_count(crowd_repo, to_version) if self.feeds is not None else None)
+            checks["crowd regressions"] = crowd_compare_check(   # 0.9.68: against the installed release's count
+                self.feeds.crowd_compare(crowd_repo, to_version, from_version) if self.feeds is not None else None)
         if kind == "app" and slug:                                  # 0.9.58: proven undo path for minor/major Apps
             checks["reversibility"] = RV.check(self.j.ledger(), slug, bump, now)
         checks.update(extra)

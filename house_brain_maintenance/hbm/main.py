@@ -732,6 +732,7 @@ class Service:
                 self.batch = Batch(self.j, settings, self.report_text)
                 self.batch.ha = self.ha
                 self.updater.batch = self.entities.batch = self.system.batch = self.batch
+                self.batch.offers = self._batch_offers           # 0.9.68: settled rows leave the batch list
             from .drill import Drill                                             # 0.9.58
             from .soak import Soak
             self.soak = Soak(self.j, self.ha, self.report_text)
@@ -1226,6 +1227,14 @@ class Service:
         issue = m.tracking_issue or self.o.report_issue or None
         self.finish(m.request_id, m.job, m.digest, issue, Result(DONE if ok else REFUSED, [why], self.holds.summary()),
                     notify=False)
+
+    def _batch_offers(self) -> dict:
+        """0.9.68: each update engine's last complete read of its offers, for the weekly batch's settled rows."""
+        out = {}
+        for name, eng in (("app", self.updater), ("entity", self.entities), ("system", self.system)):
+            snap = getattr(eng, "offer_snapshot", None)
+            out[name] = snap() if callable(snap) else None
+        return out
 
     def poll_update_queue(self) -> None:
         """0.8.9: post the waiting list when it changed. Never stops the poll (a GitHub fault only waits)."""

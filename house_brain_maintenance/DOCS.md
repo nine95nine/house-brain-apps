@@ -698,6 +698,28 @@ Your decision of 2026-11-08: updates should not freeze when the paid AI chats ar
   version: 5 or more is a hard stop; at most 25 searches a day, over the cap counts as unknown), and *security* (OSV,
   CISA KEV and EPSS: a known exploited or high-probability advisory on the version you run makes the fix urgent, so
   the release-age wait drops to zero; security never holds an update).
+- **From 0.9.68 (the two-week review of tiers, your decision "Keep + fix"):**
+  - *Crowd regressions* compare against the version you have: the issues naming the new version since its GitHub
+    release are counted next to the issues that named your installed version in the same number of hours after *its*
+    release (at most 7 days). It holds at 1.5 times that count plus 10 (never below 5). Busy projects such as Home
+    Assistant Core no longer hold every release (2026.11.3 had 119 issues in a week against the old fixed 5). A
+    release date, count or baseline that cannot be read is unknown, and the card waits. Release dates are read once
+    (at most 20 reads a day) and kept.
+  - *The weekly list shows only what still waits.* Before each announcement and reminder, rows that a newer version
+    replaced, or that are no longer offered (already installed or withdrawn), leave the list; each is kept with its
+    reason in the App's records. Only an up-to-date, complete read of the offers decides that, and the install itself
+    still works only from the fresh exact offer, as before.
+  - *One result per Saturday.* When the window closes, one post on the tracking issue lists every update that was on
+    the list with what happened: installed and healthy, put back from the backup, kept back by its evidence card (with
+    why), already done or replaced, or not reached, and whether it is still offered now.
+  - *Marketplace warning.* Home Assistant refuses Marketplace (HACS) installs until you open the Marketplace once and
+    accept its warning. Maintenance now recognises that answer, updates nothing (the backup it made is kept), stops
+    retrying and shows one problem, "Marketplace (HACS) updates wait until you open the Marketplace once". Accepting
+    the warning is your decision. It tries again once a week, or at once when you approve the update on the
+    Maintenance page; the problem clears on the first install Home Assistant accepts.
+  - *GoveeLife weather checks.* Before and after a GoveeLife update, the App reads three weather inputs (Govee units
+    valid, thermal weather inputs valid, local weather disagreement). Any that was good before and is not after is
+    named in the result. This is a report only: nothing is undone because of it, and the App changes none of them.
 
 ## Rules first, then the free model — from 0.9.42
 

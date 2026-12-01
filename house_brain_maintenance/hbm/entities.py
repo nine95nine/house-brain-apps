@@ -43,6 +43,37 @@ WATCH_DOC = "firmware_watch"      # 0.9.36: one firmware install whose device ha
 PAUSE_DOC = "firmware_pause"      # 0.9.37: the device baseline behind a firmware pause (for the self-clear)
 JOBS = {"hacs": "UPDATE_HACS", "hacs_integration": "UPDATE_HACS", "firmware": "UPDATE_FIRMWARE"}
 NOTES_KEY = "platform_notes"      # 0.9.52: what the last discovery could not handle (kept for the Watcher's findings)
+# 0.9.68 (D8 fault 3): Home Assistant refuses every Marketplace (HACS) install with HTTP 500 "Open the Marketplace and
+# read the warning first, installing and updating work once it is accepted" until the owner accepts that warning once.
+MARKETPLACE_WARNING = "MARKETPLACE_WARNING_NOT_ACCEPTED"
+MARKETPLACE_KEY = "marketplace_block"
+MARKETPLACE_RETRY_DAYS = 7.0      # one automatic try a week (to notice the owner accepted it); a page decision tries now
+RE_MARKETPLACE = re.compile(r"read the warning first|warning[^\n]{0,80}\baccepted\b", re.IGNORECASE)
+MARKETPLACE_NOTE = ("waits: Home Assistant refuses Marketplace (HACS) updates until you open the Marketplace once and "
+                    "accept its warning (your decision); tried again once a week, or now if you approve it on the page")
+# 0.9.68 (owner improvement 4 of 2026-11-27): read-only weather checks before and after an update of these integrations;
+# each entity with the state it has when the weather inputs are good. Reported, never a reason to undo by itself.
+WEATHER_CHECKS = {
+    "goveelife": (("binary_sensor.climate_outdoor_govee_units_valid", "on"),
+                  ("binary_sensor.climate_thermal_weather_inputs_valid", "on"),
+                  ("binary_sensor.evap_local_weather_disagreement", "off")),
+}
+
+
+def marketplace_refused(err) -> bool:
+    """0.9.68: True for Home Assistant's "accept the Marketplace warning first" refusal (HTTP 500 with that text)."""
+    return getattr(err, "status", 500) == 500 and "500" in str(err) and bool(RE_MARKETPLACE.search(str(err)))
+
+
+def weather_change(before: dict | None, after: dict | None, domain: str) -> list[str]:
+    """0.9.68: the weather inputs that were good before the update and are not after it (plain lines)."""
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return []
+    out = []
+    for eid, good in WEATHER_CHECKS.get(domain or "", ()):
+        if before.get(eid) == good and after.get(eid) != good:
+            out.append(f"{eid} was {good} before the update and is {after.get(eid) or 'unreadable'} after it")
+    return out
 
 
 @dataclass
@@ -81,6 +112,8 @@ class EntityUpdater:
         self.queue: dict[str, dict] = {}    # 0.8.9: HACS/firmware updates offered and why they are (not) asked yet
         self.evidence = None                # 0.9.56: evidence.Evidence (tiers mode)
         self.batch = None                   # 0.9.57: batch.Batch (tier B weekly batch, tiers mode)
+        self.offers_at = 0.0                # 0.9.68: time of the last complete read of the HACS/firmware offers
+        self._blind = False
 
     # -- memory ------------------------------------------------------------------------
     def _mem(self) -> dict:
@@ -98,6 +131,7 @@ class EntityUpdater:
         """(entity, kind, HACS repository or None) for each update waiting that this engine handles."""
         if not self.p.enabled:
             self._note_platforms([], False)
+            self._blind = False
             return []
         held = self.p.hold | (self.holds.entity_ids() if self.holds is not None else frozenset())
         ents = [e for e in self.ha.update_entities()
@@ -115,6 +149,7 @@ class EntityUpdater:
                     raise
                 blind = True                    # 0.9.52: every HACS item stays unhandled (category None), and visible
         self._note_platforms(unknown, blind)
+        self._blind = blind                     # 0.9.68: a read without the HACS list is not complete
         out = []
         for ent in ents:
             repo = repos.get(ent.unique_id or "") if ent.platform in HACS_PLATFORMS else None
@@ -153,6 +188,19 @@ class EntityUpdater:
                 done="Nothing: I do not install a kind of update I do not know.",
                 if_ignored="The update stays waiting; nothing is installed.",
                 facts={"reason": UPDATE_PLATFORM_UNKNOWN, "platform": plat}))
+        block = self._mem().get(MARKETPLACE_KEY)
+        if isinstance(block, dict):                                     # 0.9.68 (D8 fault 3): one plain owner item
+            out.append(I.Finding(
+                "updates:marketplace_warning", "updates", I.WARNING,
+                "Marketplace (HACS) updates wait until you open the Marketplace once",
+                detail=(f"reason: {MARKETPLACE_WARNING}", f"last refused: {block.get('entity')} {block.get('to')}",
+                        f"tries: {block.get('tries')}"),
+                steps=("In Home Assistant, open the Marketplace (HACS) once and read its warning.",
+                       "Accepting it is your decision; it alone does not prove an update is safe for the house.",
+                       "Then approve the waiting update on the Maintenance page, or let the weekly try pick it up."),
+                done="I stopped trying Marketplace updates; I try once a week, or when you approve one on the page.",
+                if_ignored="Marketplace updates stay waiting; nothing is installed.",
+                facts={"reason": MARKETPLACE_WARNING}))
         if notes.get("hacs_list_unavailable"):
             out.append(I.Finding(
                 "updates:hacs_list_unavailable", "updates", I.WARNING,
@@ -164,6 +212,13 @@ class EntityUpdater:
                 if_ignored="Those updates stay waiting; nothing is installed.",
                 facts={"reason": HACS_LIST_UNAVAILABLE}))
         return out
+
+    def offer_snapshot(self):
+        """0.9.68: (time of the last complete read of the offers, the exact batch items offered then), or None before
+        the first complete read. Read only; the weekly batch uses it to drop rows that are settled."""
+        if not self.offers_at:
+            return None
+        return self.offers_at, frozenset(r["item"] for r in self.queue.values() if isinstance(r, dict) and r.get("item"))
 
     def _key(self, ent: UpdateEntity) -> str:
         return f"{ent.entity_id}@{ent.latest}"
@@ -287,6 +342,8 @@ class EntityUpdater:
         self.queue = {self._key(e): {"kind": k, "item": f"entity:{self._key(e)}", "name": e.title or e.entity_id,
                                      "from": e.installed, "to": e.latest,
                                      "state": (old.get(self._key(e)) or {}).get("state", "")} for e, k, _ in found}
+        if not self._blind:
+            self.offers_at = time.time()
 
         def note(key: str, state: str) -> None:
             if key in self.queue:
@@ -297,6 +354,9 @@ class EntityUpdater:
         for ent, kind, repo in found:
             key = self._key(ent)
             decided = decided_of(ent, kind)
+            if kind != "firmware" and not mem["declined"].get(key) and self._marketplace_waits(decided, mem):
+                note(key, MARKETPLACE_NOTE)                                   # 0.9.68 (D8 fault 3): no ask, no try
+                continue
             if not decided and not self._due(key, mem):
                 asked = mem["asked"].get(key)
                 n = int(mem["timeouts"].get(key) or 0)
@@ -346,6 +406,7 @@ class EntityUpdater:
                     else:
                         note(key, "weekly batch: the evidence card is not clean; waits for the next batch: "
                              + "; ".join((c or {}).get("reasons") or ["no evidence card"])[:160])
+                        self.batch.card_held(item, "; ".join((c or {}).get("reasons") or ["no evidence card"]))
                         if c is not None:                                    # 0.9.58: the owner sees why (once per card)
                             self.evidence.post_once(c, VERSION_OF(), "held before the install")
                         continue
@@ -492,6 +553,8 @@ class EntityUpdater:
                 if kind == "hacs_integration":
                     # 0.8.4: the configuration check before the install is the baseline for the one after it
                     txn["config_ok_before"] = self.ha.core_config_check()[0]
+                    if domain in WEATHER_CHECKS:                               # 0.9.68: read-only weather baseline
+                        txn["weather_before"] = self._weather(domain)
                 txn.update(stage="INSTALLING", started_at=time.time())
                 self.j.save_txn(txn)
                 self.j.audit(rid, "ENTITY_INSTALLING", entity=ent.entity_id, to=rev.to_version)
@@ -500,6 +563,17 @@ class EntityUpdater:
                                            timeout=self.p.firmware_seconds if kind == "firmware" else 600.0)
                 except (HAError, net.NetError) as err:
                     self.j.audit(rid, "INSTALL_CALL_ERROR", error=net.redact(str(err))[:200])
+                    if kind != "firmware" and marketplace_refused(err):        # 0.9.68: stop; one owner item
+                        self._marketplace_block(rid, ent.entity_id, rev.to_version)
+                        self.j.clear_txn()
+                        return Outcome(rid, REFUSED, [
+                            "Home Assistant refuses Marketplace (HACS) updates until you open the Marketplace once and "
+                            "accept its warning; nothing was updated (the backup is kept)",
+                            "not tried again by itself for a week; approving it on the Maintenance page tries it now"],
+                            {"backup": txn.get("backup"), "reason": MARKETPLACE_WARNING})
+                else:
+                    if kind != "firmware":
+                        self._marketplace_clear(rid)
                 if kind == "hacs_integration":
                     if not self._wait_installed(txn, rev.to_version, self.p.health_seconds):
                         return self._not_installed(txn)
@@ -532,6 +606,39 @@ class EntityUpdater:
             txn["no_restart"] = True                    # Core never loaded the new code: put the old files back only
             return self._rollback(txn, config_failed)
         return self._verify(txn)
+
+    # -- 0.9.68 Marketplace warning and weather checks ----------------------------------------------------------
+    def _marketplace_waits(self, decided: bool, mem: dict) -> bool:
+        block = mem.get(MARKETPLACE_KEY)
+        if not isinstance(block, dict) or decided:
+            return False
+        return time.time() - float(block.get("at") or 0) < MARKETPLACE_RETRY_DAYS * 86400
+
+    def _marketplace_block(self, rid: str, entity_id: str, version: str) -> None:
+        mem = self._mem()
+        first = not isinstance(mem.get(MARKETPLACE_KEY), dict)
+        mem[MARKETPLACE_KEY] = {"at": time.time(), "entity": entity_id[:120], "to": str(version)[:40],
+                                "tries": int((mem.get(MARKETPLACE_KEY) or {}).get("tries") or 0) + 1}
+        self._save(mem)
+        if first:
+            self.j.audit(rid, MARKETPLACE_WARNING, entity=entity_id[:120])
+
+    def _marketplace_clear(self, rid: str) -> None:
+        mem = self._mem()
+        if mem.pop(MARKETPLACE_KEY, None) is not None:
+            self._save(mem)
+            self.j.audit(rid, "MARKETPLACE_WARNING_CLEARED")
+
+    def _weather(self, domain: str) -> dict | None:
+        """{entity: state} of the weather inputs for ``domain``; None when any read fails (never judged)."""
+        out = {}
+        for eid, _good in WEATHER_CHECKS.get(domain, ()):
+            try:
+                st = self.ha.entity_state(eid)
+            except Exception:  # noqa: BLE001 - read only; unreadable = not judged
+                return None
+            out[eid] = (st or {}).get("state")
+        return out
 
     def _read(self, txn: dict) -> UpdateEntity | None:
         try:
@@ -652,8 +759,17 @@ class EntityUpdater:
             mem["successes"] = int(mem["successes"]) + 1
             self._save(mem)
             self.j.audit(rid, "ENTITY_HEALTHY", entity=txn["entity_id"], to=txn["to"])
-            return Outcome(rid, DONE, [f"updated {txn['entity_id']} {txn['from']} -> {txn['to']}; healthy after the "
-                                       "watch"], {"backup": txn.get("backup"), "automatic": txn.get("automatic")})
+            lines = [f"updated {txn['entity_id']} {txn['from']} -> {txn['to']}; healthy after the watch"]
+            facts = {"backup": txn.get("backup"), "automatic": txn.get("automatic")}
+            if "weather_before" in txn:                                  # 0.9.68: read-only weather check after
+                after = self._weather(txn.get("domain") or "")
+                worse = weather_change(txn["weather_before"], after, txn.get("domain") or "")
+                facts["weather_checks"] = {"before": txn["weather_before"], "after": after}
+                self.j.audit(rid, "WEATHER_CHECK", worse=len(worse), readable=after is not None)
+                lines.append("weather inputs after the update: " + ("; ".join(worse) + " (reported only; nothing was "
+                             "undone for it; look at the cooler's weather inputs)" if worse else
+                             "unchanged" if after is not None else "could not be read (not judged)"))
+            return Outcome(rid, DONE, lines, facts)
         mem = self._mem()
         mem["quarantine"][txn["entity_id"]] = txn["to"]
         self._save(mem)

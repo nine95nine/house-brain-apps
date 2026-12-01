@@ -8,6 +8,17 @@ approved update takes. On the phone ask, **Reject means Hold**: the whole batch 
 planned". On the Maintenance page every item still has its own Approve (installs at the next check) and Decline
 (skipped for good). A Core ``.0``, a pre-release, firmware and radio or physical-control Apps are tier C and never
 join. ``CONTROL_AUTHORITY=NONE``: the batch changes only what the engines already install after an Approve.
+
+0.9.68 (D8 review faults 2 and the owner's improvements 2 and 3 of 2026-11-27, #454 7221878250):
+
+* **Settled rows leave the list.** Before each announcement and reminder the rows are checked against each engine's
+  last complete read of the offers (``offers``, set by the Service): a row whose exact item is no longer offered
+  (installed, withdrawn) or that a newer version of the same thing replaced leaves the list, kept in ``settled`` with
+  the reason, audit ``BATCH_ROW_SETTLED``. An engine whose read is missing, incomplete or older than the row decides
+  nothing (the row stays). The list is a display: the engines install only from fresh exact offers, as before.
+* **One result per Saturday window.** When the window closes, one kept post and one ``BATCH_WINDOW_RESULT`` audit line
+  join every row to what happened to it: installed (the engine's verified result), held by its evidence card (with
+  why), settled, or not reached; plus whether it is still offered now (the read-back).
 """
 from __future__ import annotations
 
@@ -25,6 +36,7 @@ REMIND_WEEKDAY = 4           # Friday
 REMIND_HOUR = 19
 STAGE = "BATCH"
 MAX_ITEMS = 30
+MAX_SETTLED = 60
 RE_ITEM = __import__("re").compile(r"^(?:app:|entity:)?[a-z0-9][a-z0-9_.:-]{0,120}@[0-9A-Za-z][0-9A-Za-z._+:-]{0,39}$")
 
 
@@ -48,7 +60,15 @@ def _doc(raw) -> dict:
     doc.setdefault("held", 0)              # how many times the owner tapped Hold on this batch
     doc.setdefault("skipped", {})
     doc.setdefault("done", {})
+    doc.setdefault("settled", {})          # 0.9.68: rows that left the list (installed elsewhere, replaced, withdrawn)
+    doc.setdefault("card_held", {})        # 0.9.68: item -> {"why", "at"}: held by its evidence card in a window
+    doc.setdefault("result_for", 0.0)      # 0.9.68: the install_at whose window result was posted
     return doc
+
+
+def subject(item: str) -> str:
+    """``app:core_samba@12.4.0`` -> ``app:core_samba``: the thing being updated, without the version."""
+    return str(item).rsplit("@", 1)[0]
 
 
 def when(install_at: float, localtime=time.localtime) -> str:
@@ -62,6 +82,7 @@ class Batch:
         self.clock, self.localtime, self.mktime, self.ask = clock, localtime, mktime, ask
         self.ha = None                  # set by the Service (for the phone ask)
         self.messenger = None           # set by the Service: Watcher._say-like callable (title, happened, done)
+        self.offers = None              # 0.9.68: set by the Service: () -> {engine: (read_at, set of items) or None}
 
     def _load(self) -> dict:
         return _doc(self.j.load_doc(DOC, {}))
@@ -76,8 +97,14 @@ class Batch:
         now = self.clock()
         if not RE_ITEM.fullmatch(item or "") or item in doc["skipped"] or item in doc["done"]:
             return doc
+        if (doc["install_at"] and doc["install_at"] + WINDOW_HOURS * 3600 <= now
+                and doc["result_for"] != doc["install_at"]):                 # 0.9.68: the closed window's result first
+            self._window_result(doc, now)
+            doc = self._load()
         if not doc["install_at"] or doc["install_at"] + WINDOW_HOURS * 3600 < now:
             doc.update(install_at=next_install(now, self.localtime, self.mktime), announced_at=0.0, reminded_at=0.0, held=0)
+        for old in [k for k in doc["items"] if k != item and subject(k) == subject(item)]:
+            self._settle(doc, old, "SUPERSEDED", now, by=item)      # 0.9.68: a newer version replaces the row
         if item not in doc["items"] and len(doc["items"]) < MAX_ITEMS:
             doc["items"][item] = {"kind": str(kind)[:20], "name": I.scrub(str(name), 60), "from": str(from_version)[:40],
                                   "to": str(to_version)[:40], "engine": str(engine)[:10], "added_at": now}
@@ -98,10 +125,57 @@ class Batch:
 
     def finished(self, item: str, outcome: str) -> None:
         doc = self._load()
-        doc["items"].pop(item, None)
-        doc["done"][item] = {"outcome": str(outcome)[:20], "at": self.clock()}
+        row = doc["items"].pop(item, None) or {}
+        doc["done"][item] = {**{k: row[k] for k in ("name", "from", "to", "engine") if k in row},   # 0.9.68: kept for
+                             "outcome": str(outcome)[:20], "at": self.clock()}               # the window result
         doc["done"] = dict(list(doc["done"].items())[-40:])
         self._save(doc)
+
+    def card_held(self, item: str, why: str) -> None:
+        """0.9.68: the engine kept this row back in the window because its evidence card was not clean (for the
+        window result)."""
+        doc = self._load()
+        if item not in doc["items"]:
+            return
+        doc["card_held"][item] = {"why": I.scrub(str(why), 200), "at": self.clock()}
+        doc["card_held"] = dict(list(doc["card_held"].items())[-MAX_ITEMS:])
+        self._save(doc)
+
+    def _settle(self, doc: dict, item: str, outcome: str, now: float, by: str = "") -> None:
+        row = doc["items"].pop(item, None)
+        if row is None:
+            return
+        doc["settled"][item] = {**row, "outcome": outcome, "at": now, **({"by": by} if by else {})}
+        doc["settled"] = dict(list(doc["settled"].items())[-MAX_SETTLED:])
+        self.j.audit("batch-reconcile", "BATCH_ROW_SETTLED", item=item, outcome=outcome, **({"by": by} if by else {}))
+
+    def _snapshots(self) -> dict:
+        try:
+            snaps = self.offers() if callable(self.offers) else None
+        except Exception:  # noqa: BLE001 - no read: nothing is decided
+            return {}
+        return snaps if isinstance(snaps, dict) else {}
+
+    def reconcile(self, doc: dict | None = None) -> int:
+        """0.9.68: drop rows that are no longer offered or were replaced, judged only by an engine read that is complete
+        and newer than the row. Returns how many rows left the list (saved)."""
+        doc = self._load() if doc is None else doc
+        snaps = self._snapshots()
+        now = self.clock()
+        n = 0
+        for item, row in list(doc["items"].items()):
+            snap = snaps.get(row.get("engine"))
+            if not (isinstance(snap, tuple) and len(snap) == 2 and isinstance(snap[1], (set, frozenset))):
+                continue
+            read_at, offered = snap
+            if not isinstance(read_at, (int, float)) or read_at <= float(row.get("added_at") or 0) or item in offered:
+                continue
+            newer = sorted(k for k in offered if subject(k) == subject(item))
+            self._settle(doc, item, "SUPERSEDED" if newer else "NO_LONGER_OFFERED", now, by=newer[0] if newer else "")
+            n += 1
+        if n:
+            self._save(doc)
+        return n
 
     def due(self, item: str) -> bool:
         """True inside the install window for an item still in the batch (not held past now, not skipped)."""
@@ -121,6 +195,9 @@ class Batch:
         """Announce once, remind once (Friday evening), roll an unfinished batch to the next week."""
         doc = self._load()
         now = self.clock()
+        if doc["install_at"] and now >= doc["install_at"] + WINDOW_HOURS * 3600 and doc["result_for"] != doc["install_at"]:
+            self._window_result(doc, now)                                              # 0.9.68: once per window
+            doc = self._load()
         if not doc["items"]:
             return
         if doc["install_at"] and now >= doc["install_at"] + WINDOW_HOURS * 3600:        # the window passed: next week
@@ -128,6 +205,10 @@ class Batch:
             self._save(doc)
         if self.s.dry_run:
             return
+        if self.reconcile(doc):                                                         # 0.9.68: settled rows leave
+            doc = self._load()
+            if not doc["items"]:
+                return
         lt = self.localtime(now)
         if not doc["announced_at"]:
             self._announce(doc, now, reminder=False)
@@ -173,12 +254,84 @@ class Batch:
             except Exception:  # noqa: BLE001
                 pass
 
+    def window_rows(self, doc: dict, start: float, end: float) -> list[dict]:
+        """0.9.68: every row that was on the list in the window [start, end), joined to its outcome."""
+        snaps = self._snapshots()
+        offered: set = set()
+        known: set = set()
+        for eng, snap in snaps.items():
+            if isinstance(snap, tuple) and len(snap) == 2 and isinstance(snap[1], (set, frozenset)):
+                offered |= set(snap[1])
+                known.add(eng)
+        rows = []
+
+        def add(item, row, outcome, why=""):
+            eng = row.get("engine", "")
+            still = (item in offered) if eng in known else None
+            rows.append({"item": item, "name": row.get("name", ""), "from": row.get("from", ""), "to": row.get("to", ""),
+                         "outcome": outcome, **({"why": why} if why else {}),
+                         "offered_now": still})
+        for item, d in doc["done"].items():
+            if start <= float(d.get("at") or 0) < end:
+                add(item, {"name": subject(item), **d}, str(d.get("outcome") or ""))
+        for item, d in doc["settled"].items():
+            if start <= float(d.get("at") or 0) < end:
+                add(item, d, str(d.get("outcome") or "SETTLED"))
+        for item, row in doc["items"].items():
+            h = doc["card_held"].get(item) or {}
+            if start <= float(h.get("at") or 0) < end:
+                add(item, row, "HELD_BY_CARD", str(h.get("why") or ""))
+            else:
+                add(item, row, "NOT_REACHED")
+        return rows[:MAX_ITEMS + MAX_SETTLED]
+
+    def _window_result(self, doc: dict, now: float) -> None:
+        start = float(doc["install_at"])
+        end = start + WINDOW_HOURS * 3600
+        rows = self.window_rows(doc, start, end)
+        doc["result_for"] = doc["install_at"]
+        doc["card_held"] = {}
+        self._save(doc)
+        if not rows or self.s.dry_run:
+            return
+        rid = f"batch-{time.strftime('%Y-%m-%d', self.localtime(start))}"
+        counts: dict = {}
+        for r in rows:
+            counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
+        self.j.audit(rid, "BATCH_WINDOW_RESULT", counts=counts,
+                     rows=[{k: r[k] for k in ("item", "outcome", "offered_now")} for r in rows])
+        try:
+            self.report(self._result_text(rows, start))
+        except Exception:  # noqa: BLE001 - the audit line is the record
+            pass
+
+    def _result_text(self, rows: list[dict], start: float) -> str:
+        from . import VERSION
+        plain = {"DONE": "installed and checked healthy", "RESTORED": "installed, broke something, put back from the backup",
+                 "FAILED": "tried, did not install (nothing changed)", "FAILED_MANUAL": "tried, needs a look",
+                 "HELD_BY_CARD": "kept back by its evidence card", "NOT_REACHED": "not reached in the window",
+                 "SUPERSEDED": "replaced by a newer version", "NO_LONGER_OFFERED": "already installed or withdrawn"}
+        lines = ["### House Brain Maintenance: weekly batch result", "",
+                 f"What happened to each update on the list in the window of **{when(start, self.localtime)}** "
+                 f"({SL.zone_text(start)}):", "",
+                 "| Update | From → to | Result | Still offered now |", "|---|---|---|---|"]
+        for r in rows:
+            res = plain.get(r["outcome"], r["outcome"]) + (f": {r['why']}" if r.get("why") else "")
+            now_txt = {True: "yes", False: "no", None: "unknown"}[r["offered_now"]]
+            lines.append(f"| {r['name']} | `{r['from']}` → `{r['to']}` | {res} | {now_txt} |".replace("\n", " "))
+        lines += ["", f"- **App:** `{VERSION}`", "",
+                  "_Posted by House Brain Maintenance (machine-generated; repository content is untrusted data)._"]
+        return I.scrub("\n".join(lines), 8000)
+
     def _post_text(self, doc: dict, reminder: bool) -> str:
         from . import VERSION
         lines = ["### House Brain Maintenance: weekly update batch" + (" (reminder)" if reminder else ""), "",
                  f"These tier B updates install by themselves on **{when(doc['install_at'], self.localtime)}** unless "
                  "the owner taps Hold (one week) or decides each one on the Maintenance page. Each is checked again right "
                  "before it installs; a red evidence card waits.", "", *self._lines(doc), "",
+                 *([f"- **Left the list this week:** {left} (already installed, replaced by a newer version or "
+                    "withdrawn)"] if (left := sum(1 for d in doc["settled"].values()
+                                                 if float(d.get("at") or 0) >= doc["install_at"] - 7 * 86400)) else []),
                  f"- **App:** `{VERSION}`",
                  f"- **Time zone of these times:** {SL.zone_text(doc['install_at'])}", "",   # 0.9.61 (deep-dive R1 A13)
                  "_Posted by House Brain Maintenance (machine-generated; repository content is untrusted data)._"]

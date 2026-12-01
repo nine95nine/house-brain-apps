@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.9.68
+
+**What changed:** four fixes to the weekly update batch, from the two-week review of `update_mode: tiers`.
+(1) Home Assistant updates are no longer held just because people file many bug reports: the check now compares the
+new version with the version you have, at the same age, and holds only when the new one draws clearly more reports.
+(2) The weekly list and its reminders show only updates still waiting: ones already installed, replaced by a newer
+version or withdrawn leave the list. (3) When Home Assistant refuses Marketplace (HACS) updates because its warning
+was never accepted, Maintenance stops retrying and shows one item: "open the Marketplace once". (4) After each
+Saturday window, one post says what happened to every update on the list: installed, kept back (and why), already
+done, or not reached. GoveeLife updates also get a read-only check of the outdoor weather inputs before and after.
+
+**Why it helps you:** in two weeks the Saturday batch installed nothing by itself: the bug-report check held every
+Home Assistant release (119 reports against a fixed limit of 5), 12 of 13 listed updates were already done, and
+GoveeLife failed 6 times on the same Marketplace warning. Now routine Core updates can pass, the list asks you only
+about real waiting updates, the failures stop, and you can see every Saturday what the batch did.
+
+**Anything to watch:** nothing to set up. Whether to accept the Marketplace warning stays your decision; until you
+do, Marketplace updates wait (tried once a week, or at once if you approve one on the Maintenance page). The
+bug-report check now reads each release date from GitHub once; if GitHub cannot be read, the update waits as before.
+
+Technical details: D8 tiers review faults 1 to 3 and the owner's improvements 2 to 4 of 2026-11-27 (#454
+7221878250); improvement 1 (the apply guard) shipped in 0.9.66. Owner pop-up 2026-11-28 "Keep + fix (Recommended)"
+(PR #2005); brief P1 of #942 7248650338; build review `docs/validation/MAINTENANCE_TIERS_DESIGN_REVIEW_2026-12-01.md`.
+`feeds.py` `crowd_compare` / `release_at` / `crowd_window`, `evidence.py` `crowd_compare_check` (hold at
+max(5, ceil(1.5 x baseline) + 10)); `batch.py` `reconcile`, `card_held`, `BATCH_ROW_SETTLED`, `BATCH_WINDOW_RESULT`;
+engines expose `offer_snapshot()`; `entities.py` `MARKETPLACE_WARNING_NOT_ACCEPTED` (one owner problem
+`updates:marketplace_warning`), `WEATHER_CHECK` audit and the three read-only weather entities in `ha.py`
+`WEATHER_READ_ENTITIES`. New reads: GitHub release dates (`api.github.com`, already used; at most 20 a day, kept) and
+three entity states around a GoveeLife update. No new option, host, post target or control. Contains 0.9.67 unchanged
+otherwise.
+
 ## 0.9.67
 
 **What changed:** when Maintenance asks your phone to approve a fix for a critical problem and 3 asks in a row for that

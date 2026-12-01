@@ -131,6 +131,7 @@ class Updater:
         self.asking = ""                     # 0.7.2: the update whose ask is on the phone right now
         self.evidence = None                 # 0.9.56: evidence.Evidence (tiers mode)
         self.batch = None                    # 0.9.57: batch.Batch (tier B weekly batch, tiers mode)
+        self.offers_at = 0.0                 # 0.9.68: time of the last complete read of the App offers
 
     # -- memory ------------------------------------------------------------------
     def _mem(self) -> dict:
@@ -161,7 +162,15 @@ class Updater:
                     out.append(app)
         self.queue = queue
         self.offered = {a.slug: str(a.version_latest) for a in out}
+        self.offers_at = time.time()
         return sorted(out, key=lambda a: a.slug)
+
+    def offer_snapshot(self):
+        """0.9.68: (time of the last complete read of the offers, the exact batch items offered then), or None before
+        the first complete read. Read only; the weekly batch uses it to drop rows that are settled."""
+        if not self.offers_at:
+            return None
+        return self.offers_at, frozenset(r["item"] for r in self.queue.values() if isinstance(r, dict) and r.get("item"))
 
     def held(self, slug: str, version: str | None) -> str | None:
         return self.holds.why_held("app", version, slug) if self.holds is not None else None
@@ -363,6 +372,7 @@ class Updater:
                     else:
                         self._note(key, "weekly batch: the evidence card is not clean; waits for the next batch: "
                                    + "; ".join((c or {}).get("reasons") or ["no evidence card"])[:160])
+                        self.batch.card_held(item, "; ".join((c or {}).get("reasons") or ["no evidence card"]))
                         if c is not None:                                    # 0.9.58: the owner sees why (once per card)
                             self.evidence.post_once(c, VERSION_OF(), "held before the install")
                         continue
