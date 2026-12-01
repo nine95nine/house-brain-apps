@@ -463,7 +463,8 @@ class Runtime:
                     and 'started' in (c.get('before'), c.get('after'))}
             self.view['beacon'] = beacon.update(self.store, apps, now, __version__, seed=seed,
                                                 transient=transient, ever_started=ever,
-                                                always_on=playbooks.ALWAYS_ON)
+                                                always_on=playbooks.ALWAYS_ON,
+                                                accepted=ACCEPTED_HEALTH_REASONS, hard=APP_FAIL_HARD)   # 0.3.30
         self.targets = targets
         try:
             self.logs.observe(self.client.ws({'type': 'system_log/list'}), now)

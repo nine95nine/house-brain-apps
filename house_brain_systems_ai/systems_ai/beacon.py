@@ -28,6 +28,14 @@ store and renders a bounded fragment for the digest text:
   unless its version moved within 72 h (c, R3-1); "+N more" is left off only when the entries it would count are
   all OK version entries and leaving it off keeps every not-OK App on the line (fit rule, R3-2).
 
+* 0.3.30 (prompt W1-C, owner pop-up 2026-11-29 "Reason on the line (Recommended)"; record
+  SYSTEMS_AI_APP_REASON_ON_LINE_DESIGN_REVIEW_2026-11-29): a DEGRADED or FAILED App names its own top reason in
+  short words, "Pool degraded since 11-25 (pump unreadable)". The reason is the App's own /health code (already
+  validated by app_health), hard reasons first, owner-accepted reasons skipped, rendered from a fixed word table or
+  else as lower-case words (at most 24 characters). The fit ladder spends the line's room in this order: every
+  not-OK App, its " since" time, its reason, then version news; a reason never costs a not-OK App, and when no
+  reason fits the line is exactly the 0.3.26 line.
+
 Read only: no new route, field, schema or entity. The rows are not exported as such; only the fragment text is.
 """
 import math
@@ -55,6 +63,26 @@ RE_NAME = re.compile(r'house_brain_[a-z0-9_]{1,48}')
 RE_SLUG_NAME = re.compile(r'(?:local|[0-9a-f]{8})_(house_brain_[a-z0-9_]{1,48})')
 SINCE_DAY_S = 86400
 STATUS_WORDS = ('OK', 'DEGRADED', 'FAILED', 'STALE', 'INVALID', 'UNREACHABLE', 'ERROR', 'STOPPED', 'UNREADABLE')
+# 0.3.30 (W1-C): the App's own reason is shown only for these words (the other words already say why: a stale,
+# unreachable or invalid /health, a stopped or errored App); a fixed word table, else the code in lower-case words.
+WHY_STATUSES = ('DEGRADED', 'FAILED')
+REASON_CHARS = 24
+RE_REASON = re.compile(r'[A-Z][A-Z0-9_]{2,63}')          # = app_health.CODE_RE
+KILL_HOLD_WORD = 'held'
+REASON_WORDS = {
+    'POOL_PUMP_UNREADABLE': 'pump unreadable', 'RECORDER_HISTORY_UNREADABLE': 'history unreadable',
+    'RO_PRESSURE_UNREADABLE': 'RO unreadable', 'YARD_TIMERS_UNREADABLE': 'yard timers unreadable',
+    'CORE_API_UNREADABLE': 'HA API unreadable', 'CORE_WEBSOCKET_UNREADABLE': 'HA link unreadable',
+    'POOL_TEST_INPUTS_UNREADABLE': 'tests unreadable', 'AQUARITE_GENERATION_UNREADABLE': 'salt cell unreadable',
+    'POOL_SALT_UNREADABLE': 'salt unreadable', 'SENSE_POWER_UNREADABLE': 'Sense unreadable',
+    'SUPERVISOR_UNREADABLE': 'Supervisor unreadable', 'SYSTEMS_AI_ARCHIVE_UNREADABLE': 'archive unreadable',
+    'HOUSE_HUMIDITY_UNREADABLE': 'humidity unreadable', 'ROOM_SENSORS_UNREADABLE': 'rooms unreadable',
+    'OUTAGE_INPUTS_UNREADABLE': 'outage inputs unreadable', 'DB_SIZE_UNREADABLE': 'DB size unreadable',
+    'UPS_UNREADABLE': 'UPS unreadable', 'CYCLE_OVERDUE': 'cycle overdue', 'CYCLE_FAILED': 'cycle failed',
+    'HEALTH_SELF_CHECK_FAILED': 'self-check failed', 'STATUS_PUBLICATION_FAILED': 'publish failed',
+    'DATA_OR_STORAGE_FAILURE': 'data or storage failed', 'DATA_INPUTS_UNKNOWN': 'inputs unknown',
+    'RESOURCE_HOLD': 'resource hold', 'NO_CYCLE_YET': 'no cycle yet', 'AI_DEGRADED': 'no AI model',
+}
 
 
 def version(value):
@@ -68,6 +96,47 @@ def label(name):
     if isinstance(name, str) and RE_NAME.fullmatch(name):
         return name[len('house_brain_'):][:20]
     return 'app'
+
+
+def top_reason(reasons, accepted=frozenset(), hard=frozenset()):
+    """0.3.30: (code, more) = the App's first valid reason that is not owner-accepted, a hard reason first, and how
+    many other valid, not-accepted reasons it has; (None, 0) when there is none."""
+    codes = []
+    for r in reasons if isinstance(reasons, (list, tuple)) else []:
+        if isinstance(r, str) and RE_REASON.fullmatch(r) and r not in accepted and r not in codes:
+            codes.append(r)
+    if not codes:
+        return None, 0
+    codes.sort(key=lambda c: c not in hard)              # stable: hard reasons first, else the App's own order
+    return codes[0], min(len(codes) - 1, 5)
+
+
+def words(code, name=None):
+    """0.3.30: short words for a reason code: the fixed table, a kill-switch hold as "held", else the code in
+    lower-case words without a leading copy of the App's own name, cut at a word boundary to 24 characters."""
+    if not isinstance(code, str) or not RE_REASON.fullmatch(code):
+        return ''
+    if code in REASON_WORDS:
+        return REASON_WORDS[code]
+    if code.startswith('KILL_SWITCH_'):
+        return KILL_HOLD_WORD
+    parts = code.lower().split('_')
+    own = label(name).lower().split() if name else []
+    if own and parts[:len(own)] == own and len(parts) > len(own):
+        parts = parts[len(own):]
+    out = ''
+    for p in (p for p in parts if p):
+        if len(out) + len(p) + (1 if out else 0) > REASON_CHARS:
+            break
+        out = (out + ' ' + p) if out else p
+    return out or parts[0][:REASON_CHARS]
+
+
+def bracket(r):
+    """0.3.30: " (words)" or " (words +N)" for a not-OK row that keeps a reason; else ''."""
+    w = words(r.get('reason'), r.get('name')) if r.get('status') in WHY_STATUSES else ''
+    more = r.get('more')
+    return f" ({w}{f' +{more}' if isinstance(more, int) and 0 < more <= 5 else ''})" if w else ''
 
 
 def name_of(subject):
@@ -98,11 +167,17 @@ def status_of(row, always_on=(), seen_started=False, transient=False):
     return 'OK'
 
 
-def update(store, apps, now, self_version, seed=None, always_on=(), transient=(), ever_started=()):
+def update(store, apps, now, self_version, seed=None, always_on=(), transient=(), ever_started=(), accepted=None,
+           hard=frozenset()):
     """Fold this cycle's App view into the stored rows; return the rows. apps = runtime view['apps'] (slug -> row).
 
     0.3.23: transient = App names whose FAILED is a blip this cycle (runtime.failed_is_transient); ever_started =
-    slugs the change log shows started, used once for a row written before 0.3.23 (no seen_started yet)."""
+    slugs the change log shows started, used once for a row written before 0.3.23 (no seen_started yet).
+
+    0.3.30: accepted = App name -> owner-accepted reason set, hard = reasons that are never a blip
+    (runtime.ACCEPTED_HEALTH_REASONS, runtime.APP_FAIL_HARD); a DEGRADED/FAILED row keeps its top reason and the
+    count of the others. They are not part of the change test: a new reason alone moves neither changed_at nor
+    bad_since."""
     now = float(now) if isinstance(now, (int, float)) and math.isfinite(now) else 0.0
     old = store.get(STORE_KEY) or {}
     old = old if isinstance(old, dict) else {}
@@ -136,13 +211,16 @@ def update(store, apps, now, self_version, seed=None, always_on=(), transient=()
             moved = prev.get('version') != installed and prev.get('version') is not None
             changed = now if moved or prev.get('status') != status else prev.get('changed_at')
             version_at = now if moved else prev.get('version_at')     # rows from 0.3.19-0.3.21 have none
+        reason, more = top_reason(row.get('health_reasons'), (accepted or {}).get(name, frozenset()), hard) \
+            if status in WHY_STATUSES else (None, 0)
         seen[name] = {'version': installed, 'running': running, 'status': status, 'changed_at': changed,
-                      'version_at': version_at, 'seen_started': seen_started, 'bad_since': bad_since}
+                      'version_at': version_at, 'seen_started': seen_started, 'bad_since': bad_since,
+                      'reason': reason, 'more': more}
     prev = old.get(SELF) if isinstance(old.get(SELF), dict) else None
     mine = version(self_version)
     at = now if prev is None or prev.get('version') != mine else prev.get('version_at')
     seen[SELF] = {'version': mine, 'running': mine, 'status': 'OK', 'changed_at': at, 'version_at': at,
-                  'seen_started': True, 'bad_since': None}
+                  'seen_started': True, 'bad_since': None, 'reason': None, 'more': 0}
     rows = dict(sorted(seen.items())[:MAX_ROWS])
     if rows != old:
         store.put(STORE_KEY, rows)
@@ -182,9 +260,9 @@ def since(r, now):
     return time.strftime(' since %H:%MZ' if now - at < SINCE_DAY_S else ' since %m-%d', t)
 
 
-def text(name, r, now=None, with_version=True):
+def text(name, r, now=None, with_version=True, reason=False):
     """0.3.26: with_version=False gives the compact not-OK form "<name> <word>" (the caller passes it only for a
-    not-OK App whose version did not move within 72 h)."""
+    not-OK App whose version did not move within 72 h). 0.3.30: reason=True adds " (words)" after the since time."""
     v = version(r.get('version'))
     run = version(r.get('running'))
     status = r.get('status')
@@ -197,6 +275,8 @@ def text(name, r, now=None, with_version=True):
         word += ' ' + (status.lower() if status in STATUS_WORDS else 'unknown')
         if now is not None:
             word += since(r, now)
+        if reason:
+            word += bracket(dict(r, name=name))
     return word
 
 
@@ -219,12 +299,21 @@ def _fit(shown, room, must=0):
 
 def fragment(rows, now, room):
     """The fragment, at most `room` characters: whole entries, then "+N more"; '' when nothing fits or is due.
-    0.3.23: the " since" times are added only when they cost no whole entry."""
+    0.3.23: the " since" times are added only when they cost no whole entry.
+    0.3.30 (fit ladder): reasons on every not-OK App, then on the first not-OK App only, are tried first with the
+    since times; a rung counts only if it keeps every not-OK App. Otherwise the 0.3.26 result stands."""
     due = entries(rows, now)
     if not due or room <= 0:
         return ''
     must = sum(1 for _, r in due if r.get('status') != 'OK')
     full = [fresh(r, now) for _, r in due]                   # 0.3.26 (R3-1): a just-updated broken App keeps its version
+    first = next((i for i, (_, r) in enumerate(due) if bracket(r)), None)
+    for rung in (('all', 'first') if must and first is not None else ()):
+        shown = [text(n, r, now, f, reason=(rung == 'all' or i == first))
+                 for i, ((n, r), f) in enumerate(zip(due, full))]
+        line, kept = _fit(shown, room, must)
+        if kept >= must and line:
+            return line
     plain, kept = _fit([text(n, r, None, f) for (n, r), f in zip(due, full)], room, must)
     timed, kept_timed = _fit([text(n, r, now, f) for (n, r), f in zip(due, full)], room, must)
     return timed if kept_timed >= kept and kept_timed >= 0 else plain

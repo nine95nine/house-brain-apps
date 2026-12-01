@@ -11,7 +11,7 @@ from . import __version__
 from . import beacon
 from .app_health import SCHEMA_VERSION, OVERDUE_CYCLES, MIN_STALE_S, validate
 from .incidents import accepted_info
-from .runtime import RESCUE_HOLDS, AI_ACCESS
+from .runtime import RESCUE_HOLDS, AI_ACCESS, ACCEPTED_HEALTH_REASONS, APP_FAIL_HARD
 
 APP = 'house_brain_systems_ai'
 INTERVAL_S = 60
@@ -151,8 +151,14 @@ def digest(runtime, now):
     for slug, a in sorted((view.get('apps') or {}).items()):
         name = SHORT.get(a.get('name'), a.get('name'))
         word = a.get('health') or ('running' if a.get('state') == 'started' else a.get('state') or 'unknown')
+        # 0.3.30 (W1-C): a DEGRADED/FAILED App adds its own top reason in short words, as on the family line.
+        why = ''
+        if a.get('health') in beacon.WHY_STATUSES and a.get('health_accepted') is not True:
+            code, more = beacon.top_reason(a.get('health_reasons'),
+                                           ACCEPTED_HEALTH_REASONS.get(a.get('name'), frozenset()), APP_FAIL_HARD)
+            why = beacon.bracket({'status': a['health'], 'reason': code, 'more': more, 'name': a.get('name')})
         apps[a.get('name')] = _fit(f"{name}: {str(word).lower()}" + (f" ({a['activity'].lower()})" if a.get('activity')
-                                   and a.get('activity') != 'RUNNING' else ''), LINE_CHARS)
+                                   and a.get('activity') != 'RUNNING' else '') + why, LINE_CHARS)
     return {'schema_version': DIGEST_SCHEMA, 'at': me['at'], 'state': state, 'text': text, 'apps': apps,
             'cause': cause_of(state, me, status, runtime.hold), 'physical_actions': False}
 
