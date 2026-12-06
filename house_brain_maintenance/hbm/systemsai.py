@@ -135,12 +135,24 @@ def from_proposals(rows: list[dict], names: dict[str, str], taken: set[str], blo
     return out
 
 
-def family_state(digest: dict | None) -> tuple[str, dict]:
-    """(state, attributes) of the family sensor. Unknown never reads OK."""
+RE_VERSION = re.compile(r"^\d{1,4}\.\d{1,4}\.\d{1,6}$")
+
+
+def systems_ai_version(raw) -> str | None:
+    """0.9.69 (B-1, docs/validation/SYSTEMS_AI_SENSOR_AND_RESTART_STAMP_DESIGN_REVIEW_2026-12-01.md): Systems AI's
+    installed version as the Supervisor's App list gave it (no extra read), or None when missing or not a plain
+    ``x.y.z``. Never a guess."""
+    return raw if isinstance(raw, str) and RE_VERSION.fullmatch(raw) else None
+
+
+def family_state(digest: dict | None, version: str | None = None) -> tuple[str, dict]:
+    """(state, attributes) of the family sensor. Unknown never reads OK. 0.9.69: ``systems_ai_version`` is added
+    only when ``version`` is a checked ``x.y.z`` (the installed version; ``digest_at`` says how fresh the line is)."""
+    extra = {"systems_ai_version": version} if systems_ai_version(version) else {}
     if digest is None:
-        return "UNKNOWN", {"text": UNREACHABLE_TEXT, "apps": {}, "source": "systems_ai"}
+        return "UNKNOWN", {"text": UNREACHABLE_TEXT, "apps": {}, "source": "systems_ai", **extra}
     return digest["state"], {"text": digest["text"], "apps": digest["apps"], "digest_at": digest["at"],
-                             "source": "systems_ai"}
+                             "source": "systems_ai", **extra}
 
 
 def cause_state(digest: dict | None) -> str:

@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.9.70
+
+**What changed:** the "App stopped for 30 days" message no longer counts Apps that are built to stay off. An App
+whose own settings say it never starts by itself (`boot: manual_only`) is skipped. The Inventory Scout is one, and
+so is the spare copy of it kept switched off since the Scout moved to the House Brain store.
+
+**Why it helps you:** on 2026-12-05 you got "Problem: App stopped for 30 days: House Brain Maintenance Inventory
+Scout". That was the spare copy, off on purpose, so the message was a false alarm. It goes away by itself after this
+update, and future one-shot Apps will not cause it either.
+
+**Anything to watch:** nothing to set up. Every other stopped App is still reported as before. If Maintenance cannot
+read an App's start setting, it still counts that App rather than guess. Nothing is started, stopped or removed.
+
+## 0.9.69
+
+**What changed:** the family status sensor (`sensor.house_brain_family_status`) now also shows which version of
+Systems AI is installed, as the attribute `systems_ai_version` (for example `0.3.30`). Maintenance takes it from the
+App list it already reads, so nothing new is asked of Home Assistant.
+
+**Why it helps you:** until now the family line showed Systems AI's version only for a few days after an update.
+Now one steady place tells you (and later the AI helpers) which Systems AI is running, next to its top problem,
+which the family cause sensor already shows.
+
+**Anything to watch:** nothing to set up. If the version cannot be read, the attribute is simply missing, never
+guessed. After a Systems AI update the sensor is written once more right away. AI helpers such as Claude and
+ChatGPT can read this attribute only after a later read-rules update ships with Systems AI 0.3.32.
+
 ## 0.9.68
 
 **What changed:** four fixes to the weekly update batch, from the two-week review of `update_mode: tiers`.

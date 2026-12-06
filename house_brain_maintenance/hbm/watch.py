@@ -213,6 +213,7 @@ class Watcher:
         findings: list[I.Finding] = []
         failed: list[str] = []
         self.apps_now = None              # set below only when the App list was read this time
+        self.apps_manual_only = set()     # 0.9.70: stopped Apps whose own config is boot manual_only (off by design)
         self.locations_now = None         # 0.8.5: backup locations as read this time (monthly report)
         names: dict[str, str] = {}
         own = self.ha.self_slug()
@@ -220,6 +221,7 @@ class Watcher:
             apps = self.ha.installed_apps()
             names = {a.slug: a.name for a in apps}
             self.apps_now = [(a.slug, a.state) for a in apps if a.slug not in (own, self.ha.scout)]
+            self.app_versions = {a.slug: a.version for a in apps}      # 0.9.69: Systems AI's version on the family sensor
             self.app_names = names
             rows = []
             kept = self.kept_rollbacks()
@@ -229,7 +231,10 @@ class Watcher:
                 if a.state in ("error", "stopped"):
                     # Always read the real boot setting: a manual-start App (for example a commissioning
                     # bridge kept deliberately non-running) is never restarted or started by a fix.
-                    rows.append((a.slug, a.name, a.state, self.ha.app_boot(a.slug)))
+                    boot = self.ha.app_boot(a.slug)
+                    if a.state == "stopped" and boot == "manual_only":
+                        self.apps_manual_only.add(a.slug)      # 0.9.70: never "stopped for 30 days"
+                    rows.append((a.slug, a.name, a.state, boot))
             for f in I.from_apps(rows, key_of=self._keys.key_of):
                 hold = AF.hold_of(str((f.facts or {}).get("slug") or ""), self.ha.entity_state)   # 0.9.47
                 findings.append(I.held_app(f, names.get(str((f.facts or {}).get("slug") or ""), "the App"), hold)
@@ -433,7 +438,11 @@ class Watcher:
                 failed.append("pihealth")
         if getattr(self, "apps_now", None) is not None:
             stopped = st["stopped_since"]
-            stopped_now = {slug for slug, state in self.apps_now if state == "stopped"}
+            # 0.9.70 (owner report 2026-12-05): an App that by its own config never starts by itself (a one-shot such
+            # as the Inventory Scout, or the spare local Scout kept after the store switch) is off by design. Only an
+            # explicit manual_only skips; an unread or unknown boot setting is still counted (fail closed).
+            stopped_now = {slug for slug, state in self.apps_now
+                           if state == "stopped" and slug not in self.apps_manual_only}
             for slug in list(stopped):
                 if slug not in stopped_now:
                     del stopped[slug]
@@ -663,6 +672,7 @@ class Watcher:
         sensor. Not installed: nothing. Installed but not running: the family sensor says UNKNOWN and no proposal
         is shown. Unreadable proposals: keep what is open (never a false clear)."""
         self.family_now = None
+        self.family_version = None                      # 0.9.69 (B-1): Systems AI's installed version, or None
         if self.systems_ai is None:
             return []
         if getattr(self, "apps_now", None) is None:
@@ -672,6 +682,7 @@ class Watcher:
         states = dict(self.apps_now)
         if slug is None or slug not in states:
             return []
+        self.family_version = SA.systems_ai_version((getattr(self, "app_versions", {}) or {}).get(slug))
         self.family_now = (None,)
         if states[slug] != "started":
             return []

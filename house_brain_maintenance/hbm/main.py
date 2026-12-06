@@ -423,7 +423,7 @@ class Service:
         self.scout_run_timeout = scout_run_timeout
         self.poll = poll
         self.engine: Engine | None = None
-        self.family_last: tuple | None = None           # 0.9.30: ((word, cause), when) of the last family publish
+        self.family_last: tuple | None = None           # 0.9.30: ((word, cause, version), when) of the last family publish
         self.updater: Updater | None = None
         self.system: SystemUpdater | None = None
         self.entities: EntityUpdater | None = None         # 0.7.0: HACS and device firmware
@@ -1382,13 +1382,14 @@ class Service:
         fam = getattr(self.watcher, "family_now", None)
         if fam is None:
             return                                      # Systems AI not installed: no family sensor
-        state, attrs = SA.family_state(fam[0])
+        version = getattr(self.watcher, "family_version", None)
+        state, attrs = SA.family_state(fam[0], version)  # 0.9.69 (B-1): + systems_ai_version when known
         cause = SA.cause_state(fam[0])                  # 0.9.65 (Q5-B): the cause first, then the word, keyed on both
         now = time.time()
-        if SA.due(self.family_last, (state, cause), now):
+        if SA.due(self.family_last, (state, cause, version), now):   # 0.9.69: a Systems AI update shows at once
             self.ha.publish_cause(cause)
             self.ha.publish_family(state, attrs)
-            self.family_last = ((state, cause), now)
+            self.family_last = ((state, cause, version), now)
 
     def _skipped_attrs(self) -> dict:
         """0.9.15: installed-App rows the last list read skipped, by reason ({} when none)."""

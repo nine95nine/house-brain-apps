@@ -172,7 +172,9 @@ New in 0.5.1, all read-only:
   offered for it, because a reload cannot fix a login.
 - **Liveness ping failing**: when the optional outside "home reachable" ping has failed for 30 minutes.
 - **App stopped for 30+ days**: said once, so you can uninstall Apps you no longer need. Apps kept stopped on
-  purpose can be ignored, and nothing is removed.
+  purpose can be ignored, and nothing is removed. From 0.9.70 an App whose own settings say it never starts by
+  itself (`boot: manual_only`, such as the Inventory Scout and its spare copy kept after the move to the store) is
+  not counted: it is meant to be off. If its start setting cannot be read, it is still counted.
 - **Sign-ins that expire (0.9.11)**: an AI connector (Claude, ChatGPT, Grok) unused for 90 days must be
   reconnected. From the AI Access sensor `sensor.house_brain_ai_connectors` it warns 14, 7 and 1 day ahead (Claude's
   alert links to https://claude.ai/customize/connectors) and at once when a sign-in was refused. The Cloudflare
@@ -386,6 +388,11 @@ Only when the store House Brain Systems AI App is installed; nothing to set up.
   are kept; anything else, a Systems AI version that does not send a cause yet, or a cause that contradicts the
   word (an `OK` cause with a non-OK word, or the reverse) is written as `UNKNOWN`. The cause is written first, then
   the word, and a change of either one publishes both.
+- **Systems AI version on the family sensor** (from 0.9.69). The family status sensor also carries the attribute
+  `systems_ai_version`: the Systems AI version Home Assistant has installed, taken from the App list this App
+  already reads (no extra read). It is left out when the version is missing or not a plain `x.y.z`, never guessed.
+  A Systems AI update publishes at once, even when the word stays the same (one extra row per update). AI helpers
+  read this attribute only after the next read-rules update (1.17.0, shipped with Systems AI 0.3.32).
 - **Suggestions in "Needs your decision".** It reads `/proposals` the same way. Each suggestion (only *restart* or
   *start* of a House Brain App) becomes a normal problem with the Fix button, so nothing runs until you tap and
   approve. Never offered: an App this App already reports (one problem, one owner), a manual-start App, this App,

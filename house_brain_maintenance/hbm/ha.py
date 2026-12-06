@@ -2161,12 +2161,14 @@ class HomeAssistant:
                 "in_drive": count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else None}
 
     def app_boot(self, slug: str) -> str:
-        """``auto`` only when the App starts at boot and is not ``manual_only``; anything else is manual."""
+        """``auto`` only when the App starts at boot and is not ``manual_only``; anything else is manual.
+        0.9.70: an App whose own config is ``boot: manual_only`` (a one-shot like the Inventory Scout, or its kept
+        spare) reads ``manual_only``, so the stopped-App rule can skip it. Every caller compares with ``auto`` only."""
         data = self._supervisor("GET", f"/addons/{slug}/info")
         if not isinstance(data, dict):
             return "unknown"
         if data.get("boot_config") == "manual_only":
-            return "manual"
+            return "manual_only"
         boot = data.get("boot")
         return boot if boot in ("auto", "manual") else "unknown"
 

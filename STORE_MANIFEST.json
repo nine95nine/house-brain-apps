@@ -50,9 +50,9 @@
     },
     "house_brain_maintenance": {
       "files": 80,
-      "source_commit": "df3d2b995a1bd058cfb31786778787d4a62ce762",
-      "source_manifest_sha256": "16c74ea9a4eefc112636d1e9c3117a0f6ad61cf0f7771b157dfa5308c18b78d1",
-      "version": "0.9.68"
+      "source_commit": "223907b311002f70c20f466242ffc2e584b1b96b",
+      "source_manifest_sha256": "65351653308dcc595c4d8633adc52e6f80e994378e048d98c7524586b0f10ab7",
+      "version": "0.9.70"
     },
     "house_brain_maintenance_inventory_scout": {
       "files": 7,
@@ -86,9 +86,9 @@
     }
   },
   "released_apps": [
-    "house_brain_systems_ai"
+    "house_brain_maintenance"
   ],
   "schema_version": "house_brain_apps_store_manifest.v1",
-  "source_commit": "87f2e7199db429a77bce04fea52e1b8c2ce05cba",
+  "source_commit": "223907b311002f70c20f466242ffc2e584b1b96b",
   "source_repository": "private engineering repository"
 }
