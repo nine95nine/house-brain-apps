@@ -27,6 +27,8 @@ from .cases import Cases
 from .findings import Findings
 from .incidents import Incidents, accepted_info
 from .investigations import Investigations
+from .baseline_ledger import Baselines
+from .opportunity_meters import OpportunityMeters
 from .learn import trend, days_until, freeze, score, hourly
 from .logs import LogLearner
 from . import playbooks
@@ -34,7 +36,7 @@ from . import link
 from . import onm_link
 from . import readings as readings_mod
 from . import specialists
-from .radar import Radar
+from .radar import Radar, SOURCES as RADAR_SOURCES
 from .store import Store
 from .transport import TransportError, ESPHOME_SLUGS
 
@@ -240,6 +242,8 @@ class Runtime:
         self.esphome = self.store.get('esphome')
         self.logs = LogLearner(self.store)
         self.archive = Archive(self.store, client)
+        self.baselines = Baselines(self.store, __version__)
+        self.opportunity_meters = OpportunityMeters(self.store, self.baselines.archive, RADAR_SOURCES)
         self.archive_last = None
         self.prefix = None
         self.installed = self.store.get('installed', {})
@@ -681,6 +685,14 @@ class Runtime:
         investigations = self.investigations.update(self.cases.state['cases'], self.incidents.state['incidents'], now,
                                                     held, matched, open_keys=frozenset(p['key'] for p in result['open']),
                                                     accepted_keys=accepted_keys)
+        # B0: local prospective baseline only. A stale/missing initial read is
+        # held exactly as it is for the existing signed O&M routes. No new calls.
+        baseline_held = held or not 0 <= now-self.last['fast'] <= ONM_READING_MAX_S
+        baseline = self.baselines.update(self.investigations.state['items'], self.cases.state['cases'], now,
+                                          decision='HELD' if baseline_held else 'ALLOW')
+        radar_view = self.radar.report(now)
+        meters = self.opportunity_meters.observe(now, self.investigations.state['items'], radar_view['sources'],
+                                                held=baseline_held)
         if not held:
             self._accepted_seen(result['open'], now)
         forecasts = {}
@@ -699,8 +711,9 @@ class Runtime:
             'flapping': result['flapping'], 'incidents': self.incidents.recent(), 'cases': cases, 'investigations': investigations,
             'specialist_questions': {**self.asker.report(now), 'held': held},
             'onm_link': self.onm.report(),
+            'onm_learning': {'baseline': baseline, 'opportunities': meters},
             'playbooks': {**matched, 'library': playbooks.library(), 'authority': playbooks.AUTHORITY},
-            'world_changes': {**self.radar.report(now), 'last_read': self.radar_last},
+            'world_changes': {**radar_view, 'last_read': self.radar_last},
             'findings': self.findings.report(now),               # 0.3.14: the page's "What the house read" only
             'error_budgets': self.incidents.slo_report(now), 'forecasts': forecasts,
             'alert_noise': {**self.incidents.noise(now, SLOW_S),   # 0.3.21: how often a case was one read long

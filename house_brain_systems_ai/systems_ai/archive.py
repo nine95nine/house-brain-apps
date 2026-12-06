@@ -17,9 +17,46 @@ person, location or camera data is read or kept.
 import json
 import re
 import sqlite3
+import hashlib
 from datetime import datetime, timedelta, timezone
 
 PHOENIX = timezone(timedelta(hours=-7))
+
+
+class DayRecords:
+    """Append-only namespaced records in the same App-owned database and backup.
+
+    Caller owns the transaction. No TTL or independent commit: a hot-ledger
+    eviction is atomic with its verified archive copy. Cooling rows are untouched.
+    """
+    def __init__(self, store):
+        self.db = store.db
+        self.db.executescript('''
+          CREATE TABLE IF NOT EXISTS day_records (
+            namespace TEXT NOT NULL, identity TEXT NOT NULL, day TEXT NOT NULL,
+            payload TEXT NOT NULL, sha256 TEXT NOT NULL,
+            PRIMARY KEY(namespace,identity)) WITHOUT ROWID;
+          CREATE TRIGGER IF NOT EXISTS day_records_no_update BEFORE UPDATE ON day_records
+            BEGIN SELECT RAISE(ABORT,'ARCHIVE_IMMUTABLE'); END;
+          CREATE TRIGGER IF NOT EXISTS day_records_no_delete BEFORE DELETE ON day_records
+            BEGIN SELECT RAISE(ABORT,'ARCHIVE_IMMUTABLE'); END;''')
+
+    def read(self, namespace, identity):
+        row = self.db.execute('SELECT payload,sha256 FROM day_records WHERE namespace=? AND identity=?',
+                              (namespace, identity)).fetchone()
+        if row is None:
+            return None
+        if hashlib.sha256(row[0].encode()).hexdigest() != row[1]:
+            raise ValueError('ARCHIVE_DIGEST_MISMATCH')
+        return row[0], row[1]
+
+    def append(self, namespace, identity, day, payload, sha256):
+        if hashlib.sha256(payload.encode()).hexdigest() != sha256:
+            raise ValueError('ARCHIVE_DIGEST_MISMATCH')
+        self.db.execute('INSERT OR IGNORE INTO day_records VALUES (?,?,?,?,?)',
+                        (namespace, identity, day, payload, sha256))
+        if self.read(namespace, identity) != (payload, sha256):
+            raise ValueError('ARCHIVE_IDENTITY_CONFLICT')
 # The 18 entities of the archive proposal's History list (core for #112, #116 or #45), plus 13 in 0.1.1.
 ENTITIES = (
     'sensor.evap_local_dew_point_consensus', 'sensor.evap_local_outdoor_temperature',

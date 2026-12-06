@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.31 — 2026-12-06 (save first diagnoses for honest comparison)
+
+**What changed:** the house saves its first rule-based diagnosis before it learns
+what happened. It builds a separate packet without household identifiers for
+future model comparisons, keeps old answers before removing them from the active
+list, and measures whether outside help or a second feed reader might be useful.
+
+**Why it helps:** later AI changes can be compared with the original answer,
+rather than giving themselves credit after seeing the result. Missing readings
+are shown as missing information. No new AI model or outside service is called.
+
+**Anything to watch:** this is a source candidate, not an installation. Records
+remain unscored until an independent outcome is available. Model availability
+and engineer-pickup inputs are not connected yet, so their demand is unknown.
+A full archive stops new admissions and keeps the previous records. A historical
+problem code does not establish the current App or startup setting; those
+packet values stay unknown until a current typed observation is available.
+
+Record: `docs/validation/ONM_B0_DESIGN_REVIEW_2026-12-06.md`.
+
 ## 0.3.30 — 2026-11-29 (the status line says why an App is unhealthy)
 
 **What changed:** when a House Brain App is "degraded" or "failed", the house status line now also says why, in a
