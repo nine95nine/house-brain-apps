@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.32 — 2026-12-12 (give older problems their turn)
+
+**What changed:** when there are too many problems to send at once, the house
+keeps urgent problems near the front and also takes turns sending older ones.
+It remembers its place after an ordinary restart. A problem too large to send
+does not block the others, and the report shows how many were too large in the
+last read.
+
+**Why it helps:** the O&M helper can look into older problems instead of seeing
+the same first group every time. The existing message size and work limits stay
+the same. No new AI model or outside service is called.
+
+**Anything to watch:** receiving different groups over time does not prove the
+whole house was checked at one moment. Missing information stays unverified;
+an oversized problem still needs attention. This update gives problems a turn;
+it does not itself repair equipment or allow new controls. Release tests use
+isolated examples; installation and live results must be verified separately.
+
+Records: `docs/validation/ONM_BOUNDED_COVERAGE_DESIGN_REVIEW_2026-12-09.md`
+and `docs/validation/ONM_0_3_32_RELEASE_DESIGN_REVIEW_2026-12-12.md`.
+
 ## 0.3.31 — 2026-12-06 (save first diagnoses for honest comparison)
 
 **What changed:** the house saves its first rule-based diagnosis before it learns

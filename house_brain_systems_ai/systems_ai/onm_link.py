@@ -22,6 +22,7 @@ when Systems AI itself changes the case or its investigation, and a record writt
 refused (compare-and-set). Everything here runs on the runtime thread (``Desk`` hands requests over), so the case
 store has one writer. Nothing here can call Home Assistant or act: control authority stays NONE.
 """
+from bisect import bisect_right
 from collections import deque
 import hashlib
 import hmac
@@ -259,12 +260,88 @@ class OnmLink:
         chosen = [c for c in cases.state['cases'].values()
                   if c['status'] in LIVE or c['closed_at'] is None or now - c['closed_at'] <= CLOSED_WINDOW_S]
         chosen.sort(key=lambda c: (c['status'] not in LIVE and c['closed_at'] is not None, -c['opened_at'], c['id']))
-        rows = [self.view(c, items) for c in chosen[:MAX_CASES]]
-        doc = {'schema': CASES_SCHEMA, 'held': False, 'cases': rows, 'more': len(chosen) - len(rows)}
-        while rows and len(_encode(doc)) > MAX_CASES_BYTES:    # the least urgent case goes first
-            rows.pop()
-            doc['more'] += 1
+        # A fitting cohort keeps its exact old priority view. Otherwise reserve
+        # part of the existing packet for eventual visibility, not completeness.
+        rows = [self.view(c, items) for c in chosen] if len(chosen) <= MAX_CASES else []
+        views = {r['id']: r for r in rows}
+        doc = {'schema': CASES_SCHEMA, 'held': False, 'cases': rows, 'more': 0}
+        if len(chosen) > MAX_CASES or len(_encode(doc)) > MAX_CASES_BYTES:
+            doc = self._case_window(chosen, items, views)
+            if doc is None:
+                return BUSY                                 # even the empty envelope cannot fit
+        else:
+            self.state['case_rows_unservable_last_read'] = 0
         return self._answer(header, doc, now)
+
+    def _case_window(self, chosen, items, views):
+        """One bounded priority/fair packet; never a cross-round complete snapshot.
+
+        The identity ring includes ALL eligible cases, including the priority
+        head: byte pressure must not starve a lower-ranked priority case either.
+        Cursor/packing progress is saved by the existing signed-answer write.
+        """
+        total = len(chosen)
+        doc = {'schema': CASES_SCHEMA, 'held': False, 'cases': [], 'more': total}
+        if len(_encode(doc)) > MAX_CASES_BYTES:
+            return None
+        ordered = sorted(chosen, key=lambda c: c['id'])
+        after = self.state.get('case_feed_after')
+        if type(after) is not str or not repair_record.CASE_ID.fullmatch(after):
+            after = ''                                      # corrupt progress is unknown, never complete
+        start = bisect_right([c['id'] for c in ordered], after)
+        fair = (ordered[start:] + ordered[:start])[:MAX_CASES - MAX_CASES // 2]
+        fair_ids = {c['id'] for c in fair}
+        priority = [c for c in chosen if c['id'] not in fair_ids][:MAX_CASES - len(fair)]
+        # An urgent row inside the fair window must still be considered at the
+        # priority head, not hidden behind a byte-blocked fair prefix. The union
+        # still has at most MAX_CASES identities; packing deduplicates delivery.
+        priority_ids = {c['id'] for c in priority + chosen[:MAX_CASES // 2]}
+        priority = [c for c in chosen if c['id'] in priority_ids]
+        groups, positions, blocked = (priority, fair), [0, 0], [False, False]
+        fair_first = self.state.get('case_feed_fair_first') is True
+        turn = 1 if fair_first else 0
+        next_after, unservable, emitted = None, set(), set()
+        while True:
+            available = [i for i in (0, 1) if not blocked[i] and positions[i] < len(groups[i])]
+            if not available:
+                break
+            if turn not in available:
+                turn = available[0]
+            group = turn
+            case = groups[group][positions[group]]
+            positions[group] += 1
+            turn = 1 - group
+            cid = case['id']
+            if cid in emitted:
+                if group == 1:
+                    next_after = cid                         # already delivered by the priority group
+                continue
+            if cid not in views:
+                views[cid] = self.view(case, items)
+            row = views[cid]
+            alone = {**doc, 'cases': [row], 'more': total - 1}
+            if len(_encode(alone)) > MAX_CASES_BYTES:
+                unservable.add(cid)                         # explicit omission; cannot block representable peers
+                if group == 1:
+                    next_after = cid
+                continue
+            proposed = {**doc, 'cases': doc['cases'] + [row], 'more': doc['more'] - 1}
+            if len(_encode(proposed)) > MAX_CASES_BYTES:
+                # Do not skip a representable fair row just because this packet
+                # is full. It gets first use on the next fair-first read.
+                blocked[group] = True
+                continue
+            doc = proposed
+            emitted.add(cid)
+            if group == 1:
+                next_after = cid
+        rank = {c['id']: i for i, c in enumerate(chosen)}
+        doc['cases'].sort(key=lambda c: rank[c['id']])         # preserve priority order among emitted rows
+        if next_after is not None:
+            self.state['case_feed_after'] = next_after
+        self.state['case_feed_fair_first'] = not fair_first
+        self.state['case_rows_unservable_last_read'] = len(unservable)
+        return doc
 
     def _repair(self, header, body, now, held, cases):
         if held:
@@ -309,7 +386,11 @@ class OnmLink:
 
     # ------------------------------------------------------------ what the page shows
     def report(self):
+        unservable = self.state.get('case_rows_unservable_last_read')
+        if type(unservable) is not int or not 0 <= unservable <= MAX_CASES:
+            unservable = None
         return {'enabled': self.key is not None, 'cases_read_at': self.last['cases_at'],
                 'repair_stored_at': self.last['repair_at'], 'stored_today': self.state['stored'],
                 'stored_per_day_max': REPAIRS_PER_DAY, 'refusals': list(self.last['refusals']),
+                'case_rows_unservable_last_read': unservable,
                 'control_authority': 'NONE'}
