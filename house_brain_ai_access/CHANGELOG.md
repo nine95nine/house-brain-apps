@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.12-dev
+
+- Adds compatibility with the exact Broker 0.6.2 release candidate for the existing status, platform and backup reads. The previous qualified Broker versions stay accepted.
+- This is a reader prerequisite for release review. It requires its own native qualification before the Broker is promoted.
+
 ## 0.1.11-dev
 
 Heartbeat health on the tile (2026-11-08; owner pop-up "Build both, take 0.9.53"; Work Board #942 claims 6717065821 and

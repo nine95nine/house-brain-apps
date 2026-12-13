@@ -19,7 +19,7 @@ MAX_FUTURE_SKEW_SECONDS: Final = 60
 MAX_TRANSPORT_AGE_SECONDS: Final = 300
 # Broker allows 300 seconds at ingestion and retains a fresh read for 300 more.
 MAX_SOURCE_AGE_SECONDS: Final = 600
-QUALIFIED_BROKER_VERSIONS: Final = frozenset({"0.3.0", "0.4.0", "0.5.0", "0.5.1", "0.5.2", "0.6.0", "0.6.1"})
+QUALIFIED_BROKER_VERSIONS: Final = frozenset({"0.3.0", "0.4.0", "0.5.0", "0.5.1", "0.5.2", "0.6.0", "0.6.1", "0.6.2"})
 # Observer wire identity (source.observer_version): exactly the Broker's ACCEPTED_OBSERVER_VERSIONS.
 # Observer 0.2.3 and 0.2.4 still publish "0.2.2" (their CHANGELOG), so they need no entry here.
 QUALIFIED_OBSERVER_VERSIONS: Final = frozenset({"0.1.0", "0.2.0", "0.2.1", "0.2.2"})
