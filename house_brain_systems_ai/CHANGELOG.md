@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.3.36 — 2026-12-13 (safe reads of packed days, and no going back to 0.3.34)
+
+**What changed:** this is 0.3.35 (cooling history kept past 120 days, below)
+plus one fix. If you opened a day on the archive page at the very moment the
+nightly packing moved that day into its sealed copy, one sensor could show as
+"not read" even though its data was there. Now the page reads the rows and
+their status together, so it always shows one or the other, never a mix.
+0.3.35 was never published; install this one instead.
+
+**Why it helps:** the archive page and Cooling AI never see a false gap in a
+day that was fully saved.
+
+**Anything to watch:** after installing this version, **do not go back to
+0.3.34 or older.** Those versions would delete old days that are not packed
+yet, and they cannot read the days that are packed. If 0.3.36 ever
+misbehaves, stop the App and ask for a fixed newer version. No new option,
+no new read of Home Assistant, no new permission, $0.
+
+## 0.3.35 — 2026-12-13 (cooling history kept past 120 days)
+
+**What changed:** Systems AI used to delete its detailed cooling history once
+a day was 120 days old. Now it first packs that day into one small sealed
+copy inside its own database, checks the copy row by row, and only then
+clears the full-size rows. You can still download any packed day from the
+page, exactly as before.
+
+**Why it helps:** the cooling history from September 15 onward, and the
+Cooling Arbiter's reason text, exist only here. Without this change the
+oldest days would start being deleted around January 13, 2027.
+
+**Anything to watch:** the packed copy has a 24 MB limit (about two years
+of days). If it fills up, or a copy ever fails, nothing is deleted: the
+full-size rows stay, the archive block on the page says `FULL` or `FAILED`,
+and a warning appears. No new option, no new read of Home Assistant, no new
+permission, $0.
+
+Record: `docs/validation/SYSTEMS_AI_0_3_35_COOLING_ARCHIVE_KEEP_DESIGN_REVIEW_2026-12-13.md`.
+
 ## 0.3.34 — 2026-12-12 (MacBook House Link R3: research gets through)
 
 **What changed:** the House link between the MacBook research service and

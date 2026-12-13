@@ -11,9 +11,12 @@ Numeric entities are kept as 5-minute time-weighted means. The recorder writes a
 changes, so a reading holds until the next recorded change: a constant reading (0 W all night) is idle,
 not missing. Only `unknown` and `unavailable` are gaps, and nothing is invented across them. Relays, phases and codes are kept as exact change edges. Everything
 stays in this App's own database for 120 days (about 10 MB for a cooling season, about 25 MB at most),
-which the owner's backups copy off the Pi; one day downloads as CSV from the ingress page. No attribute,
+which the owner's backups copy off the Pi; one day downloads as CSV from the ingress page. From 0.3.35 an
+older day is packed into one sealed record and checked before its rows are cleared, so it is kept, not deleted. No attribute,
 person, location or camera data is read or kept.
 """
+import base64
+import gzip
 import json
 import re
 import sqlite3
@@ -97,7 +100,34 @@ LOOKBACK_S = 3600  # read from an hour before midnight, so the day opens with th
 MAX_EDGES_PER_DAY = 2000
 MAX_TRIES = 3
 KEEP_DAYS = 120
+# 0.3.35 (owner "Yes to both" 2026-12-13, MB-FABRIC-12): a day older than KEEP_DAYS is packed into one sealed,
+# checksummed record (`day_records`, this namespace) and read back before its hot rows are cleared. About 32 KB
+# a day, so the budget below holds about two years; when it is full, or a copy fails, nothing is cleared and the
+# owner is warned (never-delete rule, docs/governance/DATA_RETENTION_STANDARD.md).
+COLD_NAMESPACE = 'cooling-archive-day-v1'
+COLD_SCHEMA = 'house_brain_systems_ai_archive_cold_day.v1'
+COLD_MAX_BYTES = 24 * 1024 * 1024
+COLD_DAYS_PER_PRUNE = 7
 UNAVAILABLE = ('unknown', 'unavailable', '', None)
+
+
+def cold_encode(doc):
+    """One day as one sealed text: gzip of compact, sorted JSON, base64, prefixed with its format."""
+    raw = json.dumps(doc, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+    return 'gz64:' + base64.b64encode(gzip.compress(raw, mtime=0)).decode('ascii')
+
+
+def cold_decode(text):
+    if not isinstance(text, str) or not text.startswith('gz64:'):
+        raise ValueError('ARCHIVE_READBACK_MISMATCH')
+    try:
+        doc = json.loads(gzip.decompress(base64.b64decode(text[5:], validate=True)))
+    except (ValueError, OSError, EOFError) as exc:
+        raise ValueError('ARCHIVE_READBACK_MISMATCH') from exc
+    if not isinstance(doc, dict) or doc.get('schema_version') != COLD_SCHEMA or not isinstance(doc.get('rows'), list) \
+            or not isinstance(doc.get('book'), dict):
+        raise ValueError('ARCHIVE_READBACK_MISMATCH')
+    return doc
 
 
 def allowed(entity):
@@ -189,6 +219,8 @@ class Archive:
             PRIMARY KEY(entity, at, kind)) WITHOUT ROWID;''')
         self.db.commit()
         self.days = store.get('archive:days', {})
+        self.records = DayRecords(store)
+        self.cold = store.get('archive:cold', None)
 
     def pending(self, now):
         """Next (entity, day) to read, oldest day first; failed days are retried at most MAX_TRIES times."""
@@ -229,14 +261,76 @@ class Archive:
         return rec['status']
 
     def prune(self, now):
-        with self.db:
-            self.db.execute('DELETE FROM archive WHERE at < ?', (now - KEEP_DAYS * 86400,))
-        # The per-day bookkeeping goes with the data, so it never outgrows the store's value bound.
-        oldest = datetime.fromtimestamp(now - KEEP_DAYS * 86400, PHOENIX).date().isoformat()
-        for recs in self.days.values():
-            for day in [d for d in recs if d < oldest]:
-                recs.pop(day)
+        """Pack whole local days older than KEEP_DAYS into sealed records, then clear their hot rows.
+
+        Copy, read back and clear are one transaction: on any error, or when the cold budget is full, the day's
+        rows stay hot and the cold status says why (never a delete without a verified copy)."""
+        cutoff = local_midnight(datetime.fromtimestamp(now - KEEP_DAYS * 86400, PHOENIX).date().isoformat())
+        due = {d for recs in self.days.values() for d in recs if RE_DAY.fullmatch(d) and local_midnight(d) < cutoff}
+        first = self.db.execute('SELECT MIN(at) FROM archive').fetchone()[0]
+        if first is not None and first < cutoff:
+            day = datetime.fromtimestamp(first, PHOENIX).date()
+            while local_midnight(day.isoformat()) < cutoff:
+                due.add(day.isoformat())
+                day += timedelta(days=1)
+        used = self.db.execute('SELECT COALESCE(SUM(length(payload)), 0) FROM day_records WHERE namespace=?',
+                               (COLD_NAMESPACE,)).fetchone()[0]
+        packed, state, error = 0, 'IDLE', None
+        for day in sorted(due):
+            if packed >= COLD_DAYS_PER_PRUNE:
+                break
+            start = local_midnight(day)
+            rows = [list(r) for r in self.db.execute(
+                'SELECT entity, at, value, text, kind FROM archive WHERE at >= ? AND at < ? ORDER BY entity, at, kind',
+                (start, start + 86400))]
+            book = {e: recs[day] for e, recs in sorted(self.days.items()) if day in recs}
+            try:
+                sealed = self.records.read(COLD_NAMESPACE, day)
+            except ValueError as exc:
+                state, error = 'FAILED', str(exc)[:120]
+                break
+            if sealed is not None and not rows:
+                self._forget(day)  # packed and cleared before a stop; only the bookkeeping was left
+                continue
+            if not rows and not book:
+                continue
+            text = cold_encode({'schema_version': COLD_SCHEMA, 'day': day, 'timezone': 'America/Phoenix',
+                                'bucket_s': BUCKET_S, 'rows': rows, 'book': book})
+            if used + len(text) > COLD_MAX_BYTES:
+                state = 'FULL'
+                break
+            try:
+                with self.db:
+                    self.records.append(COLD_NAMESPACE, day, day, text, hashlib.sha256(text.encode()).hexdigest())
+                    back = cold_decode(self.records.read(COLD_NAMESPACE, day)[0])
+                    if back.get('day') != day or back.get('rows') != rows or back.get('book') != book:
+                        raise ValueError('ARCHIVE_READBACK_MISMATCH')
+                    self.db.execute('DELETE FROM archive WHERE at >= ? AND at < ?', (start, start + 86400))
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                state, error = 'FAILED', str(exc)[:120]
+                break
+            used += len(text)
+            packed += 1
+            state = 'OK'
+            self._forget(day)
+        days = self.db.execute('SELECT COUNT(*) FROM day_records WHERE namespace=?', (COLD_NAMESPACE,)).fetchone()[0]
+        self.cold = {'status': state, 'packed_last_run': packed, 'days': days, 'bytes': used,
+                     'max_bytes': COLD_MAX_BYTES, 'error': error, 'at': int(now)}
+        self.store.put('archive:cold', self.cold)
         self.store.put('archive:days', self.days)
+
+    def _forget(self, day):
+        """The per-day bookkeeping goes with the hot rows (it is inside the sealed copy), so it stays bounded."""
+        for recs in self.days.values():
+            recs.pop(day, None)
+
+    def problems(self):
+        """A WARNING while old days cannot be packed: their rows stay hot, so nothing is lost, but the owner is told."""
+        status = (self.cold or {}).get('status')
+        if status not in ('FULL', 'FAILED'):
+            return {}
+        return {'ARCHIVE:COLD_' + status: {'severity': 'WARNING', 'reason': 'APP_DATABASE_UNWRITABLE',
+                                           'subject': 'cooling_archive_cold_' + status.lower(), 'owner': 'systems_ai'}}
 
     def report(self, now):
         window = days_to_fetch(now)
@@ -252,28 +346,56 @@ class Archive:
         total = self.db.execute('SELECT COUNT(*) FROM archive').fetchone()[0]
         return {'status': 'BACKFILLING' if waiting else 'KEEPING', 'entity_days_waiting': waiting,
                 'rows': total, 'earliest_day': min((p['earliest'] for p in per.values() if p['earliest']), default=None),
-                'entities': per, 'purge_days': PURGE_DAYS, 'one_read_per_minute': True}
+                'entities': per, 'purge_days': PURGE_DAYS, 'one_read_per_minute': True,
+                'keep_days_hot': KEEP_DAYS, 'cold': self.cold or {'status': 'IDLE'}}
 
 
 RE_DAY = re.compile(r'20[0-9]{2}-[01][0-9]-[0-3][0-9]')
 
 
-def day_csv(path, day):
-    """One local day, every entity: entity_id,time_utc,value,kind (the owner's download on the ingress
-    page). Its own read-only connection, because the web thread may not share the loop's."""
-    if not isinstance(day, str) or not RE_DAY.fullmatch(day):
-        raise ValueError('ARCHIVE_DAY_INVALID')
+def _read_day(path, day):
+    """(rows, per-entity bookkeeping) for one local day: the hot rows, or from 0.3.35 the sealed copy once the
+    day is older than KEEP_DAYS. Its own read-only connection, because the web thread may not share the loop's.
+    0.3.36: every SELECT below runs inside one read transaction, so a daily prune that packs this day between two of
+    them cannot leave rows whose bookkeeping already moved to the sealed copy (the day read as NOT_READ)."""
     start = local_midnight(day)
-    lines = ['entity_id,time_utc,value,kind']
     db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=3)
     try:
-        for entity, at, value, text, kind in db.execute(
-                'SELECT entity, at, value, text, kind FROM archive WHERE at >= ? AND at < ? ORDER BY entity, at',
-                (start, start + 86400)):
-            stamp = datetime.fromtimestamp(at, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-            lines.append(f'{entity},{stamp},{value if value is not None else text},{kind}')
+        db.execute('BEGIN')
+        rows = [[entity, at, value, text, kind] for entity, at, value, text, kind in db.execute(
+            'SELECT entity, at, value, text, kind FROM archive WHERE at >= ? AND at < ? ORDER BY entity, at, kind',
+            (start, start + 86400))]
+        book = db.execute("SELECT value FROM kv WHERE key='archive:days'").fetchone()
+        sealed = None
+        if not rows:
+            try:
+                sealed = db.execute('SELECT payload, sha256 FROM day_records WHERE namespace=? AND identity=?',
+                                    (COLD_NAMESPACE, day)).fetchone()
+            except sqlite3.OperationalError:  # a database from before 0.3.32 has no day_records table
+                sealed = None
     finally:
         db.close()
+    if sealed is not None:
+        if hashlib.sha256(sealed[0].encode()).hexdigest() != sealed[1]:
+            raise ValueError('ARCHIVE_DIGEST_MISMATCH')
+        doc = cold_decode(sealed[0])
+        if doc.get('day') != day:
+            raise ValueError('ARCHIVE_READBACK_MISMATCH')
+        return doc['rows'], doc['book']
+    days = json.loads(book[0]) if book else {}
+    return rows, {entity: recs[day] for entity, recs in days.items() if isinstance(recs, dict) and day in recs}
+
+
+def day_csv(path, day):
+    """One local day, every entity: entity_id,time_utc,value,kind (the owner's download on the ingress
+    page)."""
+    if not isinstance(day, str) or not RE_DAY.fullmatch(day):
+        raise ValueError('ARCHIVE_DAY_INVALID')
+    rows, _ = _read_day(path, day)
+    lines = ['entity_id,time_utc,value,kind']
+    for entity, at, value, text, kind in rows:
+        stamp = datetime.fromtimestamp(at, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        lines.append(f'{entity},{stamp},{value if value is not None else text},{kind}')
     return '\n'.join(lines) + '\n'
 
 
@@ -284,22 +406,13 @@ def day_json(path, day):
     """0.1.2 (owner pop-up 2026-10-25 "Read Systems AI's archive"): one local day for Cooling AI, read-only, on the
     internal network only. Rows are [entity, at, value, text, kind]; `status` says, per entity, whether that day was
     read (DONE, EMPTY, FAILED or not yet) and whether the purge had cut into it, so a reader never mistakes a gap for
-    a value. Its own read-only connection, like day_csv."""
+    a value. From 0.3.35 a day older than KEEP_DAYS is answered from its sealed copy, in the same shape."""
     if not isinstance(day, str) or RE_DAY.fullmatch(day) is None:
         raise ValueError('ARCHIVE_DAY_INVALID')
-    start = local_midnight(day)
-    db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=3)
-    try:
-        rows = [[entity, at, value, text, kind] for entity, at, value, text, kind in db.execute(
-            'SELECT entity, at, value, text, kind FROM archive WHERE at >= ? AND at < ? ORDER BY entity, at',
-            (start, start + 86400))]
-        book = db.execute("SELECT value FROM kv WHERE key='archive:days'").fetchone()
-    finally:
-        db.close()
-    days = json.loads(book[0]) if book else {}
+    rows, book = _read_day(path, day)
     status = {}
     for entity in ENTITIES:
-        rec = (days.get(entity) or {}).get(day) or {}
+        rec = book.get(entity) or {}
         status[entity] = {'status': rec.get('status') or 'NOT_READ', 'partial': bool(rec.get('partial'))}
     return {'schema_version': ARCHIVE_DAY_SCHEMA, 'day': day, 'timezone': 'America/Phoenix', 'bucket_s': BUCKET_S,
             'rows': rows, 'status': status, 'physical_actions': False}

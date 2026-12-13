@@ -551,6 +551,8 @@ class Runtime:
             freeze(self.store, name, self._hourly(name, now), now)
         self.store.prune(now, retention_days=7)
         self.archive.prune(now)
+        # 0.3.35: old cooling days that cannot be packed stay hot; the owner is told (never-delete rule).
+        self.problems_daily = {**self.problems_daily, **self.archive.problems()}
 
     # -- one loop step -----------------------------------------------------------------------
     def enable_link_receipts(self, require_secure=False):
