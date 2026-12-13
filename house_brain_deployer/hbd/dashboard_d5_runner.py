@@ -28,13 +28,18 @@ FAILED = "D5_DASHBOARD_FAILED"
 ROLLBACK_FAILED = "D5_DASHBOARD_MANUAL_RECOVERY"
 
 
-# Checked against five public Home Assistant Core tags (2026.11.2 added
+# Checked against seven public Home Assistant Core tags (2026.11.2 added
 # 2026-11-22: the owner's installed Core; its lovelace dashboard/const/websocket
-# and helpers/collection blobs equal 2026.11.1's). Runtime Core must
+# and helpers/collection blobs equal 2026.11.1's. 0.3.57, 2026-12-13: 2026.11.3,
+# the owner's installed Core, has a lovelace + hassio tree identical to
+# 2026.11.2's; 2026.12.2, the approved 2026-12-19 batch, keeps the D5 files
+# dashboard.py, websocket.py and helpers/collection.py unchanged, and its
+# lovelace/const.py change only adds a LovelaceService enum). Runtime Core must
 # match an examined tag exactly; an unknown version is a no-write HOLD, never
 # an assumption that a newer or older API remains compatible.
 QUALIFIED_CORE_VERSIONS = frozenset({
     "2026.8.3", "2026.9.2", "2026.10.1", "2026.11.1", "2026.11.2",
+    "2026.11.3", "2026.12.2",
 })
 
 

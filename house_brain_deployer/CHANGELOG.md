@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.3.57 — 2026-12-13: dashboard updates work again on your current Home Assistant
+
+**What changed.** Before it changes a dashboard, the Deployer checks that your Home Assistant version is one it has
+been checked against. Your house now runs Home Assistant 2026.11.3, which wasn't on that list yet, so the first Home
+Center badge update stopped safely before asking you anything. This update adds 2026.11.3, and also 2026.12.2, the
+version planned for the December 19 update batch. Both were compared line by line with versions already on the list:
+the parts the Deployer uses to read and save dashboards are the same.
+
+**Why it helps you.** The 24 status chips from your old Home, Environmental and Engineering dashboards can now be
+copied onto Home Center, and dashboard updates keep working after the December 19 Home Assistant update.
+
+**Anything to watch.**
+- Nothing changes until you send a dashboard update and tap Approve on your phone, the same as before.
+- Any other Home Assistant version is still refused before anything is written. A later version needs its own check.
+- No restart and no new settings.
+
+<details><summary>Technical details</summary>
+
+Not merged, published, installed or live qualified merely because this changelog is present. Design review (R3):
+`docs/validation/DEPLOYER_0_3_57_CORE_FENCE_DESIGN_REVIEW_2026-12-13.md`. Owner reply 2026-12-13 "Yes, build it".
+- `hbd/dashboard_d5_runner.QUALIFIED_CORE_VERSIONS` gains `2026.11.3` and `2026.12.2` (now seven tags); the exact set
+  is pinned by `tests/test_hbd_dashboard_d5_mimic.py`, which refuses 2026.11.4, 2026.12.0, 2026.12.1 and 2026.12.3.
+- Evidence (blobless fetch of `home-assistant/core` tags): 2026.11.3 (`92da9f15`) has an empty diff from 2026.11.2
+  over `components/lovelace`, `components/hassio` and `helpers/collection.py`. 2026.12.2 (`9bb855bb`) keeps
+  `lovelace/dashboard.py`, `lovelace/websocket.py` and `helpers/collection.py` byte-identical; `lovelace/const.py` only
+  adds a `LovelaceService` enum; `lovelace/__init__.py` removes the legacy `lovelace: mode:` option (deprecated since
+  2026.8), which storage dashboards do not use. Matrix record:
+  `docs/validation/DASHBOARD_D5_CORE_VERSION_QUALIFICATION_MATRIX_2026-11-13.md` (2026-12-13 addition).
+- No other source change: no new outcome, ledger field, history file or option (rollback-safe to 0.3.56).
+
+</details>
+
 ## 0.3.56 — 2026-11-29: dashboard scans no longer give away hints about PINs or passwords
 
 **What changed.** When the Deployer looks through your dashboards (a "scan"), it posts a short summary on GitHub. Until
