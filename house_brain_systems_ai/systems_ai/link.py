@@ -28,20 +28,27 @@ While Systems AI is held, questions are empty and answers and findings are refus
 service, write a state or start, stop or change anything. Control authority stays NONE.
 """
 from collections import deque
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
+import io
 import ipaddress
 import json
 import re
+import sqlite3
 import threading
 import time
 import urllib.parse
 
-from . import onm_link
+from . import link_tls, onm_link
+from .store import encode
 
 PORT = 8791
 MAX_BODY = 64 * 1024
 MAX_PENDING = 50
+MAX_WORKERS = 8
+REQUEST_TIMEOUT = 5
+MAX_WIRE_BYTES = MAX_BODY + 16 * 1024
 ANSWERS_PER_DAY = 120
 MAX_ITEMS = 20
 MAX_QUESTIONS = 15
@@ -69,6 +76,9 @@ RESEARCH_STATUS = ('FOUND', 'NOTHING_FOUND', 'NOT_CHECKED', 'QUESTION_REFUSED')
 FINDING_MAX_ITEMS = 10
 FINDINGS_PER_DAY = 20                                                # a Phoenix day; separate from ANSWERS_PER_DAY
 RE_FINDING_ID = re.compile(r'(?:cq-(?P<role>[a-z_]{2,12})|mw)-20[0-9]{2}w(?:0[1-9]|[1-4][0-9]|5[0-3])')
+SECURE_MESSAGE_AGE = 4 * 3600
+SECURE_CLOCK_SKEW = 30
+RE_REVISION = re.compile(r'[0-9a-f]{64}')
 PHOENIX_OFFSET_S = 7 * 3600                                          # Arizona keeps UTC-7 all year
 
 
@@ -114,7 +124,7 @@ def configured(options):
 
 
 def _text(value, limit, field):
-    if not isinstance(value, str) or len(value) > limit or any(ord(c) < 32 for c in value):
+    if not isinstance(value, str) or len(value) > limit or any(ord(c) < 32 or 0xd800 <= ord(c) <= 0xdfff for c in value):
         raise LinkError('ANSWER_FIELD_INVALID:' + field)
     return value
 
@@ -123,6 +133,12 @@ def _url(value):
     if not isinstance(value, str) or len(value) > URL_MAX or not value.startswith('https://') or any(
             c in value for c in ' \t\r\n"<>'):
         raise LinkError('ANSWER_URL_INVALID')
+    try:
+        parts = urllib.parse.urlsplit(value)
+        if not parts.hostname or parts.username is not None or any(0xd800 <= ord(c) <= 0xdfff for c in value):
+            raise ValueError
+    except ValueError:
+        raise LinkError('ANSWER_URL_INVALID') from None
     return value
 
 
@@ -155,7 +171,12 @@ def validate(doc):
                      'source': _text(it.get('source', ''), TEXT['source'], 'source'),
                      'date': _text(it.get('date') or '', TEXT['date'], 'date')})
     not_checked = []
-    for row in doc.get('not_checked') or []:
+    rows = doc.get('not_checked')
+    if rows is None:
+        rows = []
+    if not isinstance(rows, list) or len(rows) > MAX_ITEMS:
+        raise LinkError('ANSWER_SOURCES_INVALID')
+    for row in rows:
         if not isinstance(row, dict) or row.get('status') not in SOURCE_STATUS or not row.keys() <= SOURCE_KEYS:
             raise LinkError('ANSWER_SOURCES_INVALID')
         code = row.get('code') or ''
@@ -163,8 +184,6 @@ def validate(doc):
             raise LinkError('ANSWER_SOURCES_INVALID')
         not_checked.append({'source': _text(row.get('source', ''), TEXT['source'], 'source'),
                             'status': row['status'], 'code': code})
-    if len(not_checked) > MAX_ITEMS:
-        raise LinkError('ANSWER_SOURCES_INVALID')
     unique, seen = [], set()
     for it in kept:                                      # 0.3.8: a repeated page never crowds out another source
         page = canonical_url(it['url'])[1]
@@ -346,7 +365,27 @@ def state_view(status, states, kill_entity):
             'control_authority': 'NONE'}
 
 
-def questions_view(status, cases):
+def question_revision(item, case):
+    fields = [item['id'], item.get('opened_at'), item.get('expires_at'), item.get('question'),
+              list(case.get('problems') or [])[:10]]
+    return sha256(encode(fields).encode('ascii')).hexdigest()
+
+
+def secure_message(doc, route, now):
+    if not isinstance(doc, dict) or doc.keys() != {'issued_at', 'revision', 'payload'}:
+        raise LinkError('MESSAGE_ENVELOPE_INVALID')
+    issued, revision = doc['issued_at'], doc['revision']
+    if type(issued) is not int or not -SECURE_CLOCK_SKEW <= now - issued <= SECURE_MESSAGE_AGE:
+        raise LinkError('MESSAGE_TIME_INVALID')
+    if route == 'answer':
+        if not isinstance(revision, str) or not RE_REVISION.fullmatch(revision):
+            raise LinkError('QUESTION_REVISION_REQUIRED')
+    elif revision is not None:
+        raise LinkError('MESSAGE_ENVELOPE_INVALID')
+    return doc['payload'], revision
+
+
+def questions_view(status, cases, secure=False):
     if status.get('hold_reason') is not None:
         return {'schema': 'house_brain_link_questions.v1', 'held': True, 'questions': []}
     out = []
@@ -356,21 +395,111 @@ def questions_view(status, cases):
         case = (cases or {}).get(item.get('case')) or {}
         out.append({'id': item['id'], 'question': item.get('question'), 'problems': list(case.get('problems') or [])[:10],
                     'permission': 'READ_RESEARCH_ONLY', 'expires_at': item.get('expires_at')})
+        if secure:
+            out[-1]['revision'] = question_revision(item, case)
     return {'schema': 'house_brain_link_questions.v1', 'held': False, 'questions': out[:MAX_QUESTIONS]}
+
+
+class _RequestReader(io.RawIOBase):
+    """Absolute deadline and byte budget across the request line, headers and body."""
+
+    def __init__(self, raw, connection):
+        super().__init__()
+        self.raw = raw
+        self.connection = connection
+        self.deadline = time.monotonic() + REQUEST_TIMEOUT
+        self.remaining = MAX_WIRE_BYTES
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        timeout = self.deadline - time.monotonic()
+        if timeout <= 0 or self.remaining <= 0:
+            raise TimeoutError
+        self.connection.settimeout(timeout)
+        count = self.raw.readinto(memoryview(buffer)[:self.remaining])
+        self.remaining -= count
+        return count
+
+    def close(self):
+        try:
+            self.raw.close()
+        finally:
+            super().close()
+
+
+class _BoundedServer(ThreadingHTTPServer):
+    request_queue_size = MAX_WORKERS
+
+    def __init__(self, *args, tls=None, peer=None, legacy_onm=False):
+        self.tls, self.peer, self.legacy_onm = tls, peer, legacy_onm
+        self.slots = threading.BoundedSemaphore(MAX_WORKERS)
+        super().__init__(*args)
+
+    def process_request(self, request, address):
+        if (self.tls is not None and address[0] != self.peer) or not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            if self.tls is not None:
+                original = request
+                try:
+                    request = link_tls.route_socket(original, self.tls, REQUEST_TIMEOUT, self.legacy_onm)
+                except OSError:
+                    self.shutdown_request(original)
+                    return
+                if request is None:
+                    self.shutdown_request(original)
+                    return
+            super().process_request_thread(request, address)
+        finally:
+            self.slots.release()
 
 
 class LinkServer:
     """state(), questions(), health() return dicts; held() says whether Systems AI is held; inbox takes answers."""
 
     def __init__(self, key, peer, state, questions, health, held, inbox, day, port=PORT, host='0.0.0.0',
-                 readings=None, parse_ids=None, findings=None, finding_day=phoenix_day, onm_key=None, onm=None):
+                 readings=None, parse_ids=None, findings=None, finding_day=phoenix_day, onm_key=None, onm=None, receipts=None, tls=None, *, research_enabled=True):
+        if tls is not None and receipts is None:
+            raise ValueError('TLS_REQUIRES_DURABLE_RECEIPTS')
         token = ('Bearer ' + key).encode()
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
             def setup(self):
                 super().setup()
-                self.connection.settimeout(5)
+                self.rfile = io.BufferedReader(_RequestReader(self.rfile.detach(), self.connection))
+
+            def parse_request(self):
+                if not super().parse_request():
+                    return False
+                self.close_connection = True
+                lengths = self.headers.get_all('Content-Length') or []
+                auth = self.headers.get_all('Authorization') or []
+                signatures = self.headers.get_all(onm_link.SIGNED_HEADER) or []
+                if (self.headers.defects or self.headers.get_all('Transfer-Encoding')
+                        or len(auth) > 1 or len(signatures) > 1 or len(lengths) > 1
+                        or (lengths and not re.fullmatch(r'[0-9]{1,10}', lengths[0]))
+                        or any('\n' in value or '\r' in value for _, value in self.headers.raw_items())):
+                    self.respond(400)
+                    return False
+                self.body_length = int(lengths[0]) if lengths else None
+                return True
+
+            def read_body(self, size):
+                data = self.rfile.read(size)
+                if len(data) != size:
+                    raise EOFError
+                return data
 
             def log_message(self, *args):
                 pass
@@ -380,13 +509,16 @@ class LinkServer:
                 self.send_response(code)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Cache-Control', 'no-store')
+                self.send_header('Connection', 'close')
                 self.send_header('Content-Length', str(len(raw)))
                 self.end_headers()
                 if raw:
                     self.wfile.write(raw)
 
             def allowed(self):
-                if self.client_address[0] != peer:
+                if not research_enabled:
+                    return False
+                if self.client_address[0] != peer or (tls is not None and not link_tls.is_tls(self.connection)):
                     return False
                 given = (self.headers.get('Authorization') or '').encode()
                 return hmac.compare_digest(given, token)
@@ -400,14 +532,15 @@ class LinkServer:
                 if onm_link.ROUTES[self.path] != method:
                     self.respond(405, {'error': 'METHOD_NOT_ALLOWED'})
                     return True
-                try:
-                    length = int(self.headers.get('Content-Length') or '0')
-                except ValueError:
-                    length = -1
-                if length < 0 or length > onm_link.MAX_REPAIR_BYTES or (method == 'GET' and length):
-                    self.respond(413 if length > 0 else 400)
+                length = self.body_length or 0
+                if length > onm_link.MAX_REPAIR_BYTES or (method == 'GET' and length):
+                    self.respond(413)
                     return True
-                body = self.rfile.read(length) if length else b''
+                try:
+                    body = self.read_body(length)
+                except (TimeoutError, EOFError):
+                    self.respond(400)
+                    return True
                 header = onm_link.precheck(onm_key, self.headers.get(onm_link.SIGNED_HEADER), body, method,
                                            self.path, int(time.time() * 1000))
                 if header is None:
@@ -417,6 +550,7 @@ class LinkServer:
                 self.send_response(code)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Cache-Control', 'no-store')
+                self.send_header('Connection', 'close')
                 if signed is not None:
                     self.send_header(onm_link.SIGNED_HEADER, json.dumps(signed, sort_keys=True, separators=(',', ':')))
                 self.send_header('Content-Length', str(len(raw)))
@@ -430,6 +564,8 @@ class LinkServer:
                     return
                 if not self.allowed():
                     return self.respond(403)
+                if self.body_length:
+                    return self.respond(400)
                 if self.path == '/link/v1/state':
                     return self.respond(200, owner.state())
                 if self.path == '/link/v1/questions':
@@ -449,50 +585,49 @@ class LinkServer:
                 if not self.allowed():
                     return self.respond(403)
                 if self.path == '/link/v1/findings' and owner.findings is not None:
-                    return self.post_finding()
-                if self.path != '/link/v1/answers':
-                    return self.respond(404, {'error': 'NOT_FOUND'})
+                    return self.post_research('finding', parse_finding, validate_finding, owner.findings,
+                                              owner.finding_day)
+                if self.path == '/link/v1/answers':
+                    return self.post_research('answer', parse_answer, validate, inbox, day)
+                return self.respond(404, {'error': 'NOT_FOUND'})
+
+            def post_research(self, route, parse, validate_payload, queue, today):
+                prefix = route.upper()
                 if owner.held():
                     return self.respond(409, {'error': 'HELD'})
+                if self.body_length is None or self.body_length > MAX_BODY:
+                    return self.respond(413, {'error': prefix + '_TOO_LARGE'})
+                if self.headers.get_all('Content-Encoding'):
+                    return self.respond(415)
                 try:
-                    length = int(self.headers.get('Content-Length') or '-1')
-                except ValueError:
-                    length = -1
-                if length < 0 or length > MAX_BODY:
-                    return self.respond(413, {'error': 'ANSWER_TOO_LARGE'})
-                try:
-                    doc = parse_answer(self.rfile.read(length))
-                    inbox.put(validate(doc), day())
-                except LinkError as error:
-                    return self.respond(429 if 'CAP' in str(error) or 'FULL' in str(error) else 422,
-                                        {'error': str(error)})
-                except (ValueError, UnicodeDecodeError):
-                    return self.respond(422, {'error': 'ANSWER_NOT_JSON'})
-                return self.respond(202, {'accepted': True, 'authority': 'NO_EXECUTION_AUTHORITY'})
-
-            def post_finding(self):
-                """0.3.14: one finding. Held 409, over 64 KB 413, invalid 422, over the daily cap 429; only a
-                valid finding under the cap is queued, and only for the findings store."""
-                is_held = owner.held()
-                if is_held:
-                    return self.respond(409, {'error': 'HELD'})
-                try:
-                    size = int(self.headers.get('Content-Length') or '-1')
-                except ValueError:
-                    size = -1
-                if not 0 <= size <= MAX_BODY:
-                    return self.respond(413, {'error': 'FINDING_TOO_LARGE'})
-                try:
-                    finding = validate_finding(parse_finding(self.rfile.read(size)))
-                    owner.findings.put(finding, owner.finding_day())
+                    doc = parse(self.read_body(self.body_length))
+                    revision = None
+                    if tls is not None:
+                        doc, revision = secure_message(doc, route, time.time())
+                    payload = validate_payload(doc)
+                    if owner.held():
+                        return self.respond(409, {'error': 'HELD'})
+                    receipt = None
+                    if receipts is not None:
+                        receipt = receipts.admit(route, payload, today(), secure=tls is not None, revision=revision)
+                    if receipt is None:
+                        queue.put(payload, today())
                 except LinkError as error:
                     code = str(error)
-                    return self.respond(429 if code in ('FINDING_DAILY_CAP', 'FINDING_QUEUE_FULL') else 422,
-                                        {'error': code})
-                except (ValueError, UnicodeDecodeError):
-                    return self.respond(422, {'error': 'FINDING_NOT_JSON'})
-                return self.respond(202, {'accepted': True, 'kind': finding['kind'],
-                                          'authority': 'NO_EXECUTION_AUTHORITY'})
+                    status = 429 if code.endswith(('_CAP', '_FULL')) else 422
+                    return self.respond(status, {'error': code})
+                except sqlite3.Error:
+                    return self.respond(503, {'error': 'RECEIPT_STORE_UNAVAILABLE'})
+                except (EOFError, TimeoutError):
+                    return self.respond(400)
+                except (ValueError, RecursionError):
+                    return self.respond(422, {'error': prefix + '_NOT_JSON'})
+                data = {'accepted': True, 'authority': 'NO_EXECUTION_AUTHORITY'}
+                if route == 'finding':
+                    data['kind'] = payload['kind']
+                if receipt is not None:
+                    data.update(receipt)
+                return self.respond(202, data)
 
             def refuse(self):
                 return self.respond(405, {'error': 'METHOD_NOT_ALLOWED'})
@@ -503,7 +638,8 @@ class LinkServer:
         self.readings, self.parse_ids = readings, parse_ids         # 0.3.6 GET /link/v1/readings
         self.findings, self.finding_day = findings, finding_day     # 0.3.14 POST /link/v1/findings (off when None)
         self.onm = onm                                              # 0.3.15 the O&M desk (onm_link.Desk.submit)
-        self.server = ThreadingHTTPServer((host, port), Handler)
+        self.server = _BoundedServer((host, port), Handler, tls=tls, peer=peer,
+                                     legacy_onm=onm_key is not None and onm is not None)
         self.server.daemon_threads = True
         self.server.timeout = 2
 

@@ -39,6 +39,7 @@ stable fact id (route, status, evidence ids without times), so an hourly re-ask 
 import hashlib
 import json
 
+from .link import question_revision
 from . import link, playbooks, specialists
 
 OPEN_AFTER_WARNING_S = 3600
@@ -90,10 +91,12 @@ def question(case):
 
 
 class Investigations:
+    STATE_KEY = 'investigations:state'
+
     def __init__(self, store, stall_reviews=STALL_DEFAULT):
         self.store = store
         self.stall_reviews = stall_threshold(stall_reviews)
-        self.state = store.get('investigations:state', {'items': {}})
+        self.state = store.get(self.STATE_KEY, {'items': {}})
         if self.state.get('rule', 1) < 2:
             # 0.3.1, once: drop what the 0.3.0 rule opened for cases already cleared; they never investigated
             # anything live. Live items stay.
@@ -144,7 +147,7 @@ class Investigations:
             if now >= item['expires_at']:
                 item.update(status='EXPIRED', closed_at=now, outcome=case['status'])
         self._prune(now)
-        self.store.put('investigations:state', self.state)
+        self.store.put(self.STATE_KEY, self.state)
         return self.report(now)
 
     def add_research(self, answers, now):
@@ -158,8 +161,20 @@ class Investigations:
             item['research'] = {**ans, 'at': now}
             kept += 1
         if kept:
-            self.store.put('investigations:state', self.state)
+            self.store.put(self.STATE_KEY, self.state)
         return kept
+
+    def stage_link_research(self, result, now, cases, revision=None):
+        item = self.state['items'].get(result['task'])
+        if item is None or item.get('closed_at') is not None or now >= item['expires_at']:
+            return None
+        case = cases.get(item['case'])
+        if case is None or case['status'] not in LIVE:
+            return None
+        if revision is not None and revision != question_revision(item, case):
+            return None
+        updated = {**item, 'research': {**result, 'at': now}}
+        return {**self.state, 'items': {**self.state['items'], result['task']: updated}}
 
     def _ledger(self, item, case, now):
         """0.3.4 (W26-C6): record new facts every cycle; review once an hour. True = the investigation is stalled.

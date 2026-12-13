@@ -31,6 +31,8 @@ def source_line(items):
 
 
 class Findings:
+    STATE_KEY = KEY
+
     def __init__(self, store):
         self.store = store
         self.state = store.get(KEY) or {'items': {}, 'dropped': 0, 'replaced': 0, 'dropped_held': 0}
@@ -40,13 +42,24 @@ class Findings:
 
     def add(self, found, now):
         """Validated findings (link.validate_finding) into the store; the same id replaces the earlier one."""
-        items = self.state['items']
+        self.state = self._stage(found, now)
+        self._save()
+
+    def stage_link_finding(self, finding, now):
+        return self._stage([finding], now)
+
+    def stage_held(self):
+        return {**self.state, 'dropped_held': self.state['dropped_held'] + 1}
+
+    def _stage(self, found, now):
+        state = {**self.state, 'items': dict(self.state['items'])}
+        items = state['items']
         for f in found:
             if f['id'] in items:
-                self.state['replaced'] += 1
+                state['replaced'] += 1
             items[f['id']] = {**f, 'at': now}
-        self._prune(now)
-        self._save()
+        self._prune(state, now)
+        return state
 
     def drop_held(self, found):
         """Queued while the kill switch held Systems AI: counted, never kept."""
@@ -54,11 +67,11 @@ class Findings:
         self._save()
 
     def prune(self, now):
-        if self._prune(now):
+        if self._prune(self.state, now):
             self._save()
 
-    def _prune(self, now):
-        items = self.state['items']
+    def _prune(self, state, now):
+        items = state['items']
         old = [k for k, f in items.items() if now - f['at'] > KEEP_DAYS * 86400]
         for k in old:
             items.pop(k)
@@ -66,7 +79,7 @@ class Findings:
         for k in extra:
             items.pop(k)
         gone = len(old) + len(extra)
-        self.state['dropped'] += gone
+        state['dropped'] += gone
         return gone
 
     def report(self, now):

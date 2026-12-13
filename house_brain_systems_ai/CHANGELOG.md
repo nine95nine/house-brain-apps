@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.3.34 — 2026-12-12 (MacBook House Link R3: research gets through)
+
+**What changed:** the House link between the MacBook research service and
+Systems AI now keeps a receipt for every research answer and finding it takes
+in, in Systems AI's own database. If the MacBook sends the same message again
+(for example after a dropped connection), it gets the same receipt back and
+nothing is counted twice. The link can also run over an encrypted, two-way
+checked connection (TLS 1.3) once certificates are put in the App's
+`link-tls` folder; without them it works exactly as before. An answer is tied
+to the version of the question it answers, so an answer to an old question is
+not applied to a new one.
+
+**Why it helps:** research from the MacBook stops getting lost or doubled when
+the network or the Pi has a hiccup, and the connection can be locked down to
+the MacBook alone.
+
+**Anything to watch:** research stays read-only and findings are shown only;
+nothing acts on them (`CONTROL_AUTHORITY=NONE`). Old receipts are copied whole
+into the App's permanent archive before they are tidied up (archive limit
+16 MB; when full, new messages are refused with "429" instead of anything being
+deleted). Once the encrypted connection has been set up, the App never falls
+back to the plain one. If the certificate files are wrong, research is turned
+off but the signed O&M link keeps working. No new option, no new read of
+Home Assistant, no new permission, $0.
+
+Records: `docs/validation/MACBOOK_HOUSE_LINK_R3_REBASE_DESIGN_REVIEW_2026-12-12.md`
+and `docs/wiki/MacBook-House-Link-R3.md`.
+
+## 0.3.33 — 2026-12-12 (AI family roster)
+
+**What changed:** Systems AI's page has a new "AI family roster". It has one line
+for each House Brain App it watches (13 today): the version it runs next to the
+newest one published, today's health, and whether it is held. Once a day each
+App also gets a step: **L1 live** (on the newest version) and **L2 healthy**
+(also OK in at least 95 % of checks over 7 days). A step goes down at once and
+up only after 2 good days in a row. Missing data, or a step more than a day old,
+shows "unknown".
+
+**Why it helps:** one screen tells you which App is out of date, built but not
+running, or often unwell. The daily rows build a track record, so later you can
+decide whether deeper "is each AI learning" checks are worth building.
+
+**Anything to watch:** the steps are information only; no App gets any
+permission from them and nothing acts on them. The first steps show after
+2 days, and "healthy" can first show after about a week (8 days). Systems AI
+does not grade itself. The rows are kept for good in Systems AI's own database
+(about 13 small rows a day); if the database is busy at midnight, the day waits
+and is saved on a later check. One day can be downloaded as JSON from the page.
+Turn it off with the option `family_quality: false` (kept rows stay). Nothing
+else changes: no new reads, no new sensor, no new permissions, $0.
+
+Records: `docs/validation/SYSTEMS_AI_FAMILY_ROSTER_B1_BUILD_REVIEW_2026-11-29.md`
+and `docs/validation/SYSTEMS_AI_0_3_33_FAMILY_ROSTER_RELEASE_DESIGN_REVIEW_2026-12-12.md`.
+
 ## 0.3.32 — 2026-12-12 (give older problems their turn)
 
 **What changed:** when there are too many problems to send at once, the house

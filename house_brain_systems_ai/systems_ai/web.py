@@ -16,6 +16,7 @@ INGRESS_PEERS = {"172.30.32.2", "127.0.0.1", "::1"}
 SUPERVISOR_NETWORK = ipaddress.ip_interface("172.30.32.2/23").network
 HEALTH_BROKEN = {"CYCLE_OVERDUE", "HEALTH_SELF_CHECK_FAILED"}
 RE_ARCHIVE = re.compile(r"/archive/(20[0-9]{2}-[01][0-9]-[0-3][0-9])\.csv")
+RE_FAMILY = re.compile(r"/family/(20[0-9]{2}-[01][0-9]-[0-3][0-9])\.json")      # B1: ingress only
 RE_ARCHIVE_JSON = re.compile(r"/archive/(20[0-9]{2}-[01][0-9]-[0-3][0-9])\.json")   # 0.1.2: internal only
 
 
@@ -28,11 +29,13 @@ def internal_peer(address):
 
 
 class Server:
-    def __init__(self, status, health, digest, proposals, archive_csv=None, port=8099, archive_json=None):
+    def __init__(self, status, health, digest, proposals, archive_csv=None, port=8099, archive_json=None,
+                 family_json=None):
         owner = self
         self.status, self.health, self.digest, self.proposals = status, health, digest, proposals
         self.archive_csv = archive_csv
         self.archive_json = archive_json
+        self.family_json = family_json            # B1 roster: one kept day, ingress only
 
         class Handler(BaseHTTPRequestHandler):
             def setup(self):
@@ -76,6 +79,12 @@ class Server:
                     return self.respond(200, page, "text/html; charset=utf-8")
                 if self.path == "/status":
                     return self.respond(200, owner.status())
+                match = RE_FAMILY.fullmatch(self.path)
+                if match and owner.family_json is not None:      # B1: ingress only, one exact day
+                    try:
+                        return self.respond(200, owner.family_json(match.group(1)))
+                    except Exception:  # noqa: BLE001 - a bad or missing day is a refusal, not a crash
+                        return self.respond(404, {"error": "FAMILY_DAY_UNAVAILABLE"})
                 match = RE_ARCHIVE.fullmatch(self.path)
                 if match and owner.archive_csv is not None:
                     try:

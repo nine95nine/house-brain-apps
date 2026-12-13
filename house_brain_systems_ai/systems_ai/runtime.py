@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from . import __version__
 from . import app_health
 from . import beacon
+from .family_quality import FamilyQuality
 from .archive import Archive
 from .cases import Cases
 from .findings import Findings
@@ -33,6 +34,7 @@ from .learn import trend, days_until, freeze, score, hourly
 from .logs import LogLearner
 from . import playbooks
 from . import link
+from .link_receipts import Receipts
 from . import onm_link
 from . import readings as readings_mod
 from . import specialists
@@ -228,6 +230,8 @@ class Runtime:
         self.investigations = Investigations(self.store)        # 0.3.0 (agentic design step A1)
         self.asker = specialists.Asker(self.store)               # 0.3.13 (A4): specialist questions
         self.targets = {}                                        # 0.3.13: specialist App -> state, host, port
+        self.receipts = None
+        self.link_transport = 'DISABLED'
         self.inbox = link.Inbox()                                # 0.3.5 House link: research answers in
         self.finding_inbox = link.FindingInbox()                 # 0.3.14 House link: findings in (their own cap)
         self.findings = Findings(self.store)                     # 0.3.14: newest 50 for 30 days, page only
@@ -245,6 +249,8 @@ class Runtime:
         self.baselines = Baselines(self.store, __version__)
         self.opportunity_meters = OpportunityMeters(self.store, self.baselines.archive, RADAR_SOURCES)
         self.archive_last = None
+        # 0.3.x B1 (AI family design 2026-11-23 section 7.1): roster and evidence-only ladder; grants nothing.
+        self.family = FamilyQuality(self.store)
         self.prefix = None
         self.installed = self.store.get('installed', {})
         self.last = {'fast': 0., 'slow': 0., 'hourly': 0., 'daily': 0., 'installed': 0.}
@@ -450,6 +456,7 @@ class Runtime:
                 apps[slug] = {'name': name, 'state': info.get('state'), 'boot': info.get('boot'),
                               'boot_config': info.get('boot_config'),
                               'version': info.get('version'), 'update_available': info.get('update_available'),
+                              'latest': info.get('version_latest'),   # B1 roster: newest published version
                               'health': observed['status'] if observed else None,
                               'health_accepted': (problems.get(f'APP:{slug}:HEALTH') or {}).get('accepted') is True,
                               'health_reasons': observed['reasons'][:6] if observed else [],
@@ -469,6 +476,11 @@ class Runtime:
                                                 transient=transient, ever_started=ever,
                                                 always_on=playbooks.ALWAYS_ON,
                                                 accepted=ACCEPTED_HEALTH_REASONS, hard=APP_FAIL_HARD)   # 0.3.30
+            # B1: one sample per App for the family roster, from this same cycle's view (no new read).
+            try:      # a roster fault never stops the monitoring around it (Maintenance outage lesson, plan section 2)
+                self.family.observe(apps, self.view['beacon'], now, always_on=playbooks.ALWAYS_ON, transient=transient)
+            except Exception:  # noqa: BLE001
+                self.family.fault = 'FAMILY_OBSERVE_FAILED'
         self.targets = targets
         try:
             self.logs.observe(self.client.ws({'type': 'system_log/list'}), now)
@@ -541,13 +553,20 @@ class Runtime:
         self.archive.prune(now)
 
     # -- one loop step -----------------------------------------------------------------------
+    def enable_link_receipts(self, require_secure=False):
+        self.receipts = Receipts(self.store, require_secure=require_secure)
+
+    def link_held(self, now):
+        last_read = self.last['fast']
+        return self.hold is not None or not last_read or not 0 <= now - last_read <= ONM_READING_MAX_S
+
     def serve_onm(self, now):
         """0.3.15 (A6.1): answer the O&M investigator's waiting signed requests, on this thread only. Held means the
         kill switch holds Systems AI, or no kill-switch reading has been taken yet since start, or (0.3.16) the last
         reading is older than three fast cycles or lies in the future (a stuck cycle, a stepped clock): unknown
         always holds."""
         # last['fast'] is 0 until the first reading, which is far older than the limit: held.
-        held = self.hold is not None or not 0 <= now - self.last['fast'] <= ONM_READING_MAX_S
+        held = self.link_held(now)
         return self.desk.serve(lambda method, path, header, body: self.onm.handle(
             method, path, header, body, now=now, held=held, cases=self.cases, investigations=self.investigations))
 
@@ -668,6 +687,9 @@ class Runtime:
                                 apps=self.view.get('apps'), states=None if held else self.states,
                                 problems=problems.keys())
         matched = playbooks.match(sig)
+        if self.receipts is not None:
+            self.receipts.drain(now, self.link_held(now), self.investigations, self.findings, self.cases.state['cases'])
+            self.receipts.compact_terminal()
         research = self.inbox.take()          # 0.3.5: applied on this thread only; dropped while held
         if research and not held:
             self.investigations.add_research(research, now)
@@ -705,12 +727,14 @@ class Runtime:
             forecasts[name] = f
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
         self.status = {
+            **({'link_receipts': self.receipts.report(), 'link_receipt_capacity': self.receipts.capacity()}
+               if self.receipts is not None else {}),
             'state': 'HELD' if held else 'SHADOW', 'version': __version__, 'mode': 'SHADOW', 'at': now,
             'physical_actions': False, 'control_authority': 'NONE', 'hold_reason': self.hold,
             'open_problems': result['open'], 'hidden_by_parent': result['hidden_by_parent'],
             'flapping': result['flapping'], 'incidents': self.incidents.recent(), 'cases': cases, 'investigations': investigations,
             'specialist_questions': {**self.asker.report(now), 'held': held},
-            'onm_link': self.onm.report(),
+            'onm_link': self.onm.report(), 'link_transport': self.link_transport,
             'onm_learning': {'baseline': baseline, 'opportunities': meters},
             'playbooks': {**matched, 'library': playbooks.library(), 'authority': playbooks.AUTHORITY},
             'world_changes': {**radar_view, 'last_read': self.radar_last},
@@ -721,6 +745,7 @@ class Runtime:
             'changes': self.incidents.state['changes'][-30:], 'proposals': self.proposals,
             'proposal_scorecard': self.store.get('proposal_scorecard', {}),
             'archive': {**self.archive.report(now), 'last_read': self.archive_last},
+            'family': self.family.report(now),                    # B1 roster; grants nothing
             'view': self.view, 'untrusted_readings': UNTRUSTED, 'not_yet': WAITING, 'inputs': dict(self.inputs),
             'resources': {'peak_rss_mb': round(peak, 1), 'db_bytes': self.store.path.stat().st_size,
                           'paid_api_calls': 0, 'external_calls': self.public.calls if self.public is not None else 0,

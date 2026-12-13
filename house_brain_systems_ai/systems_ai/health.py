@@ -160,7 +160,9 @@ def digest(runtime, now):
         apps[a.get('name')] = _fit(f"{name}: {str(word).lower()}" + (f" ({a['activity'].lower()})" if a.get('activity')
                                    and a.get('activity') != 'RUNNING' else '') + why, LINE_CHARS)
     return {'schema_version': DIGEST_SCHEMA, 'at': me['at'], 'state': state, 'text': text, 'apps': apps,
-            'cause': cause_of(state, me, status, runtime.hold), 'physical_actions': False}
+            'cause': cause_of(state, me, status, runtime.hold), 'physical_actions': False,
+            # B1: top level, never inside `apps` (Maintenance relays those as 80-character strings).
+            'family': runtime.family.digest_part(now) if getattr(runtime, 'family', None) else None}
 
 
 def word_problems(status):
