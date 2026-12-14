@@ -79,16 +79,16 @@
       "version": "0.1.0"
     },
     "house_brain_water_ai": {
-      "files": 24,
-      "source_commit": "92dd016f8a8eff4d2efdcf26978e4483f999efa7",
-      "source_manifest_sha256": "4f20b34d31a4d3eadf7c3e5a8a5b850250015fa5f68c05105476486bd181dad5",
-      "version": "0.1.1"
+      "files": 27,
+      "source_commit": "d7f49f9977ea17870e0cb200b13187e8b4558612",
+      "source_manifest_sha256": "654742e267d41cb9f9344922f06d2f123ea9af0ad7ce25c4d5e0cd03cbe70c11",
+      "version": "0.2.0"
     }
   },
   "released_apps": [
-    "house_brain_ai_access"
+    "house_brain_water_ai"
   ],
   "schema_version": "house_brain_apps_store_manifest.v1",
-  "source_commit": "bf6d8adb85333ec466e23bbed30e605d18c8bcee",
+  "source_commit": "d7f49f9977ea17870e0cb200b13187e8b4558612",
   "source_repository": "private engineering repository"
 }

@@ -9,6 +9,7 @@ from threading import Event, Thread
 import time
 
 from .answers import answer
+from .azmet import AzmetClient
 from .health import build, digest, proposals
 from .interlock import safety_interlock
 from .runtime import Runtime
@@ -37,7 +38,7 @@ def main():
         client = Client(os.environ.get('SUPERVISOR_TOKEN'))
     except ValueError:
         raise SystemExit('HA_API_TOKEN_REQUIRED: Supervisor did not provide the API token')
-    runtime = Runtime(args.data, client, gate)
+    runtime = Runtime(args.data, client, gate, weather=AzmetClient())
     stop = Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())

@@ -1,5 +1,6 @@
 """Water AI's own house_brain_app_health.v1 block, its one-line digest, and its proposals list,
-which is always empty in 0.1: Water AI never proposes an action (design R1 §7)."""
+which is always empty: Water AI never proposes an action (design R1 §7). The watering-vs-weather
+states of 0.2.0 are words on the page and in answers, never a proposal."""
 import math
 
 from . import __version__
@@ -14,7 +15,7 @@ PROPOSALS_SCHEMA = 'house_brain_water_ai_proposals.v1'
 DIGEST_CHARS = 255
 INPUT_REASONS = {'core_api': 'CORE_API_UNREADABLE', 'ro': 'RO_PRESSURE_UNREADABLE',
                  'yard': 'YARD_TIMERS_UNREADABLE', 'history': 'RECORDER_HISTORY_UNREADABLE',
-                 'store': 'APP_DATABASE_UNWRITABLE'}
+                 'store': 'APP_DATABASE_UNWRITABLE', 'azmet': 'AZMET_WEATHER_STALE'}
 
 
 def build(runtime, now):
@@ -96,7 +97,7 @@ def digest(runtime, now):
 
 
 def proposals(runtime, now):
-    """Always empty in 0.1. Water AI never proposes an action in 0.1."""
+    """Always empty. Water AI never proposes an action."""
     me = build(runtime, now)
     return {'schema_version': PROPOSALS_SCHEMA, 'at': me['at'], 'source_health': me['health'], 'proposals': [],
             'executed_by_water_ai': False}

@@ -1,11 +1,12 @@
-"""Water AI's answers to Systems AI's questions (A4, 0.1.1): GET /answer?topic=self|water_data.
+"""Water AI's answers to Systems AI's questions (A4, 0.1.1; weather 0.2.0): GET /answer?topic=self|water_data.
 
 Built from what the runtime already holds in memory (the last cycle's view of the RO monitor and the
 yard timers, and the history read note) and its own health block. No Home Assistant read, no network
 call and no store read happens for a question. Zone keys only (never a timer's device name), never
 more than the page shows. Leak sensors are not connected and the R7 probes are not commissioned, so
 they are always named as not checked, never as dry. An unusable RO monitor, silent yard timers or an
-unreadable history are facts and are also named in not_checked.
+unreadable history are facts and are also named in not_checked. From 0.2.0 one fact gives each zone's
+watering against the week's AZMET weather; weather older than 48 hours is a problem and not checked.
 """
 from . import __version__
 from .entities import RO_PRESSURE
@@ -53,6 +54,17 @@ def water_data(runtime, at):
     back = ((view.get('slots') or {}).get('offline_timers') or {}).get('now_live') or 0
     if back:
         notes.append(fact(f'{back} timers kept offline are reporting again', record('zones', seen), at, seen))
+    weather = getattr(runtime, 'weather', None)
+    if weather is not None:
+        if runtime.inputs.get('azmet') is False:
+            problems.append(fact('Station weather (AZMET) is older than 48 hours: watering is not compared with the '
+                                 'weather', record('weather', seen), at, seen))
+            gaps.append(gap('weather', 'AZMET_WEATHER_STALE'))
+        scored = (runtime.status or {}).get('watering_vs_weather') or {}
+        if scored:
+            notes.append(fact('Watering vs this week\'s weather: ' + ', '.join(
+                f"{z.replace('_', ' ')} {r.get('state', 'HOLD').lower().replace('_', ' ')}" for z, r in sorted(scored.items())),
+                record('watering_vs_weather', seen), at, seen))
     gaps += [gap('leak', 'LEAK_SENSORS_NOT_CONNECTED'), gap('r7_probes', 'R7_PROBES_NOT_COMMISSIONED')]
     return bool(problems), problems + notes, gaps
 
