@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.37 — 2026-12-14 (spa stop record readable)
+
+**What changed:** only the built-in copy of the read rules (version 1.17.0). The house readings this App passes to the
+MacBook now also include the spa "stop record": whether a spa stop is still owed, how many tries and phone messages
+it took, and when. They also include which Systems AI version Home Assistant has installed. Nothing else changed.
+
+**Why it helps:** after a weekend spa night, the AI helpers can check by themselves that the spa really stopped.
+
+**Anything to watch:** this is 0.3.36 plus that copy, so the 0.3.36 warning still applies: **do not go back to 0.3.34
+or older.** It only reads; it does not switch anything. No new option, permission or read of Home Assistant, $0.
+
 ## 0.3.36 — 2026-12-13 (safe reads of packed days, and no going back to 0.3.34)
 
 **What changed:** this is 0.3.35 (cooling history kept past 120 days, below)

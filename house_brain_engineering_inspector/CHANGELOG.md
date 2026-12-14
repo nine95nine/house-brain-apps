@@ -1,0 +1,67 @@
+# Changelog
+
+Plain-words notes for each version of this App, newest first. Home Assistant shows them on the Update screen.
+
+The Engineering Inspector is a read-only helper. It reads the house's sensor values, removes private details, and sends a short summary so the AI helpers can see how the house is doing. It reads and reports; it does not control or switch anything.
+
+## 0.2.33 — 2026-12-14
+
+**What changed:** Uses read rules version 1.17.0. The AI helpers can now read the spa "stop record": whether a spa stop is still owed, how many automatic tries and phone messages it took, and when the stop was due and the last message went out. They can also see the last 24 hours of the "stop owed" switch and of the Jandy panel-link watcher, and which Systems AI version Home Assistant has installed.
+**Why it helps:** After a weekend spa night, the AIs can confirm on their own that the spa really turned off, or see exactly where a stop got stuck, without asking the owner for screenshots.
+**Anything to watch:** Only on/off states, counts and times are shared; the free-text stop result stays private. The automatic hosted checks were not run for this build. It only reads and reports; it does not switch anything.
+
+## 0.2.32 — 2026-11-29
+
+**What changed:** The AI helpers can now read the past values of the "family cause code", a short code that says why the AI family's status is not OK (for example, which App has the problem). This version also includes 0.2.31: the "history list" (the list of sensors whose past values may be shared) can now hold up to 40 sensors instead of 32. It uses read rules version 1.16.0.
+**Why it helps:** When the family status turns bad, the AIs can see the reason and how it changed over time, without asking the owner.
+**Anything to watch:** Only one new code value is shared, with no extra details. The automatic hosted checks were not run for this build. It only reads and reports; it does not switch anything.
+
+## 0.2.31 — 2026-11-23
+
+**What changed:** Raised the most sensors allowed on the history list from 32 to 40. This version was never sent out on its own; 0.2.32 carries it unchanged.
+**Why it helps:** Leaves room to add a few more useful sensors to the history list later.
+**Anything to watch:** No new sensor was added by this version itself. Read-only.
+
+## 0.2.30 — 2026-11-22
+
+**What changed:** The past values of the AI family status word (one word such as OK, or a warning word) join the history list. Read rules version 1.15.0.
+**Why it helps:** The AIs can see when the family status changed, not only what it says right now.
+**Anything to watch:** Only the word is shared, not its details. Read-only.
+
+## 0.2.29 — 2026-11-18
+
+**What changed:** The AI helpers can now read the AI family status sensor and three of its details: its text, when it was written, and where it came from. Read rules version 1.14.0. This also includes 0.2.28.
+**Why it helps:** The AIs can check how the whole AI family is doing in one place.
+**Anything to watch:** The list of single Apps inside that sensor stays hidden. Read-only.
+
+## 0.2.28 — 2026-11-15
+
+**What changed:** Updated the built-in privacy map (the list that says what kind of data each item is) with a row for the AI specialist answer format. No code change. This also includes the never-sent 0.2.27.
+**Why it helps:** Keeps the privacy checks complete, so nothing is shared without a privacy rule.
+**Anything to watch:** Nothing new to watch.
+
+## 0.2.27 — 2026-11-09
+
+**What changed:** Added privacy map rows for the new history-archive lookup, which lets an AI read one sensor's daily summary from the house's own history store. Never sent out on its own; 0.2.28 carries it.
+**Why it helps:** The new lookup is covered by the same privacy rules as everything else.
+**Anything to watch:** Read-only. Nothing new to watch.
+
+## 0.2.26 — 2026-11-08
+
+**What changed:** The AI helpers can now see whether the AI safety "heartbeat" (a regular check-in signal) gets through, and how many AI requests were refused during an outage. Read rules version 1.13.0. This also includes 0.2.25.
+**Why it helps:** The AIs can tell when their own safety link is having trouble.
+**Anything to watch:** Only result codes, times and counts are shared. Read-only.
+
+## 0.2.25 — 2026-11-07
+
+**What changed:** The AI helpers can read the pool season settings (whether the pool chose its season automatically or by hand) and the past values of the kitchen temperature sensor. Read rules version 1.12.0.
+**Why it helps:** Lets the AIs confirm the pool picks its season on its own and check the new kitchen sensor over time.
+**Anything to watch:** Read-only; it does not change any pool or kitchen setting.
+
+## 0.2.24 — 2026-11-02
+
+**What changed:** Added read-only Bluetooth and storage health checks: the Bluetooth adapters, the small Bluetooth relay boxes around the house, and the storage drive's status. This also includes 0.2.23, which lets the AIs read the evaporative cooler's health trend (read rules version 1.11.0) and makes the summary smaller.
+**Why it helps:** The AIs can check Bluetooth and the storage drive directly, without asking the owner for screenshots.
+**Anything to watch:** It cannot control any device or change Home Assistant. Device names are cleaned of address-like text before sharing.
+
+Earlier versions: see project records.
