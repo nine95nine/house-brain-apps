@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.71
+
+**What changed:** if the nightly code check hasn't posted its report by 7 AM Arizona time, your iPhone now gets
+one House Brain message saying so, around 7:00 to 7:10 AM. Before, it only appeared in the problem list after
+30 hours, which was the next afternoon. Only a report posted after 2 AM that day counts, and only one posted from
+your own GitHub account. If several nights are missed in a row, the same message counts the nights instead of
+sending a new one each day.
+
+**Why it helps you:** on 2026-12-13 the 2:11 AM check didn't post because Claude usage had run out, and nothing
+told you until much later. Now you hear the same morning, once, in plain words, and the message clears by itself
+when the next report appears.
+
+**Anything to watch:** nothing to set up. It still only reads GitHub, once an hour plus one extra read just after
+7 AM, so the cost stays $0. The weekly Sense audit check is unchanged and stays in the list without a phone
+message. If a nightly-report warning is already open when you update, it stays listed and the phone message
+starts with the next missed morning. If GitHub can't be read, the check proves nothing and changes nothing, and
+it tries again after 15 minutes; a failed read of one report never hides the other.
+
 ## 0.9.70
 
 **What changed:** the "App stopped for 30 days" message no longer counts Apps that are built to stay off. An App

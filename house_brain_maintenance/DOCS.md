@@ -1255,6 +1255,12 @@ on you: N decisions, oldest D days".
 audit") on #1261 in the last 8 days. A missing one is a warning in the problem list with what to look at; it clears
 when the next report appears. It only reads GitHub.
 
+From 0.9.71 the nightly report has a deadline instead: it must be posted by 7 AM Arizona time (14:00 UTC) by the
+repository owner's account, and only a report created after 2 AM that day (09:00 UTC) counts. The App reads #454
+once more right after 7 AM, and a missing report is pushed to the phone once ("Last night's code check didn't post
+on #454 by 7 AM"; after more nights, "… for N nights"). It clears when the next report appears. The weekly Sense
+audit keeps the 8-day rule and stays in the list only.
+
 From 0.9.67 the extra lines of the noon summary ("Decide:", "Asks:", settings, "Timing:" and the like) have their
 own heading, **Also in this report**, on the tracking issue, and their own block in the phone text, instead of
 appearing under "Cleared since last report".

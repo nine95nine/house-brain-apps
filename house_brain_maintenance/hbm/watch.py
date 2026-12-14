@@ -36,6 +36,7 @@ from . import problems as PR
 from . import rules as RU
 from . import systemsai as SA
 from . import settingsline as SL                         # 0.9.63: the summary timing line
+from . import sentinel as SN                            # 0.9.71: a missed nightly report is pushed once
 from .ha import AI_ACTIVITY_ENTITY, AI_CONNECTORS_ENTITY, AI_TILE_ENTITY, DEPLOYER_STATUS_ENTITY, INSPECTOR_SLUG, LOCAL_OBSERVER, ForbiddenCall, HAError, HomeAssistant, RE_SLUG
 from .journal import Journal
 
@@ -55,6 +56,7 @@ CREDENTIAL_SOURCES = ("credential", "credential_deployer", "credential_relay",  
                       "credential_connector",                                    # 0.9.11 AI connector sign-ins
                       "ai_activity")                                             # 0.9.17 weekly AI activity flags
 PUSH_ONCE_SOURCES = CREDENTIAL_SOURCES + (PR.STALL_SOURCE,)                      # 0.9.12 reviewer watchdog
+PUSH_ONCE_SOURCES += (SN.DUE_SOURCE,)          # 0.9.71 MB-COORD-23: nightly report missing at 7 AM (once per episode)
 RELAY_DOC = "relay_credential"
 RELAY_READ_EVERY = 20 * 3600       # the relay self-tests weekly; one read a day is plenty
 FIXED = "FIXED"

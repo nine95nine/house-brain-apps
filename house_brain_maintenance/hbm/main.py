@@ -678,7 +678,7 @@ class Service:
             self.watcher.ask_stats = self._ask_stats                      # 0.9.64: the S2 measures line
             if self.sentinel_on and self.o.report_issue and hasattr(self.gh, "issue_comments"):   # 0.9.64 N5
                 from .sentinel import SentinelWatch
-                self.watcher.sentinel = SentinelWatch(self.gh, self.j)
+                self.watcher.sentinel = SentinelWatch(self.gh, self.j, owner=str(getattr(self.gh, "repo", "") or "").split("/", 1)[0])   # 0.9.71: owner only
             if self.o.report_issue:                                        # 0.9.26: after-update reports
                 self.after_reports = AfterReports(self.j, self.report_text)
                 self.watcher.after_report = self.after_reports
