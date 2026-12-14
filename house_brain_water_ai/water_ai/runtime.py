@@ -3,7 +3,8 @@ and read at most one recorder entity-day. Every 5 minutes: relearn the RO episod
 then freeze and score forecasts. Nothing here writes to Home Assistant.
 
 With a weather client (0.2.0), each minute may also make at most one AZMET station call, and each
-learn scores every zone's watering against the week's weather (demand.py). Without one, the ET0 and
+learn scores every zone's watering against the week's weather (demand.py). From 0.2.1 a call that stored
+new or revised station days scores again in the same minute, so the page never waits 5 minutes for it. Without one, the ET0 and
 rain slot stays NOT_CONNECTED, exactly as in 0.1.
 
 A kill-switch hold stops collection, backfill and learning; it is shown as HELD, never as a problem
@@ -103,6 +104,8 @@ class Runtime:
             self.inputs['azmet'] = self.weather_fresh(now)
         if now - self.last['learn'] >= LEARN_S:
             self.learn(now, self.now_view)
+        elif self.weather is not None and self.weather.changed:
+            self.score_weather(now)
         if now - self.last['prune'] >= PRUNE_S:
             self.last['prune'] = now
             self.series.prune(now)
@@ -154,6 +157,7 @@ class Runtime:
 
     def score_weather(self, now):
         """Every zone's watering against the week's weather, for the newest complete day (yesterday)."""
+        self.weather.changed = False
         last = shift(local_today(now).isoformat(), -1)
         first = shift(last, -(SCORE_DAYS - 1))
         wx = daily_weather(self.weather.days(shift(first, -6)))

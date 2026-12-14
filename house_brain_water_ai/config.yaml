@@ -1,5 +1,5 @@
 name: House Brain Water AI
-version: "0.2.0"
+version: "0.2.1"
 slug: house_brain_water_ai
 description: Read-only learner for the RO tank (in psi), ledger for the yard hose timers and its weather comparison;
   B-hyve keeps control; no commands, no state writes.

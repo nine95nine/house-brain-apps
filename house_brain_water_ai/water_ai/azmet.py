@@ -1,4 +1,4 @@
-"""AZMET station weather (Stage A, 0.2.0): reference water loss (ET0) and rain from four public
+"""AZMET station weather (Stage A, 0.2.0; 0.2.1 marks new days for an immediate score): reference water loss (ET0) and rain from four public
 University of Arizona AZMET stations around Phoenix. Data: AZMET, the Arizona Meteorological Network.
 
 Water AI's only call outside Home Assistant. It is fixed and small:
@@ -178,6 +178,7 @@ class Weather:
         store.db.commit()
         self.state = store.get('azmet_state') or {}
         self.last = None
+        self.changed = False                           # a call stored new or revised days since the last score
 
     def _save(self):
         self.store.put('azmet_state', self.state)
@@ -277,6 +278,7 @@ class Weather:
                         continue
                 db.execute('INSERT OR REPLACE INTO azmet_days VALUES (?,?,?,?,?,?,?,?)',
                            (station, day, *new, now))
+                self.changed = True                    # the runtime scores again right away (0.2.1)
 
     def days(self, since_day):
         """{day: {station: rec}} for days >= since_day."""

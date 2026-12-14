@@ -2,6 +2,12 @@
 
 Plain-words notes for each version of this App, newest first. Home Assistant shows them on the Update screen.
 
+## 0.2.1 — 2026-12-14
+
+**What changed:** Four fixes from the first day of the weather comparison. A short blip in a timer's valve reading (up to 15 minutes, for example when Home Assistant restarts) no longer stops that whole day from being compared, as long as the valve was closed before and after and Orbit reported no extra water. A B-hyve rain delay now counts only for its own zone, and the page says whether "possible rain" came from a station or from that timer's rain delay. The page shows each zone's 7-day gallons even when the weather is missing, and says why when they are not complete. The comparison now updates as soon as new weather arrives, instead of up to 5 minutes later.
+**Why it helps:** The back yard and pool timers had blips that left them with few or no compared days, and the page was blaming the gallons when only the weather was missing.
+**Anything to watch:** Nothing new is read or sent; it still only shows words and never changes B-hyve. A blip that could hide a watering (valve open on either side, longer than 15 minutes, more than 30 minutes of blips in one day, or any change in Orbit's total in the next 3 hours) still stops the day from being compared. Orbit reporting a watering more than 3 hours late is the one case it cannot see, the same limit every run already has. The back yard and pool timers start their 21-day learning from the days that are now readable.
+
 ## 0.2.0 — 2026-12-14
 
 **What changed:** Water AI now compares each yard zone's watering with the weather. Once a night it reads how much water plants lose to heat, sun and wind (called ET0) from four University of Arizona AZMET weather stations around Phoenix, and uses the middle value. For each zone it then says whether the last 7 days of watering were about usual, more than usual or less than usual for that week's weather, measured against the zone's own last 4 weeks. The first time it runs it also reads about 6 earlier weeks of station weather, so it can start comparing within a day or two.

@@ -1,9 +1,10 @@
 # House Brain Water AI
 
-Version 0.2.0 (shadow; 0.1.1 added `GET /answer`, A4; 0.2.0 adds the AZMET weather comparison, Stage A,
+Version 0.2.1 (shadow; 0.1.1 added `GET /answer`, A4; 0.2.0 adds the AZMET weather comparison, Stage A,
 design `docs/house-brain/WATER_AI_AZMET_STAGE_A_DESIGN_2026-11-21.md`, build review
 `docs/validation/WATER_AI_AZMET_STAGE_A_DESIGN_REVIEW_2026-12-14.md`, owner picks 2026-12-13: the
-median of four Phoenix-area stations and the Penman-Monteith ET0). Boot is manual. Only `SHADOW` mode exists. Design:
+median of four Phoenix-area stations and the Penman-Monteith ET0; 0.2.1 fixes what the first live read showed,
+build review `docs/validation/WATER_AI_0_2_1_FIRST_READ_FIXES_REVIEW_2026-12-14.md`). Boot is manual. Only `SHADOW` mode exists. Design:
 `docs/house-brain/WATER_AI_DESIGN_R1.md` (owner pop-ups 2026-10-26 "RO + yard ledger, slots
 reserved", "Reserve a slot now", "Separate Apps", "Approve design").
 
@@ -29,11 +30,11 @@ reserved", "Reserve a slot now", "Separate Apps", "Approve design").
   - **Battery:** a trend, with the date it reaches *your own* v2.2 low-battery threshold. No date without that threshold; a date more than a year out reads "beyond a year".
   - **Orbit-reported flow** per zone, with a note when the last runs reported a different flow. That note is advisory; v2.2's flow-anomaly sensor stays the alert source.
   - **Garden temperature against gallons:** context only, never a water need.
-- **Watering vs this week's weather (0.2.0)**, per zone, for yesterday:
+- **Watering vs this week's weather (0.2.0; 0.2.1)**, per zone, for yesterday, scored again as soon as a weather call stores new days:
   - **ET0:** each day, the median of the good stations' Penman-Monteith reference ET0 (`eto_pen_mon_in`); a station value flagged for review or missing is left out; fewer than 2 good stations and the day is missing. The AZMET-equation value is shown beside it, never used.
-  - **Index:** the zone's Orbit-reported gallons over 7 days ÷ max(7-day ET0, 0.05 in). The 7-day ET0 needs 6 of the 7 days (mean × 7). All 7 days of the zone must be complete: a run Orbit did not report, a run with an unknown end, a run still waiting for Orbit, or a time Water AI could not read the valve, and that window is not scored (`HOLD`, with the reason).
+  - **Index:** the zone's Orbit-reported gallons over 7 days ÷ max(7-day ET0, 0.05 in). The 7-day ET0 needs 6 of the 7 days (mean × 7). All 7 days of the zone must be complete: a run Orbit did not report, a run with an unknown end, a run still waiting for Orbit, or a time Water AI could not read the valve, and that window is not scored (`HOLD`, with the reason). From 0.2.1 a short valve gap (at most 15 minutes, and at most 30 minutes in a day, for example Home Assistant restarting or B-hyve reconnecting) does not count when the valve read closed on both sides and every number Orbit's total reported from the gap up to the next seen run, or 3 hours later, equals the number before it (a total that resets is not flat). Only gallons Orbit reports more than 3 hours late could be missed, the same limit a seen run's gallons have; water that shows up with the next seen run is counted with that run. The zone's 7-day gallons are shown even when the weather is missing.
   - **Against the zone's own usual:** the median index of the scored days in the previous 28 days (needs 21; until then `LEARNING`). More than 1.40 times usual is **more than usual** (it stays until below 1.25); less than 0.60 times is **less than usual** (it stays until above 0.75); otherwise **about usual**. A change needs 2 scored days in a row. A zone with no watering in its last 4 weeks is **not watering**.
-  - **Rain:** the house has no rain gauge, so rain is not subtracted. It is only a check: in a week where any station measured 0.10 in or more, or a B-hyve rain delay was on, "less than usual" shows as **it may have rained** instead. Station rain is shown as a range, never averaged.
+  - **Rain:** the house has no rain gauge, so rain is not subtracted. It is only a check: in a week where any station measured 0.10 in or more, or that zone's own B-hyve rain delay was on (each timer's delay counts only for its own zone from 0.2.1), "less than usual" shows as **it may have rained** instead, and the page says which of the two it was. Station rain is shown as a range, never averaged.
   - Words on the page and in answers only. It never says when to water, proposes nothing and changes nothing.
 - **Forecasts, scored honestly:**
   - RO time to full after a draw, against the last refill;
