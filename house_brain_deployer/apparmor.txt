@@ -43,6 +43,15 @@ profile house_brain_deployer flags=(attach_disconnected,mediate_deleted) {
   # allow rule (default deny), and write, lock and link stay explicitly denied on all of .storage.
   /homeassistant/.storage/core.config_entries r,
   deny /homeassistant/.storage/** wlk,
+  # 0.3.58 (owner 2026-12-14 "Go with your pics": the Deployer installs the weather add-on, two taps): exactly one
+  # integration folder, plus the hold folder beside custom_components where the new copy is staged and old and failed
+  # copies are kept (never deleted). Read and write only: no lock, no link. Every other custom integration stays
+  # unreadable and unwritable (no rule).
+  /homeassistant/custom_components/ r,
+  /homeassistant/custom_components/hb_weather_observer/ rw,
+  /homeassistant/custom_components/hb_weather_observer/** rw,
+  /homeassistant/.hbd_integrations/ rw,
+  /homeassistant/.hbd_integrations/** rw,
 
   # 0.3.19 #985 layout R1 (owner pop-up 2026-10-12): only the shared writer lock, never blanket /share.
   /share/ r,

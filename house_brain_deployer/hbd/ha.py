@@ -77,7 +77,10 @@ _WS_ALLOW = frozenset({"subscribe_events", "unsubscribe_events", "system_log/lis
                        # owner-approved rename or undo, after a backup and with a read-back.
                        "lovelace/dashboards/list", "lovelace/dashboards/create",
                        "lovelace/dashboards/delete", "lovelace/config", "lovelace/config/save",
-                       "search/related"})
+                       "search/related",
+                       # 0.3.58: the weather add-on install's health check (reads only, one fixed integration)
+                       "manifest/get", "config_entries/get"})
+INSTALL_INTEGRATION = "hb_weather_observer"   # 0.3.58: the only integration the WS reads above may name
 RE_DASHBOARD_URL = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 RE_RELATED_ENTITY = re.compile(r"^[a-z_]{2,32}\.[a-z0-9_]{1,96}$")
 MAX_DASHBOARD_SAVE_BYTES = 3 * 1024 * 1024
@@ -224,6 +227,10 @@ def _ws_guard(msg: dict) -> None:
             set(msg) != {"type", "item_type", "item_id"} or msg.get("item_type") != "entity"
             or not RE_RELATED_ENTITY.fullmatch(str(msg.get("item_id")))):
         raise ForbiddenCall("ws related search takes exactly one entity id")
+    if kind == "manifest/get" and msg != {"type": kind, "integration": INSTALL_INTEGRATION}:
+        raise ForbiddenCall("ws manifest read is for the weather add-on only")
+    if kind == "config_entries/get" and msg != {"type": kind, "domain": INSTALL_INTEGRATION}:
+        raise ForbiddenCall("ws config entry read is for the weather add-on only")
     if kind == "assist_pipeline/pipeline/create":
         fields = {k: v for k, v in msg.items() if k != "type"}
         if (set(fields) != PIPELINE_KEYS or fields["name"] != COMPANION_PIPELINE

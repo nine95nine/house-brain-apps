@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.3.58 — 2026-12-14: the weather add-on can be updated without manual copying
+
+**What changed.** Your weather add-on (`hb_weather_observer`, the Bluetooth bridge for the garden and patio weather
+stations) used to be updated by copying 15 files by hand in Studio Code. The Deployer can now do that one job for you.
+An AI files the request; you get the same two taps as for any install: Approve the copy, then Approve the restart.
+
+**Why it helps you.** No manual file copying. If the add-on does not load after the restart, the old copy goes back on
+its own and Home Assistant restarts once more, without you doing anything.
+
+**Anything to watch.**
+- Nothing changes until you tap Approve. A backup is made first. The old copy is kept, never deleted.
+- It works only for the weather add-on. It cannot install, change or remove any other add-on or integration.
+- It only replaces the copy that is running now. If the version on the Pi is not the one the request expects, it
+  stops before asking you and says which version it found.
+- If the weather add-on is not running at the time, it stops without changing anything, because it could not tell
+  afterwards whether the new copy works.
+
+<details><summary>Technical details</summary>
+
+Not merged, published, installed or live qualified merely because this changelog is present. Design review (R3):
+`docs/validation/DEPLOYER_0_3_58_INTEGRATION_INSTALL_DESIGN_REVIEW_2026-12-14.md`. Owner reply 2026-12-14 "Go with
+your pics" (front desk list item: build the Deployer route, and let weather 0.3.2 wait for it).
+- New closed request kind `house_brain_integration_install_request.v1` (`hbd/integration_install.py`): one domain,
+  the 15 files `build_observer.py` archives, read from the named merged commit (must be on `main`), checked against
+  `tree_sha256` and `version`, each `.py` compiled and each `.json` parsed before any prompt.
+- Staging, previous and failed copies live in `/homeassistant/.hbd_integrations/` (outside `custom_components`, so
+  Home Assistant never loads them; same filesystem, so each move is one rename). Nothing is ever deleted.
+- Health after the restart: Core `RUNNING`; `manifest/get` reports the new version; every config entry that was
+  loaded before is loaded again; no error with a traceback from the add-on's own logger and no loader or set-up error
+  naming the domain. Any miss restores the old copy and restarts once more.
+- Intent file `integration_install_pending.json` survives a Deployer restart. Recovery never moves forward: it either
+  finishes the health check it was in or restores the old copy.
+- `ha.py` WebSocket allowlist gains exactly `manifest/get` and `config_entries/get`, pinned to this one domain.
+  AppArmor gains read/write on `/homeassistant/custom_components/hb_weather_observer/**` and
+  `/homeassistant/.hbd_integrations/**`, and listing on `/homeassistant/custom_components/` only.
+- Request maker: `tools/supplementary_weather/make_install_request.py`. Re-ask (Try again) is refused for this kind.
+- Rollback-safe to 0.3.57: an older Deployer ignores the new intent file, and the new kind is refused as unknown.
+
+</details>
+
 ## 0.3.57 — 2026-12-13: dashboard updates work again on your current Home Assistant
 
 **What changed.** Before it changes a dashboard, the Deployer checks that your Home Assistant version is one it has

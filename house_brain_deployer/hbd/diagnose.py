@@ -263,6 +263,10 @@ def reask_refused(code: str, request_id: str, reask_of: str, detail: str = "") -
         return Reason(code="REASK_LOOKUP", severity=HOLD, request_id=request_id,
                       text=f"Re-ask refused: {reask_of} is a read-only lookup; lookups are not re-asked.",
                       fix="Ask the AI to file the lookup again under a new request id.")
+    if code == "REASK_INTEGRATION":
+        return Reason(code="REASK_INTEGRATION", severity=HOLD, request_id=request_id,
+                      text=f"Re-ask refused: {reask_of} installs the weather add-on; that install is never re-asked.",
+                      fix="Ask the AI to file the install again under a new request id.")
     return Reason(code, HOLD, f"Re-ask refused ({code}).", "Ask the AI to file a new request.", request_id)
 
 

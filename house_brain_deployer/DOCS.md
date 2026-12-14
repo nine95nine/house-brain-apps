@@ -17,6 +17,22 @@ lease (and, if Home Assistant was already restarted, it is restarted once more o
 If the write lease is lost, it stops touching files and keeps the recovery intent for a fresh,
 authorized recovery. You get a result notification.
 
+## Weather add-on install (source v0.3.58)
+
+One closed job: replace the running copy of the weather add-on (`hb_weather_observer`) with a reviewed, merged
+version. It cannot touch any other add-on or integration.
+
+1. **Approve deploy?** names the old and new versions and the merged commit. Nothing changes until you tap.
+2. The Deployer makes a backup, moves the old copy aside (kept in `/config/.hbd_integrations/`), puts the new copy in
+   place and runs the configuration check.
+3. **Approve restart?** Home Assistant restarts only on your tap.
+4. For up to three minutes it checks that the add-on loaded the new version, that every weather set-up came back and
+   that the add-on logged no crash. If any check fails, the old copy goes back and Home Assistant restarts once more
+   on its own. The new copy is kept beside the old one for review, never deleted.
+
+It stops before asking you if the version on the Pi is not the one the request expects, if the add-on is not running,
+or if the files do not match what was reviewed.
+
 ## D5 view badges and promote readouts (source v0.3.55)
 
 A transplant request (`house_brain_dashboard_transplant_request.v1`) can also carry `append_view_badges` operations:
@@ -154,6 +170,7 @@ Two fixed requests set up the House Brain Companion (the free explain-only AI) w
 - 0.3.9 adds one fixed repair: remove an obsolete HTTP block from `configuration.yaml` after confirming the migrated Network settings already match. The AI receives hashes, never the configuration contents. You approve inspection, then separately deployment and restart. Unsupported files or mismatched settings are refused.
 - 0.3.24 adds one fixed tidy: rename `house_energy_brain_v1_1.yaml copy.bak` (the space in the name) to `house_energy_brain_v1_1.yaml.copy.bak`. Same bytes, one Approve tap, backup and checks first, no restart. A request cannot name any other file.
 - Cannot touch `secrets.yaml`, `.storage` files or other Apps. Dashboards change only through the 0.3.43 rename above (Home Assistant's own dashboard save, one dashboard, named entity ids only, after your Approve and a backup). No arbitrary root configuration editor or HTTP settings mutation is provided.
+- 0.3.58 adds the weather add-on install above: one integration folder (`custom_components/hb_weather_observer`), its files only from a merged commit, two taps. It cannot add, change or remove any other integration.
 - 0.3.30 adds the Companion set-up above: one integration (llama.cpp), one URL, one model, no control API, one voice assistant. It cannot add or change any other integration, agent or assistant.
 - Never turns anything on or off. It only sends you notifications, makes a partial backup, runs the
   configuration check and (after your second tap) restarts Home Assistant.

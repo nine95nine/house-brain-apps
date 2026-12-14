@@ -33,6 +33,7 @@ from . import (
     ghauth,
     ghpage,
     http_cleanup,
+    integration_install,
     legacy_migrate,
     net,
     release_status,
@@ -533,6 +534,9 @@ class Service:
             return self._reask_dashboard(request_id, digest, issue, rq, original_raw)
         if dashboard_d5.is_d5(original_raw):
             return self._reask_dashboard_d5(request_id, digest, issue, rq, original_raw)
+        if integration_install.is_request(original_raw):   # 0.3.58: an add-on install is filed again, never re-asked
+            self._reask_refused(request_id, digest, rq.reask_of, "REASK_INTEGRATION", "", issue)
+            return False
         if is_lookup(original_raw):
             self._reask_refused(request_id, digest, rq.reask_of, "REASK_LOOKUP", "", issue)
             return False
@@ -778,6 +782,61 @@ class Service:
         if result.outcome == FAILED_MANUAL:
             self.j.freeze(request_id)
         self._complete_d5_intent(request_id, req.digest)
+
+    @_writer_guarded
+    def _integration(self, request_id: str, raw: bytes, digest: str, key: str) -> None:
+        """0.3.58: install the weather add-on (one fixed integration) from merged code, after two owner taps."""
+        try:
+            req = integration_install.parse(raw)
+        except ManifestError as err:
+            self.finish(request_id, digest, None, Result(REFUSED, [f"integration: {err.code}"]), key=key,
+                        writer_result=True)
+            return
+        if req.request_id != request_id:
+            self.finish(request_id, digest, req.tracking_issue,
+                        Result(REFUSED, ["request_id does not match its directory"]), key=key, writer_result=True)
+            return
+        if not any(fnmatchcase(req.source_ref, g) for g in self.o.source_ref_allowlist):
+            self.finish(request_id, digest, req.tracking_issue, Result(REFUSED, ["source_ref not in allowlist"]),
+                        key=key, writer_result=True)
+            return
+        held = self._limit_reason(request_id)
+        if held:
+            self.j.audit(request_id, "RATE_LIMITED")
+            self.diag.add(held)
+            self._announce_hold(held, req.tracking_issue)
+            self._offer_lift()
+            return
+        result = integration_install.run(self.ensure_engine(), req, self._data_dir(), self.o.dry_run, key)
+        self.finish(request_id, req.digest, req.tracking_issue, result, key=key, writer_result=True)
+        if result.outcome == FAILED_MANUAL:
+            self.j.freeze(request_id)
+        integration_install.clear(self._data_dir(), request_id, req.digest)
+
+    @_writer_guarded
+    def _recover_integration(self) -> None:
+        """0.3.58: finish an interrupted add-on install from its intent record; never move it forward."""
+        folder = self._data_dir()
+        try:
+            pending = integration_install.load(folder)
+        except integration_install.InstallError:
+            self.contained = "INTEGRATION_PENDING_INVALID"   # no authority to move any folder
+            return
+        rid, digest, key = pending["request_id"], pending["digest"], pending["ledger_key"]
+        prior = self.j.ledger().get(key)
+        if prior is not None:
+            if prior.get("digest") != digest:
+                self.contained = "INTEGRATION_LEDGER_DIGEST_CONFLICT"
+                return
+            if prior.get("outcome") == FAILED_MANUAL:
+                self.j.freeze(rid)
+            integration_install.clear(folder, rid, digest)
+            return
+        result = integration_install.recover(self.ensure_engine(), pending, folder)
+        self.finish(rid, digest, pending["tracking_issue"], result, key=key, writer_result=True)
+        if result.outcome == FAILED_MANUAL:
+            self.j.freeze(rid)
+        integration_install.clear(folder, rid, digest)
 
     def _http_inspect(self, request_id: str, raw: bytes, digest: str) -> None:
         try:
@@ -1052,7 +1111,8 @@ class Service:
         """Read-only: an install transaction is open in the Journal in use (no wrapped call; works when held)."""
         runtime = getattr(self, "migrated_runtime", None)
         folder = runtime.journal_root if runtime is not None and runtime.journal_root else self.j.dir
-        return os.path.lexists(os.path.join(folder, "txn.json"))
+        return (os.path.lexists(os.path.join(folder, "txn.json"))
+                or integration_install.exists(self._data_dir()))   # 0.3.58: an open add-on install counts too
 
     def _offer_back(self, owner: str | None = None) -> None:
         """0.3.24: show which history is in use; offer the owner-only Go back while a selection exists and no
@@ -1312,6 +1372,10 @@ class Service:
         if dashboard_d5_recovery.exists(self._data_dir()):
             self._recover_dashboard_d5()
             return
+        # 0.3.58: an interrupted weather add-on install is finished (never moved forward) before anything new.
+        if integration_install.exists(self._data_dir()):
+            self._recover_integration()
+            return
         rid_frozen = self.frozen()
         if rid_frozen:
             reason = diagnose.frozen(rid_frozen)
@@ -1347,6 +1411,7 @@ class Service:
             companion = companion_setup.kind(raw)   # 0.3.30: "key" (lookup-like) or "setup" (owner-approved change)
             dash = dashboards.kind(raw)              # 0.3.43: "scan" (lookup-like) or "rename"/"undo" (changes); 0.3.54 "snapshot" (lookup-like)
             d5 = dashboard_d5.is_d5(raw)            # 0.3.50: closed dashboard create/patch; 0.3.52 replace/transplant
+            integration = integration_install.is_request(raw)   # 0.3.58: the weather add-on install (a change)
             if selected and legacy != legacy_migrate.UNSELECT:
                 # A selection waits for the next start; new results would not be in the moved history.
                 self.diag.add(diagnose.Reason("LEGACY_SELECTED_WAITING", diagnose.HOLD,
@@ -1358,7 +1423,7 @@ class Service:
             lookup = lookup or dash is not None or d5
             # lookups are read-only in both modes; the Companion set-up changes Home Assistant, so it is keyed per mode
             key = request_id if lookup and companion != "setup" else self.key(request_id)
-            if dash in ("rename", "undo") or d5:
+            if dash in ("rename", "undo") or d5 or integration:
                 key = self.key(request_id)   # dashboard writes preserve dry-run ID separation
             seen = ledger.get(key)
             if seen:
@@ -1374,6 +1439,9 @@ class Service:
                     self._announce_hold(reason, _issue_of(raw))
                 continue
             self.diag.checked_requests += 1
+            if integration:
+                self._integration(request_id, raw, digest, key)
+                return  # at most one request per poll
             if lookup:
                 if enroll:
                     self._writer_enroll(request_id, raw, digest)
