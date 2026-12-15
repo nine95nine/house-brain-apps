@@ -1,6 +1,7 @@
 **
 !Dockerfile
 !.dockerignore
+!CHANGELOG.md
 !DOCS.md
 !README.md
 !config.yaml

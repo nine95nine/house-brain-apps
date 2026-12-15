@@ -1,0 +1,71 @@
+# Changelog
+
+Plain-words notes for each version of this App, newest first. Home Assistant shows them on the Update screen.
+
+## 0.1.10 — 2026-12-15
+
+**What changed:** No change to what the App does. This version only gives a new number to the build that now also carries these plain-words notes (the `Dockerfile` and `.dockerignore` copy `CHANGELOG.md` into the App). That change was made after 0.1.9 was published, so the store's 0.1.9 and the source's 0.1.9 were two different builds.
+**Why it helps:** One version number means one build again, so the store, the source and the Pi can be compared by number, and Home Assistant shows these notes on the Update screen.
+**Anything to watch:** Nothing new to check: same code, same settings, same sensors. Advice only, no control of any device. Rollback: update back to 0.1.9.
+
+## 0.1.9 — 2026-11-18
+
+**What changed:** Makes the electric-car tab careful about what it learns from. It learns charging only from a declared wall energy meter with written evidence, never from the car's own battery counter or the whole-home monitor's EV estimate. A meter that runs backwards or shows impossible efficiency is marked suspect. The page and a read-only `/features` view show whether each car feature is live, not in use, or suspect, and why learning is off.
+**Why it helps:** Charging advice cannot quietly be built on the wrong numbers.
+**Anything to watch:** Advice only: it never wakes, charges or schedules the car. The car is not connected to the App yet, so learning reads "off" for now. The ARM64 test was run in an emulator.
+
+## 0.1.8 — 2026-11-17
+
+**What changed:** Adds an electric-car tab: you type in a planned trip and the App suggests the cheapest window to charge for it.
+**Why it helps:** Helps you charge at the lowest price without working out the rates by hand.
+**Anything to watch:** Advice only: it never wakes, charges or schedules the car. Each plan ends at least 30 minutes early, an unknown charge level reads "not known", and nothing about the car goes into the exported status sensor. Until the car is connected it plans only from the kWh you type.
+
+## 0.1.7 — 2026-11-14
+
+**What changed:** The House Brain Systems AI (the App that oversees the others) can now ask this App simple read-only questions about itself and its power data, and get a short answer. Only other Apps on the internal Home Assistant network can ask.
+**Why it helps:** The overseeing AI can check energy facts directly instead of guessing.
+**Anything to watch:** Answers use only data the App already holds and carry "no authority to act". Missing or stale inputs are reported as not checked.
+
+## 0.1.6 — 2026-10-26
+
+**What changed:** A learned appliance pattern (a "load template") can be approved only when the Sense AI (the House Brain helper that names appliances) has confirmed which appliance it really is. Each approve or withdraw decision now shows on that pattern's row on the page.
+**Why it helps:** A device name alone is not trusted, so plans are never built on a mislabelled appliance.
+**Anything to watch:** An unconfirmed approval is not used for planning. Shadow only; it does not switch anything.
+
+## 0.1.5 — 2026-10-25
+
+**What changed:** Adds a shadow planner built from appliance patterns learned from the Sense energy monitor, used only after you approve each pattern on the page. Adds four advisors: when to use banked solar credit and the countdown to the yearly settlement, a cooling cost hint, and night power use above the always-on level. Solar reading near zero at night now counts as idle, not stale.
+**Why it helps:** Gives practical money-saving advice from your own usage.
+**Anything to watch:** Shadow only: it plans and advises; it does not switch anything. Nothing is planned until you approve a pattern.
+
+## 0.1.4 — 2026-10-25
+
+**What changed:** The "always-on" power figure is now each night's quietest hour, so cooling and pump cycles no longer inflate it. The stuck-meter check now judges only counters that normally move, so it raises far fewer false alarms. A failed status update records a short reason.
+**Why it helps:** More accurate always-on power and fewer false "stuck meter" warnings.
+**Anything to watch:** No control of any device.
+
+## 0.1.3 — 2026-10-24
+
+**What changed:** Adds a readable status sensor in Home Assistant (`sensor.house_brain_energy_ai_status`) that repeats the page's plain-words lines. It updates only when the `publish_status` option is on.
+**Why it helps:** You can see the App's findings on dashboards without opening its page.
+**Anything to watch:** The sensor is advice only. The House Brain emergency stop or an unreadable stop switch blocks it.
+
+## 0.1.2 — 2026-10-24
+
+**What changed:** Adds a self-health report at a read-only `/health` address, so the House Brain can tell whether this App is OK, degraded or failed, and whether it is running, paused or held.
+**Why it helps:** Problems with the App itself are spotted sooner.
+**Anything to watch:** Only the internal Home Assistant network can read it. It reports only; it does not restart anything.
+
+## 0.1.1 — 2026-10-20
+
+**What changed:** A Sense device that is simply switched off is now treated as idle, not as stale data. The page is easier to read.
+**Why it helps:** Fewer false data warnings when appliances are just off.
+**Anything to watch:** Nothing new to watch.
+
+## 0.1.0 — 2026-10-20
+
+**What changed:** First version: a shadow energy advisor. It reads your power, solar and rate data and shows insights on its own page: banked solar credit and how long it lasts, room left in on-peak credit, a weekly summary, solar self-use, a weather-aware load estimate, stuck-meter detection and rate-plan comparisons. It obeys the House Brain stop switch.
+**Why it helps:** Shows where your electricity and solar credit go, from your own data.
+**Anything to watch:** Shadow only: it advises; it does not switch anything. It needs a private settings bundle to run.
+
+Earlier versions: see project records.
