@@ -1,5 +1,14 @@
 # House Brain Systems AI
 
+Version 0.3.38 (shadow). Includes the merged O&M fixes for exact component/version
+matching, conflicting and incomplete advisory evidence, complete eligible-case
+learning coverage, bound immutable answers and archive-first storage limits.
+Includes the earlier 0.3.37 spa-stop readings below. All existing options,
+permissions, Home Assistant read policy and advisory-only authority are unchanged.
+The native MacBook package, local-model qualification and real repair/prevention
+acceptance remain separate; an App update does not complete those steps. Never
+roll back to 0.3.34 or older. Earlier version notes below are retained as history.
+
 Version 0.3.37 (shadow). 0.3.37 is 0.3.36 with only its embedded copy of the read rules moved to 1.17.0 (record `docs/validation/READ_POLICY_1_17_0_SPA_STOP_LEDGER_DESIGN_REVIEW_2026-12-14.md`; Master Backlog MB-HOME-08). The House link readings (the same filtered snapshot the AI helpers get) now also carry the six spa stop-ledger helpers (`input_boolean.spa_stop_pending`, the three `input_number.spa_stop_*` counters and the two `input_datetime.spa_stop_*` times) and the `systems_ai_version` attribute of the family status sensor. No code, route, option, permission or Home Assistant write changes. The 0.3.36 rule stands: never roll back to 0.3.34 or older.
 
 Version 0.3.36 (shadow). 0.3.36 is 0.3.35 plus one archive read fix (Master Backlog MB-FABRIC-12; record `docs/validation/SYSTEMS_AI_0_3_36_ARCHIVE_READ_SNAPSHOT_DESIGN_REVIEW_2026-12-13.md`). 0.3.35 was never published.

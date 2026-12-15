@@ -72,14 +72,20 @@ class Baselines:
         self.last_error = None
         if decision != 'ALLOW':
             return self.report(held=True)
-        for inv in list(investigations.values())[:100]:
+        admitted = 0
+        for inv in investigations.values():
             if inv.get('status') not in ACTIVE or inv.get('closed_at') is not None or not inv.get('answer'):
                 continue
-            case = cases.get(inv.get('case'))
-            if not case or case.get('status') not in ('OPEN', 'ACTION_SUGGESTED'):
-                continue
-            key = 'T0:'+str(case['id'])
             try:
+                cid = inv.get('case')
+                if type(cid) is not str or not cid:
+                    raise ValueError('FROZEN_ANSWER_HELD')
+                case = cases.get(cid)
+                if not case or case.get('status') not in ('OPEN', 'ACTION_SUGGESTED'):
+                    continue
+                if type(case.get('id')) is not str or case['id'] != cid:
+                    raise ValueError('FROZEN_ANSWER_HELD')
+                key = 'T0:'+cid
                 if self.read(key) is not None:
                     continue
                 public, private = packet.build(case, inv['answer'], now, decision=decision,
@@ -89,7 +95,10 @@ class Baselines:
                          'frozen_at': now, 'packet': public, 'private_map': private,
                          'packet_sha256': packet.digest(public), 'answer': packet.baseline(public, inv['answer']),
                          'score': 'UNSCORED'}
-                self.freeze(key, value, decision=decision)
+                if self.freeze(key, value, decision=decision):
+                    admitted += 1
+                if admitted >= 100:
+                    break
             except (ValueError, TypeError, KeyError, sqlite3.Error, OSError):
                 # Fixed text only; a DB/packet exception can contain private data.
                 self.last_error = 'BASELINE_RECORD_REFUSED'

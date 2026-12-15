@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.38 — 2026-12-15 (more reliable defect findings and complete learning coverage)
+
+**What changed:** the defect monitor checks that security notices match the exact
+component and installed version. Old, incomplete or conflicting notices no longer
+clear a finding incorrectly. The learning records now cover every eligible case,
+keep the original answer tied to its case, and preserve records before storage
+limits are applied. This also includes the spa stop readings from 0.3.37.
+
+**Why it helps:** fewer misleading defect reports and fewer cases silently left
+out when the system checks how well its diagnosis is working.
+
+**Anything to watch:** the new native MacBook repair package is a separate update;
+this App update does not install it or start a local model. The App remains
+read-only and advisory. It gains no new option, permission or Home Assistant read.
+Do not roll back to 0.3.34 or older because of the retained cooling history.
+No additional cost.
+
 ## 0.3.37 — 2026-12-14 (spa stop record readable)
 
 **What changed:** only the built-in copy of the read rules (version 1.17.0). The house readings this App passes to the

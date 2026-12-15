@@ -70,9 +70,12 @@ def version(text):
     m = RE_VERSION.fullmatch(text.strip()) if isinstance(text, str) else None
     if not m:
         return None
-    nums = tuple(int(n) for n in m.group(1).split('.'))
-    nums += (0,) * (4 - len(nums))
-    pre = (PRE[m.group(2)], int(m.group(3) or 0)) if m.group(2) else (9, 0)
+    try:
+        nums = tuple(int(n) for n in m.group(1).split('.'))
+        nums += (0,) * (4 - len(nums))
+        pre = (PRE[m.group(2)], int(m.group(3) or 0)) if m.group(2) else (9, 0)
+    except ValueError:
+        return None
     return nums + pre
 
 
@@ -95,6 +98,15 @@ def in_range(installed, expression):
 
 
 # -- parsers (real captured snapshots in tests/house_brain_systems_ai/snapshots) ------------------
+def _kev_day(text):
+    if not isinstance(text, str) or not RE_DAY.fullmatch(text):
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
 def parse_kev(raw):
     """The KEV catalogue -> (catalog version, entry count, entries that match a component alias)."""
     try:
@@ -108,7 +120,12 @@ def parse_kev(raw):
     for row in rows:
         if not (isinstance(row, dict) and isinstance(row.get('cveID'), str) and RE_CVE.fullmatch(row['cveID'])
                 and isinstance(row.get('vendorProject'), str) and isinstance(row.get('product'), str)
-                and isinstance(row.get('dateAdded'), str) and RE_DAY.fullmatch(row['dateAdded'])):
+                and isinstance(row.get('dateAdded'), str) and RE_DAY.fullmatch(row['dateAdded'])
+                and _kev_day(row['dateAdded']) is not None):
+            if (isinstance(row, dict) and isinstance(row.get('vendorProject'), str)
+                    and isinstance(row.get('product'), str)
+                    and kev_component(row['vendorProject'], row['product'])):
+                raise ParseError('KEV_TOO_MANY_BAD_ROWS')
             bad += 1
             continue
         component = kev_component(row['vendorProject'], row['product'])
@@ -117,7 +134,7 @@ def parse_kev(raw):
                             'product': row['product'], 'name': str(row.get('vulnerabilityName') or ''),
                             'added': row['dateAdded'],
                             'ransomware': str(row.get('knownRansomwareCampaignUse') or 'Unknown')})
-    if bad > max(5, len(rows) // 100):
+    if bad == len(rows) or bad > max(5, len(rows) // 100):
         raise ParseError('KEV_TOO_MANY_BAD_ROWS')
     return {'catalog': str(doc.get('catalogVersion') or ''), 'known': len(rows) - bad, 'skipped': bad,
             'matched': matched}
@@ -128,7 +145,7 @@ def kev_component(vendor, product):
     return KEV_ALIASES.get((v, p)) or KEV_ALIASES.get((v, '*'))
 
 
-def parse_advisories(raw):
+def parse_advisories(raw, *, with_page_info=False):
     """A GitHub repository security-advisories page -> published, not withdrawn advisories."""
     try:
         rows = json.loads(raw)
@@ -143,20 +160,33 @@ def parse_advisories(raw):
             continue
         if row.get('state') not in (None, 'published') or row.get('withdrawn_at'):
             continue
-        vulns = []
-        for v in row.get('vulnerabilities') or []:
+        vulns, scope_complete = [], True
+        raw_vulns = row.get('vulnerabilities') or []
+        if not isinstance(raw_vulns, list):
+            raise ParseError('ADVISORY_SHAPE')
+        for v in raw_vulns:
             if isinstance(v, dict):
                 package = v.get('package') if isinstance(v.get('package'), dict) else {}
+                name, ecosystem = package.get('name'), package.get('ecosystem')
+                if (v.get('package') is not None and not isinstance(v['package'], dict)
+                        or name is not None and not isinstance(name, str)
+                        or ecosystem is not None and not isinstance(ecosystem, str)
+                        or isinstance(name, str) and ecosystem is None):
+                    scope_complete = False
                 vulns.append({'package': package.get('name').strip().lower() if isinstance(package.get('name'), str) else None,
+                              'ecosystem': ecosystem.strip().lower() if isinstance(ecosystem, str) else None,
                               'range': v.get('vulnerable_version_range') if isinstance(v.get('vulnerable_version_range'), str) else None,
                               'patched': v.get('patched_versions') if isinstance(v.get('patched_versions'), str) else None})
+            else:
+                scope_complete = False
         cve = row.get('cve_id') if isinstance(row.get('cve_id'), str) and RE_CVE.fullmatch(row['cve_id']) else None
         out.append({'id': row['ghsa_id'], 'cve': cve, 'summary': str(row.get('summary') or ''),
                     'severity': row.get('severity') if row.get('severity') in ('critical', 'high', 'medium', 'low') else None,
-                    'published': str(row.get('published_at') or ''), 'vulns': vulns})
+                    'published': str(row.get('published_at') or ''), 'vulns': vulns,
+                    '_scope_complete': scope_complete})
     if rows and bad == len(rows):
         raise ParseError('ADVISORY_SHAPE')
-    return out
+    return (out, bad == 0 and all(a['_scope_complete'] for a in out)) if with_page_info else out
 
 
 def _patched_out(installed, patched, hit):
@@ -168,19 +198,32 @@ def _patched_out(installed, patched, hit):
     return False if fixed is not None and have is not None and have >= fixed else hit
 
 
+def _component_range(vulnerability, component):
+    # Recognized other components are excluded by advisory_verdict's filter.
+    # An unrecognized named dependency needs its own installed version.
+    known = set().union(*PACKAGES.values())
+    package = vulnerability.get('package')
+    ecosystem = vulnerability.get('ecosystem')
+    if component and ecosystem is not None and (
+            component in PACKAGES and ecosystem not in ('pip', 'pypi')
+            or component not in PACKAGES and package not in known):
+        return None
+    return vulnerability['range'] if (component is None or package is None or package in known) else None
+
+
 def advisory_verdict(advisory, installed, component=None):
     """TOUCHES_YOU, NOT_AFFECTED or UNKNOWN_VERSION (also when no range for this component can be read)."""
     if installed is None or version(installed) is None:
         return 'UNKNOWN_VERSION', None
     others = set().union(*(names for c, names in PACKAGES.items() if c != component)) if component else set()
-    answers = [(_patched_out(installed, v['patched'], in_range(installed, v['range'])), v['patched'])
+    answers = [(_patched_out(installed, v['patched'], in_range(installed, _component_range(v, component))), v['patched'])
                for v in advisory['vulns']
                if v.get('package') is None or v['package'] in PACKAGES.get(component, ()) or v['package'] not in others]
     hit = [p for a, p in answers if a is True]
     if hit:
         return 'TOUCHES_YOU', hit[0]
     if answers and all(a is False for a, _ in answers):
-        return 'NOT_AFFECTED', None
+        return ('NOT_AFFECTED' if advisory.get('_scope_complete', True) else 'UNKNOWN_VERSION'), None
     return 'UNKNOWN_VERSION', None
 
 
@@ -240,7 +283,8 @@ class Radar:
                 result = parse_kev(raw)
             else:
                 raw, more = self.client.advisories(name[3:])
-                result = {'advisories': parse_advisories(raw), 'partial': bool(more)}
+                advisories, complete = parse_advisories(raw, with_page_info=True)
+                result = {'advisories': advisories, 'partial': bool(more) or not complete}
         except Exception as error:  # noqa: BLE001 - a failed read keeps the last good result
             s['last_error'] = str(error)[:80] or type(error).__name__
             if s['attempts'] < ATTEMPTS_PER_DAY:
@@ -279,35 +323,52 @@ class Radar:
     def findings(self, now):
         out, ghsa_by_cve = [], {}
         for repo, component in REPOS.items():
-            result = self._src('gh:' + repo)['result']
+            source = self._src('gh:' + repo)
+            result = source['result']
+            stamp = source['last_good_at']
+            can_clear = (type(stamp) in (int, float) and 0 <= stamp <= now
+                         and now-stamp <= STALE_S and not (result or {}).get('partial'))
             for a in (result or {}).get('advisories', []):
-                verdict, fixed = advisory_verdict(a, self.installed(component), component)
+                if not isinstance(a, dict):
+                    continue
+                scoped = a if '_scope_complete' in a else {**a, '_scope_complete': False}
+                verdict, fixed = advisory_verdict(scoped, self.installed(component), component)
                 row = {'id': a['id'], 'cve': a['cve'], 'source': 'GitHub ' + repo, 'component': component,
                        'state': verdict, 'fixed_in': fixed, 'severity': a['severity'], 'title': a['summary'],
                        'date': a['published'][:10]}
                 out.append(row)
                 if a['cve']:
-                    ghsa_by_cve[a['cve']] = row
+                    ghsa_by_cve.setdefault((component, a['cve']), []).append((row, can_clear))
         kev = self._src(KEV)['result'] or {}
         today = date.fromisoformat(local_day(now))
         for k in kev.get('matched', []):
+            if not isinstance(k, dict):
+                continue
             installed = self.installed(k['component'])
             since = (self.state['versions'].get(k['component']) or {}).get('since')
-            added = date.fromisoformat(k['added'])
-            linked = ghsa_by_cve.get(k['id'])
-            if installed is None:
+            added = _kev_day(k['added'])
+            evidence = ghsa_by_cve.get((k['component'], k['id']), [])
+            positives = [row for row, _ in evidence if row['state'] == 'TOUCHES_YOU']
+            negative = bool(evidence) and all(eligible and row['state'] == 'NOT_AFFECTED'
+                                               for row, eligible in evidence)
+            linked = positives[0] if positives else evidence[0][0] if evidence else None
+            if added is None:
+                state = 'TOUCHES_YOU' if k['id'] in self.state['raised'] else 'UNKNOWN_VERSION'
+            elif installed is None:
                 state = 'UNKNOWN_VERSION'
-            elif linked is not None and linked['state'] == 'NOT_AFFECTED':
-                state = 'NOT_AFFECTED'
+            elif positives:
+                state = 'TOUCHES_YOU'
             elif since is not None and date.fromisoformat(local_day(since)) > added:
                 state = 'UPDATED_SINCE'          # updated after it was listed: check the vendor note
+            elif negative:
+                state = 'NOT_AFFECTED'
             elif (today - added).days > KEV_RECENT_DAYS and k['id'] not in self.state['raised']:
                 state = 'OLDER_MATCH'
             else:
                 state = 'TOUCHES_YOU'
             out.append({'id': k['id'], 'cve': k['id'], 'source': 'CISA KEV', 'component': k['component'],
                         'state': state, 'fixed_in': (linked or {}).get('fixed_in'), 'severity': None,
-                        'title': k['name'] or f"{k['vendor']} {k['product']}", 'date': k['added'],
+                        'title': k['name'] or f"{k['vendor']} {k['product']}", 'date': k['added'] if added else '',
                         'ransomware': k['ransomware']})
         order = {'TOUCHES_YOU': 0, 'UNKNOWN_VERSION': 1, 'UPDATED_SINCE': 2, 'OLDER_MATCH': 3, 'NOT_AFFECTED': 4}
         out.sort(key=lambda f: f['date'], reverse=True)
@@ -324,16 +385,33 @@ class Radar:
             self.state['raised'] = keep[-200:]
             self.store.put('radar:state', self.state)
         touching.sort(key=lambda f: f['date'], reverse=True)
-        for f in touching[:MAX_FINDINGS]:
-            out['WORLD:' + f['id']] = {'severity': 'WARNING', 'reason': 'WORLD_CHANGE_TOUCHES_YOU',
-                                       'subject': COMPONENTS[f['component']], 'owner': 'systems_ai'}
+        grouped = {}
+        for f in touching:
+            grouped.setdefault(f['id'], []).append(f['component'])
+        for identity, components in list(grouped.items())[:MAX_FINDINGS]:
+            out['WORLD:' + identity] = {'severity': 'WARNING', 'reason': 'WORLD_CHANGE_TOUCHES_YOU',
+                                       'subject': ' / '.join(sorted({COMPONENTS[c] for c in components})),
+                                       'owner': 'systems_ai'}
         stale = [n for n in SOURCES if self._stale(n, now)]
         if stale:
             out['WORLD:NOT_CHECKED'] = {'severity': 'INFO', 'reason': 'WORLD_CHANGE_NOT_CHECKED',
                                         'subject': f'{len(stale)} source(s)', 'owner': 'systems_ai'}
         return out
 
+    def _bad_kev_cache(self):
+        result = self._src(KEV)['result'] or {}
+        return any(not isinstance(k, dict) or _kev_day(k.get('added')) is None
+                   for k in result.get('matched', []))
+
+    def _legacy_advisory_cache(self, name):
+        return name != KEV and any(not isinstance(a, dict) or '_scope_complete' not in a
+                                   for a in (self._src(name)['result'] or {}).get('advisories', []))
+
     def _stale(self, name, now):
+        if name == KEV and self._bad_kev_cache():
+            return True
+        if self._legacy_advisory_cache(name):
+            return True
         s = self._src(name)
         if s['last_attempt_at'] is None:
             return False                         # not yet due: "not checked yet", not a problem
@@ -345,13 +423,16 @@ class Radar:
         for name in SOURCES:
             s = self._src(name)
             r = s['result'] or {}
+            bad_cache = name == KEV and self._bad_kev_cache()
+            legacy_cache = self._legacy_advisory_cache(name)
             sources[name] = {
                 'status': 'NOT_CHECKED_YET' if s['last_good_at'] is None and s['last_attempt_at'] is None
                 else 'FAILED_NEVER_READ' if s['last_good_at'] is None
-                else 'STALE' if now - s['last_good_at'] > STALE_S else 'OK',
+                else 'STALE' if bad_cache or legacy_cache or now - s['last_good_at'] > STALE_S else 'OK',
                 'proven_on_live_data': s['first_good_at'] is not None,
                 'last_good_at': s['last_good_at'], 'last_attempt_at': s['last_attempt_at'],
-                'last_error': s['last_error'], 'attempts_today': s['attempts'] if s['day'] == local_day(now) else 0,
+                'last_error': 'KEV_TOO_MANY_BAD_ROWS' if bad_cache else 'ADVISORY_SHAPE' if legacy_cache else s['last_error'],
+                'attempts_today': s['attempts'] if s['day'] == local_day(now) else 0,
                 'known': r.get('known') if name == KEV else len(r.get('advisories', [])) if s['result'] else None,
                 'partial': bool(r.get('partial'))}
         counts = {k: sum(f['state'] == k for f in found)

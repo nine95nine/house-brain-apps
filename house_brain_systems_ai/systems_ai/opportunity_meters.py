@@ -53,7 +53,8 @@ class OpportunityMeters:
                 row['good'].append(name)
         waiting = self.state['waiting']
         active = set()
-        for inv in list(investigations.values())[:100]:
+        unknown, would_fire = set(row['unknown']), set(row['would_fire'])
+        for inv in investigations.values():
             if inv.get('closed_at') is not None or inv.get('status') not in ('NEEDS_ENGINEER', 'STALLED'):
                 continue
             cid = inv.get('case')
@@ -67,10 +68,12 @@ class OpportunityMeters:
             model = (t1 or {}).get(cid, 'UNKNOWN')
             picked = (pickup or {}).get(cid)
             if model not in ('OFF', 'ABSTAINED', 'ANSWERED') or type(picked) is not bool:
-                if cid not in row['unknown']:
+                if cid not in unknown:
                     row['unknown'].append(cid)
-            elif not held and picked is False and model in ('OFF', 'ABSTAINED') and cid not in row['would_fire']:
+                    unknown.add(cid)
+            elif not held and picked is False and model in ('OFF', 'ABSTAINED') and cid not in would_fire:
                 row['would_fire'].append(cid)
+                would_fire.add(cid)
         # Transient waiting cache only; the day records preserve measured counts.
         self.state['waiting'] = {k: v for k, v in waiting.items() if k in active}
         self.state['last_at'] = now
@@ -84,8 +87,13 @@ class OpportunityMeters:
                         raw = packet.wire(days[old])
                         self.archive.append('onm-opportunity-day-v1', old, old, raw, packet.digest(days[old]))
                         days.pop(old)
+                payload = packet.wire(self.state)
+                # Preserve Store.put's existing per-value bound inside this
+                # archive transaction; oversize must roll back archive too.
+                if len(payload) > 2_000_000:
+                    raise ValueError('STATE_TOO_LARGE')
                 self.store.db.execute('INSERT OR REPLACE INTO kv VALUES (?,?)',
-                                      ('b0:opportunity_meters', packet.wire(self.state)))
+                                      ('b0:opportunity_meters', payload))
         except (ValueError, OSError, sqlite3.Error):
             # Restore the durable original; never carry an uncommitted deletion
             # into the next successful write after a full/corrupt archive.
