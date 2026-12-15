@@ -1,6 +1,6 @@
 FROM ghcr.io/home-assistant/base-python:3.14-alpine3.24-2026.08.0@sha256:fb41585796deece71afd5a965e9a8aa1b5c2ceb4f020389d998fbe578dbbde6a
 
-ARG BUILD_VERSION=0.2.33
+ARG BUILD_VERSION=0.2.34
 ARG BUILD_ARCH=aarch64
 
 LABEL \
@@ -31,4 +31,5 @@ RUN chmod 0444 /opt/house-brain-engineering-inspector/diagnostics_probe.py
 
 # Override the Home Assistant base image's inherited s6-overlay /init entrypoint.
 # This one-shot app has no child-process supervision requirement; Python is PID 1.
-ENTRYPOINT ["/usr/local/bin/python3", "/opt/house-brain-engineering-inspector/inspector.py"]
+COPY family_light_pilot.py family_light_readback.py family_light_snapshot.py inspector_pilot_entrypoint.py /opt/house-brain-engineering-inspector/
+ENTRYPOINT ["/usr/local/bin/python3", "/opt/house-brain-engineering-inspector/inspector_pilot_entrypoint.py"]

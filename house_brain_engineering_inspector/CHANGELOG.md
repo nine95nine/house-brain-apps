@@ -4,6 +4,12 @@ Plain-words notes for each version of this App, newest first. Home Assistant sho
 
 The Engineering Inspector is a read-only helper. It reads the house's sensor values, removes private details, and sends a short summary so the AI helpers can see how the house is doing. It reads and reports; it does not control or switch anything.
 
+## 0.2.34 — 2026-12-14
+
+**What changed:** Adds an optional, one-time status report for the two living-room fan lights. The pilot is off by default.
+**Why it helps:** A family helper can answer from one recent Home Assistant observation.
+**Anything to watch:** The pilot needs a separate enrollment before use. It reads the two lights and does not switch them.
+
 ## 0.2.33 — 2026-12-14
 
 **What changed:** Uses read rules version 1.17.0. The AI helpers can now read the spa "stop record": whether a spa stop is still owed, how many automatic tries and phone messages it took, and when the stop was due and the last message went out. They can also see the last 24 hours of the "stop owed" switch and of the Jandy panel-link watcher, and which Systems AI version Home Assistant has installed.
