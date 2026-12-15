@@ -42,6 +42,12 @@ of 2026-11-01 19:09 UTC). Now:
   unreadable is an unexplained drop: counted and named in the meta (``gone_since_previous_day``, which also says
   whether Core's states could be read: ``core_states_read``) and named FIRST in the result (A2: the log line is cut
   at 400 characters).
+
+0.9.73 (MB-EXT-18 follow-up F1, ``docs/validation/MB_EXT_18_F1_F2_DESIGN_REVIEW_2026-12-15.md``): ``recent_drops``
+reads the newest night's day records back from the archive folder, so an unexplained drop becomes one problem-list
+warning (``issues.from_history_drops``) that survives an App restart and clears by itself after the next clean night.
+It reads only the archive's own small ``.meta.json`` files (at most ``RECENT_SCAN_DAYS``), again only when
+``index.json`` changed.
 ``CONTROL_AUTHORITY=NONE``.
 """
 from __future__ import annotations
@@ -72,6 +78,11 @@ DENY_PREFIXES = ("sensor.hb_health_", "binary_sensor.hb_health_")
 STAT_PERIOD = "5minute"                  # hourly statistics are kept forever by Core itself
 MAX_RANGE_DAYS = 45
 MAX_NAMED = 50                           # ids named in the meta per list
+RECENT_SCAN_DAYS = KEEP_DAYS + 1         # 0.9.73 F1: day records read back for the newest night (a catch-up night
+                                         # writes at most every day Core still holds)
+SAME_NIGHT_SECONDS = 12 * 3600           # days written within this of the newest one belong to the same night
+DROP_STALE_SECONDS = 48 * 3600           # no night written for this long: the warning is left to the step error
+DROP_NAMES_SHOWN = 5
 RE_ENTITY_LINE = re.compile(rb'^\{"e":"([a-z0-9_]+\.[A-Za-z0-9_]+)"')
 _monotonic = time.monotonic              # tests replace it
 _now = time.time
@@ -461,3 +472,67 @@ def run(ha, m, root: str | None = None) -> Result:
 def nightly(ha, root: str | None = None, minutes: int = 45, chunk: int = 25) -> Result:
     """Automatic catch-up: every missing day Core still holds, up to yesterday, oldest first."""
     return run_range(ha, root or ARCHIVE_ROOT, oldest_available(), yesterday(), chunk, minutes)
+
+
+# -- 0.9.73 F1: the newest night's unexplained drops, read back from the archive folder ---------------------------------
+_recent_cache: dict = {}
+
+
+def _scan_recent(root: str) -> dict:
+    """{"newest_written": epoch or None, "days": [drop dicts]} from the archive folder (no Home Assistant read)."""
+    try:
+        with open(os.path.join(root, "index.json"), encoding="utf-8") as fh:
+            idx = json.load(fh)
+        days = sorted(d for d in (idx.get("days") or {}) if isinstance(d, str))[-RECENT_SCAN_DAYS:]
+    except (OSError, ValueError, AttributeError):
+        return {"newest_written": None, "days": []}
+    metas: list[tuple[float, str, dict]] = []
+    for day in days:
+        try:
+            with open(day_paths(root, day)[1], encoding="utf-8") as fh:
+                meta = json.load(fh)
+        except (OSError, ValueError):
+            continue                               # a damaged or missing record is skipped, never guessed
+        written = _epoch(meta.get("written_at")) if isinstance(meta, dict) else None
+        if written is not None:
+            metas.append((written, day, meta))
+    if not metas:
+        return {"newest_written": None, "days": []}
+    newest = max(w for w, _, _ in metas)
+    out = []
+    for written, day, meta in sorted(metas, key=lambda m: m[1]):
+        gone = meta.get("gone_since_previous_day")
+        if newest - written > SAME_NIGHT_SECONDS or not isinstance(gone, dict):
+            continue
+        try:
+            n = int(gone.get("unexplained") or 0)
+        except (TypeError, ValueError):
+            continue
+        if n <= 0:
+            continue
+        names = [str(e) for e in (gone.get("unexplained_ids") or []) if isinstance(e, str)][:DROP_NAMES_SHOWN]
+        out.append({"day": day, "unexplained": n, "names": names,
+                    "core_states_read": gone.get("core_states_read") is not False,
+                    "previous_entities": int(gone.get("previous_entities") or 0)})
+    return {"newest_written": newest, "days": out}
+
+
+def recent_drops(root: str | None = None, now: float | None = None) -> list[dict]:
+    """0.9.73 F1: the days written in the newest archive night that have an unexplained drop, oldest first; [] when
+    there is none, or when no night was written in the last ``DROP_STALE_SECONDS`` (an archive that stopped is a
+    step error of its own, and an old drop must not stay open for ever). Cached on ``index.json``'s size and time."""
+    root = root or ARCHIVE_ROOT
+    try:
+        st = os.stat(os.path.join(root, "index.json"))
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return []
+    cached = _recent_cache.get(root)
+    if cached is None or cached[0] != stamp:
+        cached = (stamp, _scan_recent(root))
+        _recent_cache[root] = cached
+    scan = cached[1]
+    t = now if now is not None else _now()
+    if scan["newest_written"] is None or t - scan["newest_written"] > DROP_STALE_SECONDS:
+        return []
+    return [dict(d) for d in scan["days"]]

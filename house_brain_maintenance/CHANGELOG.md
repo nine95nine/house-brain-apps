@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.9.73
+
+**What changed:** when the nightly history copy names sensors it couldn't explain (the "ENTITY_DROP" from 0.9.72),
+you now see one warning in the Maintenance problem list, the Messages list and the next morning summary, for
+example "Nightly history copy for 2026-12-16: 12 sensors missing for a reason it could not explain". It lists the
+first few sensor names. There is no phone message of its own. If Home Assistant's current values couldn't be read
+that night, the warning says so instead, because that is a different cause.
+
+**Why it helps you:** in 0.9.72 a gap was only written into that day's record and the nightly result line, which
+nobody reads every day. Now it shows where you and the AI problem review already look.
+
+**Anything to watch:** nothing to set up and nothing for you to do when it appears. The warning only reads the
+history folder's own day records, never Home Assistant, and it goes away by itself after the next night with no gap.
+It never stays for a night more than two days old. If gaps happen every night for a week, the usual "still open
+after 7 days" phone message would come once, like any other problem. The missing values are not filled back in: a
+saved day is never rewritten.
+
+**Also in this version:** the family cause list (contract 1.0.0 to 1.1.0) now knows `APP_DATABASE_UNWRITABLE`, the
+reason Systems AI 0.3.35 gives when its database can't be written. Before, the family cause sensor showed `UNKNOWN`
+for that cause; now it names it.
+
 ## 0.9.72
 
 **What changed:** the nightly history copy no longer loses sensors that didn't change all day. Home Assistant keeps

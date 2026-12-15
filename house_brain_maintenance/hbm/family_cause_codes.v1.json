@@ -1,6 +1,6 @@
 {
   "schema_version": "house_brain_family_cause_codes.v1",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "initiative": "#229 within #1135",
   "entity_id": "sensor.house_brain_family_cause",
   "purpose": "The closed vocabulary of sensor.house_brain_family_cause (state only, no attributes): OK, UNKNOWN, <code> or <code>:<app>. Codes are the reason codes Systems AI raises (problem reasons, kill-switch hold reasons, its own health reasons); apps are House Brain App names without the house_brain_ prefix, plus 'other'. Anything else is written as UNKNOWN by Maintenance.",
@@ -12,6 +12,7 @@
   "codes": [
     "AI_ACCESS_STOPPED_ALL_AI_HELD",
     "AI_ACCESS_UNREADABLE_ALL_AI_HELD",
+    "APP_DATABASE_UNWRITABLE",
     "APP_HEALTH_DEGRADED",
     "APP_HEALTH_FAILED",
     "APP_HEALTH_INVALID",

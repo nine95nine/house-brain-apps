@@ -1176,6 +1176,12 @@ still in Home Assistant and has no history that cannot be carried is named in th
 (`gone_since_previous_day`), and the nightly result starts with `ENTITY_DROP <day>`; the upload copies these fields
 and adds `entity_drop`.
 
+From 0.9.73 the newest night's unexplained drop is also one warning in the problem list, the Messages list and the
+morning summary (no phone message of its own; the usual one push after 7 days open still applies). It reads only the
+archive folder's own records (`index.json` and the last 40 days' `.meta.json`, re-read only when `index.json`
+changes), lists the first 5 names per day, and leaves by itself after the next night with no gap or once the newest
+night is more than 48 hours old. A night when Home Assistant's current values could not be read has its own title.
+
 ## Reading this App's own audit record (AUDIT_LOOKUP) and the summary timing line — from 0.9.63
 
 An assistant can ask this App, through the request branch, to read its own audit file (`/data/audit.jsonl`) for

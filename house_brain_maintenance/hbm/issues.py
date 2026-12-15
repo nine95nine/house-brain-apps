@@ -1067,6 +1067,48 @@ def from_step_errors(errors: dict[str, str]) -> list[Finding]:
     return out
 
 
+# -- 0.9.73 (MB-EXT-18 F1): sensors missing from the nightly history copy --------------------------------------------
+HISTORY_DROP_KEY = "history:entity_drop"
+
+
+def from_history_drops(drops: list[dict]) -> list[Finding]:
+    """0.9.73 F1 (history gap review A4): the newest archive night left sensors out that it could not explain
+    (``histarchive.recent_drops``). One warning: no phone message of its own, it is in the problem list, the Messages
+    list and the next morning summary like any warning, and the AI problem review reads the names. It leaves by itself
+    after the next night with no such gap (``announce_clear=False``: the missing values are not restored, so it is never
+    called fixed). A night when Home Assistant's current values could not be read has its own title (a different
+    cause: nothing could be carried that night)."""
+    rows = [d for d in (drops or []) if isinstance(d, dict) and int(d.get("unexplained") or 0) > 0][:10]
+    if not rows:
+        return []
+    total = sum(int(d["unexplained"]) for d in rows)
+    newest = str(rows[-1].get("day") or "")[:10]
+    unread = [d for d in rows if not d.get("core_states_read", True)]
+    when = f"for {newest}" if len(rows) == 1 else f"for {len(rows)} days (newest {newest})"
+    what = f"{total} sensor{'' if total == 1 else 's'} missing"
+    if unread and len(unread) == len(rows):
+        title = f"Nightly history copy {when}: {what}; Home Assistant's current values could not be read that night"
+    else:
+        title = f"Nightly history copy {when}: {what} for a reason it could not explain"
+    detail = []
+    for d in rows[-4:]:
+        names = ", ".join(str(n) for n in (d.get("names") or [])[:5])
+        detail.append(scrub(f"{d.get('day')}: {int(d['unexplained'])} of {int(d.get('previous_entities') or 0)} "
+                            f"sensors in the day before's copy have no history and could not be carried"
+                            + (f" (first: {names})" if names else "")
+                            + ("" if d.get("core_states_read", True) else "; current values not readable"), 400))
+    return [Finding(HISTORY_DROP_KEY, "history", WARNING, title, detail=tuple(detail),
+                    steps=("Nothing to do: each day's record (.meta.json, gone_since_previous_day) names them, and "
+                           "the AI problem review looks at the names.",),
+                    announce_clear=False, info_only=True,
+                    done="Nothing: the day is kept as it is (a saved day is never rewritten) and the missing sensors "
+                         "are named in its record.",
+                    if_ignored="Those sensors' values stay missing from the long-term history for that day; every "
+                               "other sensor is kept. It leaves the list by itself after the next night with no gap.",
+                    facts={"days": [str(d.get("day"))[:10] for d in rows], "unexplained": total,
+                           "core_states_unread_days": [str(d.get("day"))[:10] for d in unread]})]
+
+
 # -- 0.5.1: Apps stopped for a month -----------------------------------------------------------
 def from_stopped_apps(stopped_since: dict[str, float], names: dict[str, str], now: float) -> list[Finding]:
     out = []

@@ -145,6 +145,7 @@ class Watcher:
         self.os_findings: Callable[[], list] | None = None    # 0.8.3: an OS update waiting for a restart
         # 0.9.52 (W26-C9): updates waiting that the HACS/firmware engine cannot handle (unknown platform, blind list)
         self.update_findings: Callable[[], list] | None = None
+        self.history_findings: Callable[[], list] | None = None   # 0.9.73 MB-EXT-18 F1: unexplained history drops
         self.sysfs = P.SysReader()                            # 0.8.6: Pi health reads (tests point it elsewhere)
         self.pi_now: dict = {}                                # 0.8.6: this check's temperature/throttle/write rate
         self.log_now: list | None = None                      # 0.8.7: this check's system-log rows
@@ -428,6 +429,11 @@ class Watcher:
                 findings += self.update_findings()
             except Exception:  # noqa: BLE001 - never a false clear: keep what is open
                 failed.append("updates")
+        if self.history_findings is not None:                               # 0.9.73 MB-EXT-18 F1
+            try:
+                findings += self.history_findings()
+            except Exception:  # noqa: BLE001 - never a false clear: keep what is open
+                failed.append("history")
         if self.p.housekeeping:
             try:
                 findings += self._hk_findings(now)

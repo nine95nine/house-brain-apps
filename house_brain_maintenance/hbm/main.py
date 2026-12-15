@@ -767,6 +767,8 @@ class Service:
             self.watcher.key_findings = self.keys.findings
             self.watcher.os_findings = self.system.findings    # 0.8.3: an OS update waiting for a restart
             self.watcher.update_findings = self.entities.findings   # 0.9.52: UPDATE_PLATFORM_UNKNOWN / HACS_LIST_UNAVAILABLE
+            if self.o.history_archive:                                   # 0.9.73 MB-EXT-18 F1: an unexplained drop
+                self.watcher.history_findings = self.history_drop_findings
         return self.engine
 
     def wire_update_lane(self) -> None:
@@ -1142,6 +1144,14 @@ class Service:
                 LOG.warning("history archive waits: %s", message)
                 self.step_errors["history_archive"] = message
         self.poll_history_upload(root)
+
+    def history_drop_findings(self) -> list:
+        """0.9.73 (MB-EXT-18 follow-up F1): the newest archive night's unexplained drops as one problem-list warning.
+        Reads only the archive folder's own day records (no Home Assistant call). A missing or damaged record counts
+        as no drop; an unexpected error raises, so the watcher keeps what is open instead of clearing it."""
+        from . import histarchive, issues
+        root = getattr(self.engine, "history_archive_root", None) if self.engine is not None else None
+        return issues.from_history_drops(histarchive.recent_drops(root))
 
     def history_uploader(self):
         """0.9.60: (the data repository client, None) or (None, the reason it may not run). The client is signed
