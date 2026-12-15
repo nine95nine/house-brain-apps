@@ -1168,6 +1168,14 @@ helpers or health sensors. A day is written whole or not at all, and never rewri
 than 20 GB is free. Turn it off with the option `history_archive: false`. About 4–10 MB a day (estimate, to be
 measured by the first run).
 
+From 0.9.72 a sensor that did not change all day is kept. Home Assistant deletes even a sensor's only saved value
+after 40 days, so a sensor steady for that long has no history left for the day. Such a sensor is copied from the
+day before, as one value at midnight marked `carried_from`, only when Home Assistant shows the same value now and no
+change during the day (a restart after the day ended does not stop it). A sensor that was in the day before, is
+still in Home Assistant and has no history that cannot be carried is named in the day's `.meta.json`
+(`gone_since_previous_day`), and the nightly result starts with `ENTITY_DROP <day>`; the upload copies these fields
+and adds `entity_drop`.
+
 ## Reading this App's own audit record (AUDIT_LOOKUP) and the summary timing line — from 0.9.63
 
 An assistant can ask this App, through the request branch, to read its own audit file (`/data/audit.jsonl`) for

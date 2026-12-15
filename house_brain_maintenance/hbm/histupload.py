@@ -33,6 +33,12 @@ Summary (per shard, a JSON object keyed by entity id): ``rows``, ``first_t``, ``
 start); numeric states: ``min``, ``max``, ``mean``, ``twa`` (time-weighted mean), ``series5m`` ``[[t_start_s, mean],
 ...]``; other states: ``state_seconds`` (top 20) and ``transitions``.
 
+Day-over-day check (0.9.72, MB-EXT-18): the meta copies the archive's ``carried_forward`` count and
+``gone_since_previous_day`` comparison, and ``entity_drop`` says whether the day lost entities against the last
+uploaded day that the archive cannot explain: ``unexplained`` from the archive's own comparison or, for a day archived
+before 0.9.72, a fall of ``DROP_FLAG_MIN`` or more in the entity count (``unchecked``). A flagged day is still
+uploaded, and the run's result names it (``ENTITY_DROP``).
+
 Rules: uploads only days already archived and verified on the Pi (its SHA-256 is checked first); ``uploaded.json`` in
 the archive root remembers what each repository already has (idempotent; nothing is uploaded twice); a file over
 ``MAX_FILE_BYTES`` (50 MB; GitHub's limit is 100 MB) is skipped with a visible reason; failures stop the run and are
@@ -65,6 +71,7 @@ SHARDS = 64
 SHARD_RULE = "int(sha256(entity_id utf-8).hexdigest()[:8], 16) % 64, two decimal digits"
 RE_GIT_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 RE_BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,100}")
+DROP_FLAG_MIN = 20                       # an older day losing this many entities is flagged (0.9.72)
 NIGHT_MAX_DAYS = 10                      # at most this many days a night, oldest first
 NIGHT_MINUTES = 30
 JOB_MINUTES = 60
@@ -394,7 +401,23 @@ def local_days(root: str) -> list[str]:
 
 
 # -- one day -------------------------------------------------------------------------------------------------------------
-def prepare_day(root: str, day: str) -> tuple[dict[str, bytes], dict]:
+def entity_drop(local_meta: dict, entities: int, prev_day: str | None, prev_entities) -> dict | None:
+    """Whether this day lost entities that nothing explains (0.9.72, MB-EXT-18); None when it did not."""
+    gone = local_meta.get("gone_since_previous_day")
+    if isinstance(gone, dict):
+        n = gone.get("unexplained")
+        if isinstance(n, int) and n > 0:
+            return {"kind": "unexplained", "count": n, "previous_day": gone.get("previous_day"),
+                    "ids": [I.scrub(str(e), 200) for e in (gone.get("unexplained_ids") or [])[:50]]}
+        return None
+    if isinstance(prev_entities, int) and prev_entities - entities >= DROP_FLAG_MIN:
+        return {"kind": "unchecked", "count": prev_entities - entities, "previous_day": prev_day,
+                "previous_entities": prev_entities, "entities": entities}
+    return None
+
+
+def prepare_day(root: str, day: str, prev_day: str | None = None,
+                prev_entities: int | None = None) -> tuple[dict[str, bytes], dict]:
     """The day's files for the data repository (path -> bytes) and what ``uploaded.json`` keeps about them."""
     final, meta_path = day_paths(root, day)
     try:
@@ -412,6 +435,7 @@ def prepare_day(root: str, day: str) -> tuple[dict[str, bytes], dict]:
     shard_index_bytes = json.dumps(shard_index, indent=1, sort_keys=True).encode()
     summary_bytes = sum(len(b) for b in shards.values()) + len(shard_index_bytes)
     paths = repo_paths(day)
+    drop = entity_drop(local_meta, counts["entities"], prev_day, prev_entities)
     meta = {"schema": SCHEMA + ".meta", "day_utc": day, "file": paths["day"].rsplit("/", 1)[1],
             "local_sha256": local_sha, "local_bytes": os.path.getsize(final), "sha256": _sha(data),
             "bytes": len(data), "summary_dir": paths["summary_dir"], "summary_index": paths["summary_index"],
@@ -419,6 +443,8 @@ def prepare_day(root: str, day: str) -> tuple[dict[str, bytes], dict]:
             "summary_index_sha256": _sha(shard_index_bytes),
             **counts, "window_utc": local_meta.get("window_utc"), "unread": local_meta.get("unread"),
             "left_out_private": local_meta.get("left_out_private"), "left_out_rules": local_meta.get("left_out_rules"),
+            "carried_forward": local_meta.get("carried_forward"),
+            "gone_since_previous_day": local_meta.get("gone_since_previous_day"), "entity_drop": drop,
             "scrub": {"marker": MARKER, "dropped_keys": sorted(DROP_KEYS) + ["*" + s for s in DROP_SUFFIXES]},
             "uploaded_at": _iso(), "control_authority": "NONE"}
     meta_bytes = json.dumps(meta, indent=1, sort_keys=True).encode()
@@ -429,6 +455,8 @@ def prepare_day(root: str, day: str) -> tuple[dict[str, bytes], dict]:
     info = {"sha256": meta["sha256"], "local_sha256": local_sha, "bytes": len(data), "summary_bytes": summary_bytes,
             "summary_index_sha256": meta["summary_index_sha256"], "meta_bytes": len(meta_bytes),
             "rows": counts["rows"], "entities": counts["entities"], "at": meta["uploaded_at"]}
+    if drop:
+        info["entity_drop"] = {"kind": drop["kind"], "count": drop["count"]}
     return files, info
 
 
@@ -477,6 +505,8 @@ controls the house. Each day arrives as one commit.
   - line 1: a header (`schema`, `day_utc`, `window_utc`, `start_epoch`, `row` = the column names, `upload_copy`).
   - entity lines: `{"e": entity_id, "r": [[seconds since window start, state, changed attributes only], ...]}`.
     The first row of an entity carries all its attributes; later rows carry only what changed (`null` = removed).
+    A line with `carried_from` is an entity whose value did not change all day: Home Assistant had already deleted
+    its only saved row (it keeps 40 days), so its value from the day before is repeated at second 0.
   - statistics lines: `{"st": statistic_id, "p": "5minute", "r": [rows as Home Assistant returns them]}`.
 - `days/YYYY/MM/YYYY-MM-DD.meta.json`: counts and both checksums: `local_sha256` (the file kept on the Pi) and
   `sha256` (this copy).
@@ -507,13 +537,17 @@ def run_upload(client: DataRepo, root: str, days: list[str] | None, max_days: in
     rs = _repo_state(doc, client.repo)
     todo = [d for d in wanted if d not in rs["days"] and d not in rs["skipped"]]
     uploaded, skipped, left = [], {}, []
+    drops: dict[str, dict] = {}
     total = 0
     for day in todo:
         if len(uploaded) >= max_days or _monotonic() >= deadline:
             left.append(day)
             continue
+        before = [d for d in rs["days"] if d < day]
+        prev_day = max(before) if before else None
         try:
-            files, info = prepare_day(root, day)
+            files, info = prepare_day(root, day, prev_day,
+                                      rs["days"][prev_day].get("entities") if prev_day else None)
         except SkipDay as skip:
             rs["skipped"][day] = {"reason": str(skip), "at": _iso()}
             rs["index_dirty"] = True
@@ -530,6 +564,8 @@ def run_upload(client: DataRepo, root: str, days: list[str] | None, max_days: in
         rs["index_dirty"] = False
         save_state(root, doc)
         uploaded.append(day)
+        if info.get("entity_drop"):
+            drops[day] = info["entity_drop"]
         total += sum(len(b) for b in files.values())
     if rs["index_dirty"]:                              # only skips since the last commit: one index-only commit
         files = {"index.json": _index_bytes(rs)}
@@ -542,12 +578,15 @@ def run_upload(client: DataRepo, root: str, days: list[str] | None, max_days: in
     facts = {"repo": client.repo, "uploaded": uploaded, "already_uploaded": len([d for d in wanted if d in rs["days"]])
              - len(uploaded), "skipped": skipped, "left_for_next_run": left, "not_archived": not_archived[:45],
              "bytes_uploaded": total, "github_calls": client.calls, "seconds": round(_monotonic() - began, 1),
-             "control_authority": "NONE"}
+             "entity_drops": drops, "control_authority": "NONE"}
     reasons = [f"uploaded {len(uploaded)} day(s) ({total / 1024 ** 2:.1f} MB, one commit each) to the data "
                f"repository; {facts['already_uploaded']} already there; {len(left)} left for the next run"]
     for day, why in skipped.items():
         reasons.append(f"{day} skipped: {why} (files over {MAX_FILE_BYTES // 1024 ** 2} MB are not uploaded)"
                        if why.startswith("TOO_BIG") else f"{day} skipped: {why}")
+    reasons[:0] = [f"ENTITY_DROP {day}: {drop['count']} entities fewer than the day before with no explanation "
+                   f"({drop['kind']}; named in the day's meta)"
+                   for day, drop in drops.items()]             # first: the nightly log line is cut at 400 chars
     if not_archived:
         reasons.append(f"{len(not_archived)} day(s) in the range are not archived on the Pi yet")
     reasons.append("read-only toward Home Assistant; only the data repository's own token is used")

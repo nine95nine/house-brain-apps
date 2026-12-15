@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.72
+
+**What changed:** the nightly history copy no longer loses sensors that didn't change all day. Home Assistant keeps
+40 days of history and then deletes even a sensor's only saved value, so a sensor that had been steady for 40 days
+had nothing left to copy and quietly dropped out of that day's file. Now such a sensor is copied from the day before
+(its value at midnight, marked "carried"), but only when Home Assistant shows the same value now and no change during
+the day. If a sensor still goes missing and the App can't explain why, that day's record names it and the nightly
+result starts with "ENTITY_DROP".
+
+**Why it helps you:** on 2026-12-12 about 180 sensors (mostly Sense bill and energy counters and fish-room RO
+monitors) vanished from that day's history copy and nothing said so. The AIs that read the history would have seen
+gaps that weren't real. Now steady sensors stay in, and a real gap is named instead of silent.
+
+**Anything to watch:** nothing to set up. It still only reads Home Assistant and writes only its own history folder;
+nothing is deleted or rewritten, and days already copied stay as they are (2026-12-12 to 12-14 can't be refilled:
+Home Assistant no longer has them). An evening Home Assistant restart doesn't cause a false alarm. Each day's
+record also says how many sensors were carried.
+
 ## 0.9.71
 
 **What changed:** if the nightly code check hasn't posted its report by 7 AM Arizona time, your iPhone now gets

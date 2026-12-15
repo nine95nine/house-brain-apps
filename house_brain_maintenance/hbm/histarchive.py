@@ -13,6 +13,7 @@ own read-only WebSocket APIs (the 0.9.27 ``HISTORY_MEASURE`` reader: ``history/h
 Day file format (JSON Lines, one object per line):
   line 1: {"schema": "house_brain_history_archive.v1", "day_utc", "window_utc", "start_epoch", "row": [...]}
   then:   {"e": entity_id, "r": [[seconds since window start, state, changed attributes only], ...]}
+          (a carried entity, below, also has "carried_from": "YYYY-MM-DD")
   then:   {"st": statistic_id, "p": "5minute", "r": [statistics rows as Core returns them]}
 
 Rules:
@@ -24,6 +25,23 @@ Rules:
   the Pi; nothing is posted anywhere except counts.
 * Disk guard: nothing is written while free space under the root is below ``MIN_FREE_BYTES``.
 * Only days Core still holds are attempted (the last 39 complete UTC days); older days are reported as gone.
+
+0.9.72 (MB-EXT-18, ``docs/validation/MB_EXT_18_HISTORY_ENTITY_DROP_2026-12-15.md``): Core's purge deletes every state
+row older than 40 days, the last one too. An entity whose value has not changed for 40 days therefore has NO row at
+all for the day, and it used to vanish from the archive (183 entities on 2026-12-12: unchanged since the Core restart
+of 2026-11-01 19:09 UTC). Now:
+* **Carry:** an entity with no row for the day that (a) is in the previous day's archive file, (b) has the same state
+  in Core now as its last row there, and (c) was last updated in Core before the day began or after it ended, gets
+  one row at second 0 with the previous day's state and attributes, marked ``"carried_from"``. Nothing new is
+  learned: every value comes from the archive itself; Core's own state only proves nothing changed. An entity never
+  archived is never carried. "After it ended" (design review A1): a Core restart writes a fresh row and time for every
+  entity, and restarts usually come in the evening, after the UTC day ended and before the night's run; a row
+  written during the day would still be in Core (the archive only reads days younger than the purge), so no row
+  means no change that day. Those carries are counted apart (``carried_core_updated_after_day``).
+* **Flag:** an entity in the previous day's file that is still in Core, has no row, is not carried and was not
+  unreadable is an unexplained drop: counted and named in the meta (``gone_since_previous_day``, which also says
+  whether Core's states could be read: ``core_states_read``) and named FIRST in the result (A2: the log line is cut
+  at 400 characters).
 ``CONTROL_AUTHORITY=NONE``.
 """
 from __future__ import annotations
@@ -33,8 +51,10 @@ import hashlib
 import json
 import lzma
 import os
+import re
 import shutil
 import time
+from datetime import datetime
 
 from . import issues as I
 from .histmeasure import WS_MAX_BYTES, archive_rows, day_window
@@ -51,6 +71,8 @@ FREE_TEXT_DOMAINS = frozenset({"input_text"})
 DENY_PREFIXES = ("sensor.hb_health_", "binary_sensor.hb_health_")
 STAT_PERIOD = "5minute"                  # hourly statistics are kept forever by Core itself
 MAX_RANGE_DAYS = 45
+MAX_NAMED = 50                           # ids named in the meta per list
+RE_ENTITY_LINE = re.compile(rb'^\{"e":"([a-z0-9_]+\.[A-Za-z0-9_]+)"')
 _monotonic = time.monotonic              # tests replace it
 _now = time.time
 
@@ -82,8 +104,85 @@ def days_between(first: str, last: str) -> list[str]:
     return [time.strftime("%Y-%m-%d", time.gmtime(t)) for t in range(a, b + 1, 86400)]
 
 
+def previous_day(day: str) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(calendar.timegm(time.strptime(day, "%Y-%m-%d")) - 86400))
+
+
 def _line(obj) -> bytes:
     return json.dumps(obj, separators=(",", ":"), default=str).encode() + b"\n"
+
+
+def _epoch(value) -> float | None:
+    """An ISO time from Core (``2026-11-01T19:09:03.123+00:00``) as epoch seconds, or None."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.timestamp() if dt.tzinfo is not None else None
+
+
+def core_snapshot(ha) -> dict[str, tuple[str | None, float | None]]:
+    """(state, last updated epoch) of every allowed entity Core knows right now. Attributes are dropped unread: the
+    carry only proves that nothing changed; every value it writes comes from the archive."""
+    lease = ha.shared_ws()
+    try:
+        states = lease.command({"type": "get_states"}, timeout=60)
+    finally:
+        lease.close()
+    out: dict[str, tuple[str | None, float | None]] = {}
+    for row in (states if isinstance(states, list) else [])[:20000]:
+        if not isinstance(row, dict) or not isinstance(row.get("entity_id"), str) or not allowed(row["entity_id"]):
+            continue
+        state = row.get("state")
+        out[row["entity_id"]] = (None if state is None else str(state),
+                                 _epoch(row.get("last_updated")) or _epoch(row.get("last_changed")))
+    return out
+
+
+def previous_entities(root: str, day: str, wanted: set[str] | None = None) -> tuple[set[str], dict[str, list]] | None:
+    """The entity ids in the previous day's archive file and, for ids in ``wanted``, their rows. None when the
+    previous day is not archived (or its file is damaged: then nothing is carried or flagged)."""
+    final, meta_path = day_paths(root, previous_day(day))
+    if not (os.path.exists(final) and os.path.exists(meta_path)):
+        return None
+    ids: set[str] = set()
+    rows: dict[str, list] = {}
+    try:
+        with lzma.open(final, "rb") as fh:
+            for raw in fh:
+                m = RE_ENTITY_LINE.match(raw)
+                if not m:
+                    continue
+                eid = m.group(1).decode()
+                ids.add(eid)
+                if wanted and eid in wanted:
+                    obj = json.loads(raw)
+                    if isinstance(obj.get("r"), list):
+                        rows[eid] = obj["r"]
+    except (OSError, ValueError, lzma.LZMAError, EOFError):
+        return None
+    return ids, rows
+
+
+def carried_row(prev_rows: list) -> list | None:
+    """The previous day's end state as one row at second 0: [0.0, last state, all attributes at the end]."""
+    attrs: dict = {}
+    last = None
+    for r in prev_rows:
+        if not (isinstance(r, list) and len(r) >= 2):
+            continue
+        if len(r) >= 3 and isinstance(r[2], dict):
+            for k, v in r[2].items():
+                if v is None:
+                    attrs.pop(k, None)
+                else:
+                    attrs[k] = v
+        last = r
+    if last is None:
+        return None
+    return [0.0, last[1], dict(attrs)]
 
 
 class CapReached(Exception):
@@ -120,18 +219,22 @@ def _read_entities(ha, sock_holder: list, start_iso: str, end_iso: str, ids: lis
     return unread
 
 
-def archive_day(ha, day: str, root: str, chunk: int, deadline: float, ids: list[str] | None = None) -> dict:
+def archive_day(ha, day: str, root: str, chunk: int, deadline: float, ids: list[str] | None = None,
+                snapshot: dict | None = None) -> dict:
     """Archive one UTC day. Returns a status dict: status in {WRITTEN, EXISTS, CAP, EMPTY}."""
     final, meta_path = day_paths(root, day)
     if os.path.exists(final) and os.path.exists(meta_path):
         return {"day": day, "status": "EXISTS"}
     start_iso, end_iso, start_epoch = day_window(day)
     all_ids = ids if ids is not None else ha.entity_ids()
+    if snapshot is None:
+        snapshot = _safe_snapshot(ha)
     keep = [e for e in all_ids if allowed(e)]
     left_out = len(all_ids) - len(keep)
     os.makedirs(os.path.dirname(final), exist_ok=True)
     tmp = final + ".tmp"
     counts = {"entities": 0, "entities_with_rows": 0, "rows": 0, "statistics_ids": 0, "statistics_rows": 0}
+    no_rows: list[str] = []
     sock_holder = [ha.ws(max_size=WS_MAX_BYTES)]
     try:
         with lzma.open(tmp, "wb", preset=PRESET) as out:
@@ -148,8 +251,15 @@ def archive_day(ha, day: str, root: str, chunk: int, deadline: float, ids: list[
                     counts["rows"] += len(rows)
                     out.write(_line({"e": eid, "r": archive_rows(rows, start_epoch)}))
                     lines += 1
+                else:
+                    no_rows.append(eid)
 
             unread = _read_entities(ha, sock_holder, start_iso, end_iso, keep, chunk, deadline, on_rows)
+            carried, gone = _carry(root, day, start_epoch, set(keep), set(no_rows), set(unread), snapshot)
+            for eid, row in carried:
+                counts["rows"] += 1
+                out.write(_line({"e": eid, "r": [row], "carried_from": previous_day(day)}))
+                lines += 1
             sids = [s for s in ha.statistic_ids(sock_holder[0]) if allowed(s)]
             counts["statistics_ids"] = len(sids)
             for i in range(0, len(sids), 50):
@@ -185,13 +295,55 @@ def archive_day(ha, day: str, root: str, chunk: int, deadline: float, ids: list[
             "sha256": digest, "bytes": size, "lines": lines, **counts, "unread": len(unread),
             "unread_ids": [I.scrub(e, 200) for e in unread[:20]], "left_out_private": left_out,
             "left_out_rules": ["restricted_ha_domains", "input_text", "owner_deny_prefixes"],
+            "carried_forward": len(carried), "carried_ids": [I.scrub(e, 200) for e, _ in carried[:MAX_NAMED]],
+            "gone_since_previous_day": gone,
             "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(_now())), "control_authority": "NONE"}
     os.replace(tmp, final)
     with open(meta_path + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=1, sort_keys=True)
     os.replace(meta_path + ".tmp", meta_path)
     _update_index(root, meta)
-    return {"day": day, "status": "WRITTEN", "bytes": size, "rows": counts["rows"], "unread": len(unread)}
+    return {"day": day, "status": "WRITTEN", "bytes": size, "rows": counts["rows"], "unread": len(unread),
+            "carried": len(carried), "unexplained": gone.get("unexplained") if gone else None}
+
+
+def _safe_snapshot(ha) -> dict:
+    try:
+        return core_snapshot(ha)
+    except Exception:  # noqa: BLE001 - without Core's states nothing is carried; drops are still flagged
+        return {}
+
+
+def _carry(root: str, day: str, start_epoch: float, keep: set[str], no_rows: set[str], unread: set[str],
+           snapshot: dict) -> tuple[list[tuple[str, list]], dict | None]:
+    """(carried (id, row) pairs, the day-over-day comparison for the meta; None when the previous day is not
+    archived)."""
+    prev = previous_entities(root, day, no_rows)
+    if prev is None:
+        return [], None
+    prev_ids, prev_rows = prev
+    carried: list[tuple[str, list]] = []
+    after = 0                                          # carried although Core's time is after the day (a restart)
+    for eid in sorted(no_rows & prev_ids):
+        now = snapshot.get(eid)
+        row = carried_row(prev_rows.get(eid) or [])
+        if now is None or row is None:
+            continue
+        state, updated = now
+        if updated is None or start_epoch < updated < start_epoch + 86400 or state is None or str(row[1]) != state:
+            continue                                   # changed during the day, or no proof it did not
+        carried.append((eid, row))
+        if updated >= start_epoch + 86400:
+            after += 1
+    carried_ids = {e for e, _ in carried}
+    removed = sorted(prev_ids - keep)
+    unexplained = sorted((prev_ids & no_rows) - carried_ids - unread)
+    gone = {"previous_day": previous_day(day), "previous_entities": len(prev_ids),
+            "removed_from_core": len(removed), "removed_ids": [I.scrub(e, 200) for e in removed[:MAX_NAMED]],
+            "unexplained": len(unexplained), "unexplained_ids": [I.scrub(e, 200) for e in unexplained[:MAX_NAMED]],
+            "unread": len(prev_ids & unread), "core_states_read": bool(snapshot),
+            "carried_core_updated_after_day": after}
+    return carried, gone
 
 
 def _discard(path: str) -> None:
@@ -254,7 +406,10 @@ def run_range(ha, root: str, first: str, last: str, chunk: int, minutes: int) ->
         return Result(REFUSED, [f"less than {MIN_FREE_BYTES // 1024 ** 3} GB free under the archive folder; "
                                 "nothing was written"], {"free_bytes": free_bytes(root), "days": len(days)})
     ids = ha.entity_ids() if todo else []
+    snapshot = _safe_snapshot(ha) if todo else {}
     written, existing, capped, empty = [], [], [], []
+    carried: dict[str, int] = {}
+    unexplained: dict[str, int] = {}
     total_bytes = 0
     for day in todo:
         if _monotonic() >= deadline:
@@ -263,10 +418,14 @@ def run_range(ha, root: str, first: str, last: str, chunk: int, minutes: int) ->
         if free_bytes(root) < MIN_FREE_BYTES:
             capped.append(day)
             continue
-        st = archive_day(ha, day, root, chunk, deadline, ids)
+        st = archive_day(ha, day, root, chunk, deadline, ids, snapshot)
         if st["status"] == "WRITTEN":
             written.append(day)
             total_bytes += st["bytes"]
+            if st.get("carried"):
+                carried[day] = st["carried"]
+            if st.get("unexplained"):
+                unexplained[day] = st["unexplained"]
         elif st["status"] == "EXISTS":
             existing.append(day)
         elif st["status"] == "CAP":
@@ -275,11 +434,18 @@ def run_range(ha, root: str, first: str, last: str, chunk: int, minutes: int) ->
             empty.append(day)
     facts = {"range_utc": [first, last], "written": written, "already_archived": len(existing),
              "not_done_yet": capped, "empty": empty, "gone_before_archive": gone, "bytes_written": total_bytes,
+             "carried_forward": carried, "unexplained_drops": unexplained,
              "seconds": round(_monotonic() - began, 1), "root": root, "control_authority": "NONE"}
     reasons = [f"archived {len(written)} day(s) ({total_bytes / 1024 ** 2:.1f} MB compressed); "
                f"{len(existing)} already archived; {len(capped)} left for the next run"]
     if gone:
         reasons.append(f"{len(gone)} day(s) older than Home Assistant keeps ({gone[0]} .. {gone[-1]}) could not be read")
+    if carried:
+        reasons.append("unchanged entities carried from the day before: "
+                       + ", ".join(f"{d} {n}" for d, n in carried.items()))
+    reasons[:0] = [f"ENTITY_DROP {day}: {n} entities archived the day before are still in Home Assistant but have no "
+                   "history this day and could not be carried (named in the day's meta)"
+                   for day, n in unexplained.items()]          # first: the nightly log line is cut at 400 chars
     reasons.append("read-only toward Home Assistant; files only under the archive folder")
     if not written and not existing and todo and not capped:
         return Result(FAILED, reasons, facts)
