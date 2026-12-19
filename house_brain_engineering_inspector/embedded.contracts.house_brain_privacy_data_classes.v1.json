@@ -1219,6 +1219,20 @@
       "default_class": "HOUSEHOLD",
       "note": "Perimeter 0.4.12 / Inspector 0.2.24 (#212 / #1455 R6): sanitized Home Assistant storage readiness from the hassio system-health section (no nameservers, App list, URLs or paths) returned to an admitted AI provider; default = strongest declared AI-fabric label."
     },
+    "house_brain_ai_entity_read_plane.v1.json#tools/get_pool_panel_diagnostics/input_schema": {
+      "role": "INPUT",
+      "destination": "LOCAL_PROCESSOR",
+      "purpose": "OPERATIONS",
+      "default_class": "HOUSEHOLD",
+      "note": "No arguments (empty closed object), validated locally."
+    },
+    "house_brain_ai_entity_read_plane.v1.json#tools/get_pool_panel_diagnostics/output_schema": {
+      "role": "OUTPUT",
+      "destination": "AI_PROVIDER",
+      "purpose": "DIAGNOSTICS",
+      "default_class": "HOUSEHOLD",
+      "note": "Perimeter 0.4.18 / Inspector 0.2.36 (MB-HOME-22 F9): the raw values Home Assistant's own iAquaLink diagnostics report for each Jandy panel item (closed shape; no serial numbers, account, owner or system ids, firmware, icons or addresses) returned to an admitted AI provider; default = strongest declared AI-fabric label."
+    },
     "house_brain_ai_entity_read_plane.v1.json#tools/get_history_archive/input_schema": {
       "role": "INPUT",
       "destination": "LOCAL_PROCESSOR",

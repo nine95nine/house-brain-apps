@@ -54,7 +54,7 @@ SENDER_SCHEMA: Final = "house_brain_engineering_inspector.entity_sender.v1"
 # 0.2.3 (live 2026-10-06): Cloudflare's edge answered 403 (error 1010) to Python's default "Python-urllib"
 # user agent before the Broker ran (ENTITY_SNAPSHOT_BROKER_HTTP_ERROR). The POST now names the App, like the
 # Maintenance App 0.5.1, the Scout and the Observer. Keep it equal to config.yaml ``version``.
-APP_VERSION: Final = "0.2.34"
+APP_VERSION: Final = "0.2.36"
 USER_AGENT: Final = f"house-brain-engineering-inspector/{APP_VERSION}"
 OPTIONS_PATH: Final = Path("/data/options.json")
 APP_DIR: Final = Path(__file__).resolve().parent
@@ -92,6 +92,8 @@ ENTITY_ID_RE: Final = re.compile(r"\A[a-z0-9_]{1,64}\.[a-z0-9_]{1,128}\Z")
 SUBSCRIPTION_SETTLE_S: Final = 1.0
 MAX_SUBSCRIPTION_EVENTS: Final = 64
 MAX_DIAGNOSTICS_BYTES: Final = 16384
+# 0.2.36 (MB-HOME-22 F9; owner "Build it" 2026-12-15): the optional ``pool_panel`` member (pool_panel_probe).
+MAX_POOL_PANEL_BYTES: Final = 24576
 
 
 class SenderError(RuntimeError):
@@ -306,7 +308,8 @@ def read_history(rest_get: Callable[[str], Any], builder: Any, policy: dict[str,
 
 
 def build_with_history(builder: Any, states: list, registry: dict, *, now: str, mode: str,
-                       hist: HistoryRead, diagnostics: dict[str, Any] | None = None) -> tuple[dict[str, Any], bytes | None]:
+                       hist: HistoryRead, diagnostics: dict[str, Any] | None = None,
+                       pool_panel: dict[str, Any] | None = None) -> tuple[dict[str, Any], bytes | None]:
     """Build (and in export, encode) with history. The live snapshot is ~435 KB of the 512 KiB bound, so when only
     the size bound refuses it, fewer of the newest changes per id are tried (HISTORY_ROW_CAPS,
     ``ENTITY_HISTORY_TRIMMED``); any other refusal, or no cap fitting, builds again without history
@@ -322,7 +325,7 @@ def build_with_history(builder: Any, states: list, registry: dict, *, now: str, 
                 if mode == "dry_run" and not result["export_size_ok"]:
                     raise SenderError("ENTITY_SENDER_BODY_TOO_LARGE")
                 if mode == "export":
-                    result = with_diagnostics(result, diagnostics)
+                    result = with_pool_panel(with_diagnostics(result, diagnostics), pool_panel)
                 body = encode(result) if mode == "export" else None
                 hist.row_cap = cap
                 if cap < longest:
@@ -336,12 +339,12 @@ def build_with_history(builder: Any, states: list, registry: dict, *, now: str, 
     if mode != "export":
         return result, None
     try:
-        sent = with_diagnostics(result, diagnostics)
+        sent = with_pool_panel(with_diagnostics(result, diagnostics), pool_panel)
         return sent, encode(sent)
     except SenderError:
-        if not diagnostics:
+        if not diagnostics and not pool_panel:
             raise
-        return result, encode(result)          # 0.2.24: diagnostics never cost the snapshot itself
+        return result, encode(result)          # 0.2.24 / 0.2.36: optional members never cost the snapshot itself
 
 
 def with_diagnostics(snapshot: dict[str, Any], diagnostics: dict[str, Any] | None) -> dict[str, Any]:
@@ -351,6 +354,15 @@ def with_diagnostics(snapshot: dict[str, Any], diagnostics: dict[str, Any] | Non
     size = len(json.dumps(diagnostics, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
                           allow_nan=False).encode("utf-8"))
     return {**snapshot, "diagnostics": diagnostics} if size <= MAX_DIAGNOSTICS_BYTES else snapshot
+
+
+def with_pool_panel(snapshot: dict[str, Any], pool_panel: dict[str, Any] | None) -> dict[str, Any]:
+    """0.2.36: the optional ``pool_panel`` member (perimeter 0.4.18 reads it); left out when absent or oversized."""
+    if not pool_panel:
+        return snapshot
+    size = len(json.dumps(pool_panel, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                          allow_nan=False).encode("utf-8"))
+    return {**snapshot, "pool_panel": pool_panel} if size <= MAX_POOL_PANEL_BYTES else snapshot
 
 
 def encode(snapshot: dict[str, Any]) -> bytes:
@@ -614,7 +626,9 @@ def run_export(rest_get: Callable, ws_command: Callable, opts: dict[str, str], *
     ws_command = persistent_ws_command(ws_command)   # 0.2.4: one socket for every cycle
     import registry_probe  # 0.2.9; only exact known identifiers, no extra HA reads
     import diagnostics_probe  # 0.2.24 (#1455 R6): Bluetooth every cycle, storage hourly; read-only subscriptions
+    import pool_panel_probe  # 0.2.36 (MB-HOME-22 F9): iAquaLink diagnostics, 15 min (5 min while the spa is in use)
     diag_collector = diagnostics_probe.DiagnosticsCollector()
+    panel_collector = pool_panel_probe.PoolPanelCollector()
     subscribe = getattr(ws_command, "subscribe_once", None)
     done = 0
     while cycles is None or done < cycles:
@@ -643,9 +657,16 @@ def run_export(rest_get: Callable, ws_command: Callable, opts: dict[str, str], *
                                                                      observed_at=utc_now(lambda: end_ts)))
                 except Exception:  # noqa: BLE001 - diagnostics never break the accepted entity export
                     diagnostics = None
+            pool_panel = None
+            try:
+                pool_panel = panel_collector.collect(rest_get, states, now_ts=end_ts,
+                                                     observed_at=utc_now(lambda: end_ts))
+            except Exception:  # noqa: BLE001 - the pool panel never breaks the accepted entity export
+                pool_panel = None
             hist = read_history(rest_get, builder, policy, end_ts)   # 0.2.5: fail soft, never raises
             snapshot, body = build_with_history(builder, states, registry, now=utc_now(lambda: end_ts),
-                                                mode="export", hist=hist, diagnostics=diagnostics)
+                                                mode="export", hist=hist, diagnostics=diagnostics,
+                                                pool_panel=pool_panel)
             status = post_snapshot(opts["broker_entity_url"], opts["entity_write_key"], body, opener=opener)
             history = snapshot["history"]
             _emit({"status": SEND_OUTCOMES.get(status, "ENTITY_SNAPSHOT_BROKER_HTTP_ERROR"), "http_status": status,
@@ -659,7 +680,8 @@ def run_export(rest_get: Callable, ws_command: Callable, opts: dict[str, str], *
                    "family_registry_rows": family_probe["registry_rows_examined"],
                    "history_status": hist.status, "history_entity_count": len(history),
                    "history_change_count": sum(len(v) for v in history.values()), **_history_error(hist),
-                   **_diagnostics_log(diagnostics, snapshot)}, out)
+                   **_diagnostics_log(diagnostics, snapshot),
+                   **pool_panel_probe.log_fields(pool_panel, "pool_panel" in snapshot)}, out)
         except Exception as exc:  # one bounded line per failed cycle; the next cycle retries
             _emit({"status": "ENTITY_SNAPSHOT_CYCLE_FAILED", "error_code": _code(exc)}, out)
         if cycles is None or done < cycles:

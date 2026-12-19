@@ -16,7 +16,7 @@
     {
       "flat": "embedded.contracts.house_brain_privacy_data_classes.v1.json",
       "path": "contracts/house_brain_privacy_data_classes.v1.json",
-      "sha256": "8a0628350537c213246f04fc477f1bc3e5b6d74c29d7175f1a29e8d0e356ebe5"
+      "sha256": "96f95a9d3f151dee4f14ca00946e41e18ca9e85a9ee21f4b37bfb0a72aae3cf8"
     },
     {
       "flat": "embedded.tools.build_house_brain_entity_snapshot.py",

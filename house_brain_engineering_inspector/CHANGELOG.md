@@ -4,6 +4,12 @@ Plain-words notes for each version of this App, newest first. Home Assistant sho
 
 The Engineering Inspector is a read-only helper. It reads the house's sensor values, removes private details, and sends a short summary so the AI helpers can see how the house is doing. It reads and reports; it does not control or switch anything.
 
+## 0.2.36 — 2026-12-15
+
+**What changed:** Reads Home Assistant's own iAquaLink (Jandy) diagnostics every 15 minutes, and every 5 minutes while the spa is in use. It shares only the raw panel values, such as the spa temperature, spa pump and pool temperature readings, with the AI helpers. This version also carries 0.2.34 unchanged. There is no 0.2.35 from this change; that number is held by another draft.
+**Why it helps:** Home Assistant never shows a spa temperature from the Jandy panel, and the spa pump switch stayed off during the last spa hour. The AIs can now see exactly what the Jandy cloud reports, without anyone saving a diagnostics file by hand.
+**Anything to watch:** Serial numbers, the account name, ids and Home Assistant system details are never shared. Odd values are blanked and counted. It only reads and reports; it does not switch anything. Install it only after the House Brain read connector 0.4.18 is live, because older versions refuse snapshots that carry the new panel part.
+
 ## 0.2.34 — 2026-12-14
 
 **What changed:** Adds an optional, one-time status report for the two living-room fan lights. The pilot is off by default.
