@@ -605,6 +605,9 @@ def run(engine, req: InstallRequest, data_dir: str, dry_run: bool, ledger_key: s
         # an add-on that was already down, so nothing is changed.
         return Result(ABORTED, ["the weather add-on is not running now (no loaded set-up); nothing was changed"],
                       facts)
+    held = engine.wait_restart_hold(req.request_id)    # 0.3.62: nothing moves while the spa restart hold is on
+    if held:
+        return Result(ABORTED, [held, "no changes made; try again after the spa session"], facts)
     backup_name = f"HBD {req.request_id} pre-deploy"
     try:
         before = {b.get("slug") for b in engine.ha.backups()}
@@ -665,6 +668,9 @@ def run(engine, req: InstallRequest, data_dir: str, dry_run: bool, ledger_key: s
     if tree_sha256(read_tree(p["live"])) != req.tree_sha256:
         return _rollback(engine, intent, data_dir, ["the add-on changed while waiting for the restart approval"],
                          restart="if_needed")
+    held = engine.wait_restart_hold(req.request_id)
+    if held:
+        return _rollback(engine, intent, data_dir, ["restart held: " + held], restart="if_needed")
     return _restart_and_verify(engine, intent, data_dir)
 
 

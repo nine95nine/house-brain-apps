@@ -1,5 +1,80 @@
 # Changelog
 
+## 0.3.62 — 2026-12-20: installs never restart Home Assistant during a spa session
+
+**What changed.** Before it changes anything, and again right before it restarts Home Assistant, the Deployer now looks
+at Home Assistant's own "House Brain Restart Hold". That hold is on while a spa session runs, and on Saturday and Sunday
+from 10 minutes before the spa start until 10 minutes after All Off. While it is on, the Deployer waits.
+
+**Why it helps you.** On Saturday, December 19 an install restarted Home Assistant at 7:33 PM. The spa's safety rule
+for a restart then turned everything off, and the spa hour ended 25 minutes early. This cannot happen from an install
+any more.
+
+**Anything to watch.**
+- If you tap Approve during a spa session, nothing changes until it ends. The install then goes on and asks for the
+  restart as usual.
+- If the hold is still on after 90 minutes, nothing is changed (or the old files go back) and the result says why.
+  You can ask again after the spa session.
+- Putting old files back after a failed install is never held: that restart still happens at once.
+- Until the House Brain Restart Hold is installed (`spa_session_helpers.yaml`), the Deployer behaves exactly as before.
+
+<details><summary>Technical details</summary>
+
+Not merged, published, installed or live qualified merely because this changelog is present. Design review (R3):
+`docs/validation/SPA_SESSION_HELPERS_AND_DEPLOYER_0_3_62_RESTART_HOLD_DESIGN_REVIEW_2026-12-20.md`. Owner reply
+2026-12-20 "Build both" (MB-HOME-22 follow-ups: salt-cell spa temperature and restart guard).
+- `Engine.wait_restart_hold()` reads `binary_sensor.house_brain_restart_hold` (read-only GET). Only the exact state
+  `on` holds; missing, `unknown`, `unavailable`, a 502 while Core starts, or any other value never blocks (fail-open:
+  a missing package can never strand an install). The reason shown is one of two fixed phrases, never text from Home
+  Assistant. Polls at `poll`, honours stop, gives up after `Timing.restart_hold_max` (5400 s).
+- Package installs and the weather add-on install check before the backup (held at the deadline: `ABORTED`, nothing
+  written) and again after the restart Approve (held at the deadline: old files back, no restart). Tidy (no restart)
+  and every rollback restart are never held.
+- Audit events `RESTART_HELD`, `RESTART_HOLD_CLEARED`, `RESTART_HOLD_GAVE_UP`. No new ledger field, history file,
+  WebSocket call or AppArmor rule.
+- Built on 0.3.60 (Core 2026.12.3 fence). First drafted as 0.3.59, which was never published; 0.3.61 is held by MB-FABRIC-29.
+- Rollback-safe to 0.3.60: the older Deployer simply ignores the hold.
+
+</details>
+
+## 0.3.60 — 2026-12-20: dashboard updates keep working after the next Home Assistant update
+
+**What changed.** Before it changes a dashboard, the Deployer checks that your Home Assistant version is one it has
+been checked against. Home Assistant 2026.12.3 came out on December 19 and can install with the Saturday December 26
+update batch. It wasn't on the list yet, so after that update every dashboard change would have stopped safely
+without doing anything. This update adds 2026.12.3. It was compared line by line with 2026.12.2: the parts the
+Deployer uses to read and save dashboards are exactly the same.
+
+**Why it helps you.** Dashboard updates (like the Home Center changes) keep working after the December 26 update,
+with no wait for a fix.
+
+**Anything to watch.**
+- Nothing changes until you send a dashboard update and tap Approve on your phone, the same as before.
+- It works on the version you have now and on 2026.12.3. Any other version is still refused before anything is
+  written, and a later version needs its own check.
+- No restart of Home Assistant and no new settings. Version 0.3.59 is a separate update still being built (it makes
+  installs wait while the spa is running); it isn't part of this one.
+
+<details><summary>Technical details</summary>
+
+Not merged, published, installed or live qualified merely because this changelog is present. Design review (R3):
+`docs/validation/DEPLOYER_0_3_60_CORE_2026_12_3_DESIGN_REVIEW_2026-12-20.md`. Owner reply 2026-12-20 "All 5"
+(MB-HOME-34, front desk backlog round).
+- `hbd/dashboard_d5_runner.QUALIFIED_CORE_VERSIONS` gains `2026.12.3` (now eight tags); the exact set is pinned by
+  `tests/test_hbd_dashboard_d5_mimic.py`, which refuses 2026.12.4, 2027.1.0 and the near-miss strings
+  `"2026.12.3 "`, `"2026.12.3.0"` and `"2026.12.30"`.
+- Evidence (blobless fetch of `home-assistant/core` tags, read twice: `tools/core_d5_fence.py qualify` and by hand):
+  2026.12.3 (`88cf139e`) keeps `lovelace/dashboard.py`, `const.py`, `websocket.py` and `helpers/collection.py`
+  byte-identical to 2026.12.2 (`9bb855bb`); the whole `components/lovelace` tree is unchanged; the only
+  `components/hassio` change is `update.py` (+5 lines, the Supervisor update entity after a failed update), and
+  `hassio/services.py` (the `backup_partial` service the Deployer calls) is unchanged. Matrix record:
+  `docs/validation/DASHBOARD_D5_CORE_VERSION_QUALIFICATION_MATRIX_2026-11-13.md` (2026-12-20 addition).
+- Numbered 0.3.60 because 0.3.59 is claimed by the spa restart-hold release (Work Board #2029 comment 7880423096).
+  The custody list keeps only published releases (adds 0.3.58), so a never-published 0.3.59 is not listed.
+- No other source change: no new outcome, ledger field, history file or option (rollback-safe to 0.3.58).
+
+</details>
+
 ## 0.3.58 — 2026-12-14: the weather add-on can be updated without manual copying
 
 **What changed.** Your weather add-on (`hb_weather_observer`, the Bluetooth bridge for the garden and patio weather

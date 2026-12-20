@@ -34,12 +34,15 @@ ROLLBACK_FAILED = "D5_DASHBOARD_MANUAL_RECOVERY"
 # the owner's installed Core, has a lovelace + hassio tree identical to
 # 2026.11.2's; 2026.12.2, the approved 2026-12-19 batch, keeps the D5 files
 # dashboard.py, websocket.py and helpers/collection.py unchanged, and its
-# lovelace/const.py change only adds a LovelaceService enum). Runtime Core must
-# match an examined tag exactly; an unknown version is a no-write HOLD, never
-# an assumption that a newer or older API remains compatible.
+# lovelace/const.py change only adds a LovelaceService enum. 0.3.60,
+# 2026-12-20, MB-HOME-34: 2026.12.3 keeps all four D5 files and the whole
+# lovelace tree and helpers/collection.py byte-identical to 2026.12.2; its only
+# hassio change is the Supervisor update entity, which D5 never calls). Runtime
+# Core must match an examined tag exactly; an unknown version is a no-write
+# HOLD, never an assumption that a newer or older API remains compatible.
 QUALIFIED_CORE_VERSIONS = frozenset({
     "2026.8.3", "2026.9.2", "2026.10.1", "2026.11.1", "2026.11.2",
-    "2026.11.3", "2026.12.2",
+    "2026.11.3", "2026.12.2", "2026.12.3",
 })
 
 

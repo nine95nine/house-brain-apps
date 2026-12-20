@@ -17,6 +17,13 @@ lease (and, if Home Assistant was already restarted, it is restarted once more o
 If the write lease is lost, it stops touching files and keeps the recovery intent for a fresh,
 authorized recovery. You get a result notification.
 
+## Spa restart hold (source v0.3.62)
+
+The Deployer never restarts Home Assistant while `binary_sensor.house_brain_restart_hold` is on (a spa session is
+running, or it is the weekend spa window). It checks before it changes anything and again right before the restart, and
+waits up to 90 minutes. If the hold is still on, nothing is changed, or the old files go back, and the result says
+"RESTART_HOLD_ACTIVE". Restarts that put old files back are never held. Without the sensor nothing is held.
+
 ## Weather add-on install (source v0.3.58)
 
 One closed job: replace the running copy of the weather add-on (`hb_weather_observer`) with a reviewed, merged

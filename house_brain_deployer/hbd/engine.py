@@ -56,6 +56,13 @@ class Stopping(Exception):
     """0.3.5 (P3): the App was asked to stop while waiting. The journal is left exactly as it is; the next
     start's recovery decides (it only rolls back or finishes the health check). Never a forward step."""
 
+# 0.3.62 (MB-HOME-22, owner "Build both" 2026-12-20): Home Assistant's own read-only template sensor from
+# /config/packages/spa_session_helpers.yaml. It is on while a managed spa session runs and in the weekend spa
+# window. A Core restart then makes the spa fail-safe send All Off (it ended the 2026-12-19 spa hour 25 minutes
+# early). Only an exact "on" holds a restart: missing, unknown or unavailable never blocks one.
+RESTART_HOLD_ENTITY = "binary_sensor.house_brain_restart_hold"
+RESTART_HOLD_REASONS = ("spa session running", "weekend spa window")
+
 NO_CHANGE_OUTCOMES = {DRY_RUN_OK, DRY_RUN_BLOCKED, ALREADY_APPLIED, REFUSED, REJECTED, TIMED_OUT, ABORTED}
 
 
@@ -64,6 +71,7 @@ class Timing:
     approval_timeout: float = 900.0
     restart_approval_timeout: float = 600.0
     precondition_wait: float = 900.0
+    restart_hold_max: float = 5400.0     # 0.3.62: longest wait for the spa restart hold (a weekend spa hour)
     running_timeout: float = 900.0
     poll: float = 10.0
     settle_scale: float = 1.0
@@ -400,6 +408,33 @@ class Engine:
                 return unmet
             self.sleep(self.s.timing.poll)
 
+    def wait_restart_hold(self, request_id: str) -> str | None:
+        """0.3.62: wait while the House Brain Restart Hold is on, up to ``restart_hold_max``.
+
+        Returns None when a restart may go ahead, else ``RESTART_HOLD_ACTIVE:<reason>``. Fail-open by design:
+        only the exact state "on" holds, so a missing package, a Core start (502) or an unavailable template can
+        never strand an install. The reason shown is one of two fixed phrases, never text from Home Assistant."""
+        deadline = time.monotonic() + self.s.timing.restart_hold_max
+        held = False
+        while True:
+            self._check_stop("RESTART_HOLD")
+            state = self.safe_state(RESTART_HOLD_ENTITY)
+            if not isinstance(state, dict) or state.get("state") != "on":
+                if held:
+                    self.j.audit(request_id, "RESTART_HOLD_CLEARED")
+                return None
+            attrs = state.get("attributes")
+            raw = attrs.get("reason") if isinstance(attrs, dict) else None
+            raw = raw.strip() if isinstance(raw, str) else None
+            reason = raw if raw in RESTART_HOLD_REASONS else "hold on"
+            if not held:
+                held = True
+                self.j.audit(request_id, "RESTART_HELD", reason=reason)
+            if time.monotonic() >= deadline:
+                self.j.audit(request_id, "RESTART_HOLD_GAVE_UP", reason=reason)
+                return f"RESTART_HOLD_ACTIVE:{reason}"
+            self.sleep(self.s.timing.poll)
+
     def capture_unchanged(self, m: Manifest) -> dict[str, str | None]:
         out: dict[str, str | None] = {}
         for entity in m.expect_unchanged:
@@ -619,6 +654,11 @@ class Engine:
         unmet = self.wait_preconditions(m)
         if unmet:
             return Result(ABORTED, ["preconditions not met: " + "; ".join(unmet)], facts)
+        if not m.tidy_operation:
+            # 0.3.62: nothing is written while a spa session (or the weekend spa window) holds restarts.
+            held = self.wait_restart_hold(m.request_id)
+            if held:
+                return Result(ABORTED, [held, "no changes made; try again after the spa session"], facts)
         baseline = self.strict_config_check(bool(m.http_operation))
         if baseline:
             return Result(ABORTED, ["baseline config not clean (no changes made)"] + baseline, facts)
@@ -716,6 +756,10 @@ class Engine:
         unmet = self.wait_preconditions(m)
         if unmet:
             return self._rollback_files(txn, ["preconditions not met before restart: " + "; ".join(unmet)])
+        held = self.wait_restart_hold(m.request_id)
+        if held:
+            # 0.3.62: a session started between the two taps. Never restart into it; old files go back.
+            return self._rollback_files(txn, ["restart held: " + held])
         if m.http_operation:
             try:
                 if http_cleanup.fingerprint(http_cleanup.stable_configuration(self.ha)) != m.stable_http_sha256:

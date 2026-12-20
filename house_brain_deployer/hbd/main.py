@@ -1632,7 +1632,8 @@ def _construct_service(opts, ha, api, packages, data_dir, timing, *, runtime=Non
         scale = float(os.environ.get("HBD_TEST_TIME_SCALE", "1"))
         timing = Timing(approval_timeout=timing.approval_timeout * scale,
                         restart_approval_timeout=timing.restart_approval_timeout * scale,
-                        precondition_wait=900 * scale, running_timeout=900 * scale,
+                        precondition_wait=900 * scale, restart_hold_max=5400 * scale,
+                        running_timeout=900 * scale,
                         poll=max(0.05, 10 * scale), settle_scale=scale)
     open_url = panel_url(ha_mod.INSTANCE)
     if open_url is None:
