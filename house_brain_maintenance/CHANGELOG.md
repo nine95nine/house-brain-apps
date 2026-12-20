@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.74
+
+**What changed:** a Home Assistant log error now keeps the same name in the Maintenance problem list when a Home
+Assistant update only moves the line of code that writes it. Before, the name included the line number, so the same
+error looked new after an update (the "state longer than 255 characters" error was `core.py:2568` before the December
+update and `core.py:2572` after it). Now the name is made from who wrote the error, which file, and what the message
+says, with changing values like numbers and sensor names left out. When you install this version, every error that is
+open now moves to its new name with its history, so nothing is announced twice.
+
+**Why it helps you:** an old error no longer shows up as "new since the update", keeps its AI review and its "came back
+3 times this week" count, and isn't reported to you a second time. The AIs reading the tracking issue see one problem
+instead of two.
+
+**Anything to watch:** nothing to set up and nothing to do. Names on the tracking issue change once, from
+`log:…:core.py:2572` to `log:…:core.py:m…` (ten letters and digits); the line number is still in the problem's details.
+The same error written from two lines now shows as one problem with the counts added up. One rare case can still
+rename an error: after a Home Assistant update, an error whose message is mostly free text (not one of the common
+Home Assistant messages it knows) and reads differently than before. Before this version, every error whose line moved
+was renamed.
+
 ## 0.9.73
 
 **What changed:** when the nightly history copy names sensors it couldn't explain (the "ENTITY_DROP" from 0.9.72),

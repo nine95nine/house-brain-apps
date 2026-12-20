@@ -773,6 +773,37 @@ has not answered for 6 hours while problems waited.
 - **When the AI reviewer is silent for days**, each morning summary says so ("AI reviewer silent for 3 days …"); with
   nothing else to report the line goes to the tracking issue only, not to your phone. Nothing installs by itself.
 
+## Log errors keep their key across Home Assistant updates — from 0.9.74
+
+A Home Assistant log error used to be keyed by where Home Assistant wrote it: `log:<logger>:<file>:<line>`. A Core
+update that only moved that line made the same error look new (the 255-character state error was `core.py:2568` in
+2026.11.3 and `core.py:2572` in 2026.12.2): it lost its review, its "came back 3 times" count and its "reported this
+week" mark. Now the key is `log:<logger>:<file>:m<h>`, for example `log:homeassistant.core:core.py:mbf706d81b1`:
+
+- **`<h>`** is ten characters from the logger, the file and the error's message *pattern*: the message with numbers,
+  entity ids, addresses, quoted values, times and ids masked, plus the exception's name. The same error with other
+  values is one problem; two different errors from one line stay two. A few Core messages whose first value is free
+  text (the 255-character state error, "Error fetching … data", "Error doing job", "Error executing script") match by
+  their exact wording from the Home Assistant source.
+- **The same error from two lines is one problem**, its count the sum ("seen 10x"), and the problem's facts name each
+  line (`sources`). The error-rate warning (`hk:log_flood:…`) uses the same key, the counts of its lines added up.
+- **A small memory** (`/data/log_keys.json`, at most 400 lines kept, 60 days; a cache that rebuilds itself if lost)
+  remembers which key each `file:line` got and which messages it showed. It keeps the key when Home Assistant rotates
+  the five messages it keeps per line, and after a Home Assistant restart on the same version, whatever the message
+  says (as before). After a Core update a line is matched again only by its message, never by its number (that line
+  may now hold another error). A custom integration's update does not change the Core version, so a line it reuses
+  keeps its key, as before.
+- **Moving to the new keys:** at the first check after the update, every error open under its old `file:line` key
+  moves to its new key with its first-seen time, alerted mark, "reported this week", fingerprint, AI and rule reviews,
+  the review queue, the free reviewer's draft, its Messages entry and any "Known, leave it" mark. Nothing is said
+  again. An error that comes back later under an old key that has not moved yet moves the same way. The audit file
+  says `LOG_KEYS_MIGRATED`.
+- **"After an update" is fairer:** a log error that already had an episode in the week before an update is no longer
+  counted against that update's report.
+
+Reading the tracking issue: a key named before 0.9.74 (`…:core.py:2572`) and its new one (`…:core.py:m…`) are the same
+error; the line number is still in the problem's facts (`source`).
+
 ## Problems are followed until they are fixed — from 0.9.6
 
 Live 2026-10-13: six "The unit of sensor.… has changed" repairs sat for two days, because the morning summary named

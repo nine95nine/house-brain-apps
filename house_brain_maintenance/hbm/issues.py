@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 
 import time
 
-from . import devicekeys as DK, net, reauth as RA
+from . import devicekeys as DK, logkeys as LK, net, reauth as RA
 
 CRITICAL = "critical"
 WARNING = "warning"
@@ -677,8 +677,16 @@ def reauth_critical(domain: str) -> bool:
 
 
 def from_log(rows: list[dict]) -> list[Finding]:
-    out = []
+    """One problem per log error. 0.9.74 (MB-FABRIC-28): keyed by logger, file and message template
+    (``hbm/logkeys.py``), not by line; rows that share a key (the same error logged from two lines) are one problem
+    whose count is their sum and whose facts name every source line."""
+    groups: dict[str, list[dict]] = {}
     for row in rows:
+        if isinstance(row, dict):
+            groups.setdefault(LK.key_for_row(row), []).append(row)
+    out = []
+    for key, same in groups.items():
+        row = same[0]
         name = row.get("name") or ""
         parts = name.split(".")
         who = parts[2] if len(parts) > 2 and parts[:2] == ["homeassistant", "components"] else \
@@ -686,11 +694,17 @@ def from_log(rows: list[dict]) -> list[Finding]:
         detail = [row.get("message", "")]
         if row.get("exception"):
             detail.append(row["exception"])
-        facts = {"logger": name, "source": row.get("source"), "count": row.get("count")}
+        counts = [r.get("count") if isinstance(r.get("count"), int) and not isinstance(r.get("count"), bool) else 1
+                  for r in same]
+        count = sum(counts)
+        sources = [str(r.get("source")) for r in same]
+        facts = {"logger": name, "source": row.get("source"), "count": count}
+        if len(same) > 1:
+            facts["sources"] = sources[:10]
         if RA.is_auth_text(" ".join(str(d) for d in detail)):
             facts["auth"] = True                                                  # 0.9.49: joins its entry's re-login
-        out.append(Finding(f"log:{name}:{row.get('source')}", "log", WARNING,
-                           f"Error from {humanize(who)} (seen {row.get('count', 1)}x)",
+        out.append(Finding(key, "log", WARNING,
+                           f"Error from {humanize(who)} (seen {count}x)",
                            detail=tuple(detail),
                            steps=("If it keeps happening, I'll review the details and suggest a fix.",),
                            link=LOGS_LINK, announce_clear=False, facts=facts))

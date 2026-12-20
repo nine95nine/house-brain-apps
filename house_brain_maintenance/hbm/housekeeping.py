@@ -30,7 +30,7 @@ from __future__ import annotations
 import re
 import time
 
-from . import issues as I
+from . import issues as I, logkeys as LK
 
 DOC = "housekeeping"
 UNUSED_DAYS = 90
@@ -119,19 +119,25 @@ def dead_references(related: dict[str, list[str]], known: set[str], names: dict[
 
 
 def log_trend(doc: dict, rows: list[dict], now: float) -> list[I.Finding]:
-    """Per error (logger + source): count growth since the first sample this run of Core; a restart resets it."""
+    """Per error: count growth since the first sample this run of Core; a restart resets it. 0.9.74 (MB-FABRIC-28):
+    per stable log key (logger, file, message template; ``hbm/logkeys.py``) instead of logger + source line, the rows
+    of one key summed, so a Core update that moves the line keeps the flood problem's key."""
     seen = doc.setdefault("log", {})
-    current = set()
+    totals: dict[str, int] = {}
+    names: dict[str, str] = {}
     for r in rows:
-        key = f"{r.get('name')}:{r.get('source')}"[:200]
         count = r.get("count")
-        if not isinstance(count, int) or count < 0:
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             continue
-        current.add(key)
+        key = LK.key_for_row(r)[len(LK.KEY_PREFIX):][:200]
+        totals[key] = totals.get(key, 0) + count
+        names.setdefault(key, str(r.get("name"))[:120])
+    current = set(totals)
+    for key, count in totals.items():
         rec = seen.get(key)
         if rec is None or count < rec["last_count"]:      # new, or Core restarted / log cleared
             seen[key] = {"first_at": now, "first_count": count, "last_at": now, "last_count": count,
-                         "name": str(r.get("name"))[:120]}
+                         "name": names[key]}
         else:
             rec.update(last_at=now, last_count=count)
     for key in list(seen):
@@ -142,7 +148,7 @@ def log_trend(doc: dict, rows: list[dict], now: float) -> list[I.Finding]:
         if rate < FLOOD_PER_DAY:
             break
         name = seen[key]["name"]
-        out.append(I.Finding(f"hk:log_flood:{key}", "housekeeping", I.WARNING,
+        out.append(I.Finding(f"{LK.FLOOD_PREFIX}{key}", "housekeeping", I.WARNING,
                              f"An error from {I.humanize(name.split('.')[-1])} repeats about {rate:,.0f} times a day"[:160],
                              steps=("A flood of the same error fills the log and wears the disk.",
                                     "Fix its cause (see the log), or update or reconfigure that integration."),

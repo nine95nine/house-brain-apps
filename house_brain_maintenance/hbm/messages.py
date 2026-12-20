@@ -159,6 +159,16 @@ class Messages:
                 self._save(doc)
                 return
 
+    def rekey(self, aliases: dict) -> int:
+        """0.9.74 MB-FABRIC-28: a log error's old line key -> its stable key, on kept messages and "Known, leave it"
+        marks, so its open message is updated (not kept twice) and resolved later. Returns how many changed."""
+        from . import logkeys as LK
+        doc = self._doc()
+        n = LK.migrate_messages(doc, aliases)
+        if n:
+            self._save(doc)
+        return n
+
     def resolve(self, key: str) -> list[dict]:
         """The problem ``key`` cleared: its open message is marked resolved (no new push)."""
         doc, now, out = self._doc(), self.clock(), []

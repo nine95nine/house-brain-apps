@@ -128,7 +128,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from . import net
+from . import logkeys as LK, net
 from .manifest import RE_TIME_OF_DAY, STAGE_APPS
 
 STATUS_ENTITY = "sensor.house_brain_maintenance_status"
@@ -2224,9 +2224,17 @@ class HomeAssistant:
                 src = row.get("source")
                 source = f"{s(src[0], 120)}:{s(src[1], 8)}" if isinstance(src, list) and len(src) == 2 else ""
                 exc = row.get("exception")
-                out_log.append({"name": s(row.get("name"), 120), "level": row["level"], "message": s(first, 400),
+                # 0.9.74 MB-FABRIC-28: the line-free file and each kept message's template id, from the full row, for
+                # the stable problem key (hbm/logkeys.py); the key itself is chosen by the watch with its memory
+                name = s(row.get("name"), 120)
+                file = LK.source_file(src[0] if isinstance(src, list) and len(src) == 2 else "")
+                msgs = [m for m in (msg if isinstance(msg, list) else [msg]) if isinstance(m, str)][:LK.MAX_MESSAGES]
+                tids = [LK.template_id(m, str(exc) if exc else "", file, name) for m in msgs]
+                out_log.append({"name": name, "level": row["level"], "message": s(first, 400),
                                 "source": source, "count": row.get("count") if isinstance(row.get("count"), int) else 1,
-                                "exception": "\n".join(str(exc).strip().splitlines()[-3:])[:600] if exc else ""})
+                                "exception": "\n".join(str(exc).strip().splitlines()[-3:])[:600] if exc else "",
+                                "file": file[:200],
+                                **({"tids": tids} if tids else {})})
         reauth = sorted({str(f["context"]["entry_id"]) for f in (flows if isinstance(flows, list) else [])[:200]
                          if isinstance(f, dict) and isinstance(f.get("context"), dict)
                          and f["context"].get("source") == "reauth"

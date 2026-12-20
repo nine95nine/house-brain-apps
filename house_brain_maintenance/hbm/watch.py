@@ -30,6 +30,7 @@ from . import backupcheck as B, housekeeping as K, pihealth as P, approval, issu
 from . import digest as DG
 from . import autofix as AF
 from . import devicekeys as DK
+from . import logkeys as LK                             # 0.9.74: stable log error keys
 from . import retired as RT
 from . import reauth as RA
 from . import problems as PR
@@ -281,6 +282,12 @@ class Watcher:
                     heard = None
             findings += I.from_entries(core["entries"], first_seen, now, self.ha.power_cycle_entity, heard,
                                        frozenset(core.get("reauth") or ()))
+            # 0.9.74 MB-FABRIC-28: stable keys (logger, file, message template) before the rows become problems;
+            # the old line keys of the rows read now are moved to them in check()
+            lk = getattr(self, "_log_keys", None)
+            if lk is None:
+                lk = self._log_keys = LK.LogKeys(self.j.load_doc(LK.DOC, {}))
+            self.log_aliases = lk.resolve(core["log"], self._core_version(), now)
             findings += I.from_log(core["log"])
             self.log_now = core["log"]                                     # 0.8.7: the error-rate trend
         except Exception:  # noqa: BLE001 - Core may be restarting; try again next check
@@ -301,6 +308,48 @@ class Watcher:
         except Exception:  # noqa: BLE001 - older Core without backup/info, or Core restarting
             failed.append("offsite")
         return findings, failed
+
+    def _core_version(self) -> str | None:
+        """0.9.74: the running Core version, for the log key memory (unknown -> None: match by message only)."""
+        try:
+            return self.ha.core_version()
+        except Exception:  # noqa: BLE001 - never fatal: the keys then match by message template only
+            return None
+
+    def _migrate_log_keys(self, st: dict) -> int:
+        """0.9.74 MB-FABRIC-28: move what is stored under a log error's old ``file:line`` key (and its error-rate
+        trend key) to its stable key, for every row read this check: open record (first seen, polls, alerted),
+        "reported this week", fingerprints and marks in this doc every check (cheap, in memory); recurrence
+        episodes, reviews, the review queue, the free lane's drafts and the Messages list only for an old key this
+        memory had not seen before (the first check after the upgrade, or an old error that comes back), so those
+        files are not reread every check. Nothing is announced again. Returns how many open records moved."""
+        aliases = {old: new for old, new in (self.log_aliases or {}).items() if old != new}
+        if not aliases:
+            return 0
+        moved = LK.migrate_watch_state(st, aliases)
+        fresh_old = set(self._log_keys.new_legacy)
+        first = {old: new for old, new in aliases.items()
+                 if old in fresh_old or (old.startswith(LK.FLOOD_PREFIX) and "log:" + old[len(LK.FLOOD_PREFIX):] in fresh_old)}
+        others = 0
+        if first:
+            for doc_name, fn in ((RU.RECUR_DOC, LK.migrate_recur), (PR.DOC, LK.migrate_reviews),
+                                 (PR.WATCH_DOC, LK.migrate_queue), (LK.FREE_DOC, LK.migrate_free)):
+                doc = self.j.load_doc(doc_name, {})
+                if isinstance(doc, dict):
+                    n = fn(doc, first)
+                    if n:
+                        self.j.save_doc(doc_name, doc)
+                        others += n
+            store = getattr(self.messenger, "store", None)
+            if store is not None:
+                others += store.rekey(first)             # keeps the page's cached view in step
+            elif isinstance(msgs := self.j.load_doc(LK.MESSAGES_DOC, {}), dict) and (n := LK.migrate_messages(msgs, first)):
+                self.j.save_doc(LK.MESSAGES_DOC, msgs)
+                others += n
+        if moved or others:
+            self.j.audit("log", "LOG_KEYS_MIGRATED", open=moved, other=others,
+                         examples=[f"{o[:80]} -> {n[:80]}" for o, n in list(aliases.items())[:3]])
+        return moved
 
     def _device_findings(self, st: dict, now: float, failed: list[str]) -> list[I.Finding]:
         """Low batteries / offline devices: a fresh sweep at most every DEVICE_SWEEP_SECONDS, else the last one."""
@@ -409,7 +458,13 @@ class Watcher:
         if renamed:
             self.j.audit("keys", "DEVICE_KEYS_MIGRATED", items=renamed, kinds=list(DK.LONG_KINDS))
             first_seen = {k: v["first"] for k, v in st["open"].items()}
+        self._log_keys = LK.LogKeys(self.j.load_doc(LK.DOC, {}))  # 0.9.74 MB-FABRIC-28: one log key table a check
+        self.log_aliases = {}
         findings, failed = self.collect(first_seen, now)
+        if self._migrate_log_keys(st):                          # 0.9.74: old line keys moved with their state
+            first_seen = {k: v["first"] for k, v in st["open"].items()}
+        if self._log_keys.changed:
+            self.j.save_doc(LK.DOC, self._log_keys.doc)
         findings += self._device_findings(st, now, failed)
         if self._keys.changed:
             self.j.save_doc(DK.DOC, self._keys.doc)
@@ -484,7 +539,10 @@ class Watcher:
                     RA.note_episode(reauth_doc, str(f.facts.get("domain") or ""), float(rec["first"]), now)
                 if installs is None:
                     installs = (self.j.load_doc(PR.INSTALLS_DOC, {}) or {}).get("installs") or []
-                tag = PR.after_update(installs, f.key, f.facts, float(rec["first"]))
+                # 0.9.74 MB-FABRIC-28: a log error that already had an episode before the install is not "after" it
+                earlier = [t for t in recur["episodes"].get(f.key, []) if t < float(rec["first"]) - 1.0] \
+                    if f.key.startswith(LK.KEY_PREFIX) else []
+                tag = PR.after_update(installs, f.key, f.facts, float(rec["first"]), earlier)
                 if tag:
                     rec["after_update"] = tag
                     if self.after_report is not None:        # 0.9.26: counts against that update's report
