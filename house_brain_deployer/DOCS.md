@@ -128,6 +128,13 @@ From 0.3.36 each Sense device is one short line: its type, any flag that is not 
 dates (`c=`, `f=`), merges, combined devices by name, and Sense's top 3 name hints. All 70-odd devices fit in
 one lookup.
 
+From 0.3.63 a lookup can also **list the package files** (`package_hashes: true`): for each `.yaml` file at the top
+of `/config/packages` its size and fingerprint (SHA-256), plus the names of any link, folder or other file, and how
+many backups and hidden files there are (code `PKG1`). It is read-only and named in the approval message: no file
+content leaves the house, a link is never followed and a folder is never entered. If every fingerprint does not fit,
+the list uses the first 16 digits of each; if even that does not fit it says the list is incomplete. An AI compares
+the list with the repository record (`tools/package_hand_edit_sweep.py`) to find files changed by hand on the house.
+
 ## Dashboards: scan and rename (0.3.43)
 
 - **Scan** (`house_brain_dashboard_scan_request.v1`): read-only. After your Approve, it lists your dashboards and

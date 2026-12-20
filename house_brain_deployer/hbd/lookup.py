@@ -65,13 +65,23 @@ any statistics window can start at a fixed UTC time (``statistics_start``,
 is a 5-minute window that starts before the 40-day short-term retention; nothing is
 read then. Same ``STS1`` rows and budget rules. Without the new fields, 0.3.38
 behaviour is unchanged byte for byte.
+
+0.3.63 (MB-FABRIC-29, owner "All 5" 2026-12-20, pick 3; design
+``docs/validation/DEPLOYER_0_3_63_PACKAGE_HASH_SWEEP_DESIGN_REVIEW_2026-12-20.md``): an optional
+``package_hashes: true`` part lists the top level of ``/config/packages`` after Approve only: for each loaded-shape
+file (``.yaml``/``.yml``) its SHA-256 and size, for links, folders and other files their names, and counts for
+backups and hidden files. Nothing is followed, entered, written or changed; file contents never leave the house.
+Compared offline by ``tools/package_hand_edit_sweep.py`` against the package inventory, so a file edited by hand on
+the house shows up before an install's hash pin refuses it. Without the field, 0.3.41 behaviour is unchanged.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
+import stat
 import time
 from dataclasses import dataclass, field
 
@@ -123,6 +133,14 @@ MAX_TAG_KEYS_CHARS = 1000
 CONFIG_ENTRIES = os.path.join(".storage", "core.config_entries")
 LOOKUP_OK = "LOOKUP_OK"
 LOOKUP_FAILED = "LOOKUP_FAILED"
+# 0.3.63: read-only package census (``PKG1``). Names follow the inventory census rule
+# (``tools/build_home_assistant_package_inventory.py`` ``CENSUS_NAME_RE``); a name outside it is shown escaped, never raw.
+MAX_PACKAGE_ENTRIES = 1000
+MAX_PACKAGE_HASH_BYTES = 16 * 1024 * 1024
+MAX_PACKAGE_TOTAL_BYTES = 64 * 1024 * 1024   # whole census: past this, files are listed as TOTAL_CAP, not read
+PACKAGE_PREFIX_CHARS = 16
+RE_PACKAGE_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._ -]{0,254}$")
+PKG_MORE = "[{n} more lines not shown (output bound); the census is INCOMPLETE]"
 
 # Secret-shaped strings are scrubbed from lookup output before it leaves the house.
 _SECRET_PATTERNS = (
@@ -153,6 +171,7 @@ class LookupRequest:
     statistics_types: tuple[str, ...] = field(default_factory=tuple)
     statistics_hours: int = 0
     statistics_start: str = ""
+    package_hashes: bool = False
 
 
 def is_lookup(raw_bytes: bytes) -> bool:
@@ -193,7 +212,8 @@ def parse_lookup(raw_bytes: bytes) -> LookupRequest:
     required = {"schema", "request_id", "title", "requested_by", "tracking_issue", "template"}
     unknown = set(data) - required - {"note", "zwave_config_entity", "sense_device_tags", "history_entities",
                                       "history_days", "statistics_entities", "statistics_period", "statistics_days",
-                                      "statistics_types", "statistics_hours", "statistics_start"}
+                                      "statistics_types", "statistics_hours", "statistics_start",
+                                      "package_hashes"}
     if required - set(data):
         raise ManifestError("MISSING_KEY", sorted(required - set(data))[0])
     if unknown:
@@ -260,9 +280,12 @@ def parse_lookup(raw_bytes: bytes) -> LookupRequest:
             or not all(isinstance(t, str) and t in STATISTICS_TYPES for t in stypes)
             or (stats and not stypes) or (not stats and stypes)):
         raise ManifestError("PATTERN", "statistics_types")
+    pkg = data.get("package_hashes", False)
+    if not isinstance(pkg, bool):
+        raise ManifestError("TYPE", "package_hashes")
     return LookupRequest(rid, sanitize_text(title, 80), data["requested_by"], issue, template,
                          sanitize_text(note, 300), hashlib.sha256(raw_bytes).hexdigest(), zwave,
-                         sense, tuple(hist), days, tuple(stats), period, sdays, tuple(stypes), shours, sstart)
+                         sense, tuple(hist), days, tuple(stats), period, sdays, tuple(stypes), shours, sstart, pkg)
 
 
 def scrub(output: str) -> str:
@@ -745,6 +768,141 @@ def read_statistics(ha, entities: tuple[str, ...], days: int, period: str, types
     return "\n".join([head, *lines])
 
 
+# ---------------------------------------------------------------------------------------------
+# 0.3.63: read-only package census (MB-FABRIC-29)
+
+
+def package_kind(name: str) -> str:
+    """The inventory's census rule (``classify_census_name``): ``active_yaml``, ``retained_backup`` or ``other_file``."""
+    lower = name.casefold()
+    if lower.endswith((".yaml", ".yml")):
+        return "active_yaml"
+    if lower.endswith((".bak", ".disabled", ".backup")) or ".bak." in lower or ".disabled." in lower:
+        return "retained_backup"
+    return "other_file"
+
+
+def _hash_regular(path: str) -> tuple[str, int]:
+    """``(sha256, size)`` of one regular file, opened without following a link; a code instead of a hash on refusal.
+
+    The descriptor is checked with ``fstat`` after ``open`` (a file swapped for a link or a folder in between is
+    refused, never followed). Files over ``MAX_PACKAGE_HASH_BYTES`` are sized, not read.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError as err:
+        return ("LINK" if err.errno == errno.ELOOP else "UNREADABLE"), -1
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "NOT_REGULAR", -1
+        if st.st_size > MAX_PACKAGE_HASH_BYTES:
+            return "TOO_LARGE", st.st_size
+        digest, size = hashlib.sha256(), 0
+        while True:
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_PACKAGE_HASH_BYTES:
+                return "TOO_LARGE", size
+            digest.update(chunk)
+        return digest.hexdigest(), size
+    except OSError:
+        return "UNREADABLE", -1
+    finally:
+        os.close(fd)
+
+
+def package_census_rows(root: str) -> tuple[dict, list[tuple]]:
+    """Read-only walk of the top level of ``root``: ``(counts, rows)``; each row is
+    ``(order, letter, sha_or_code, size, shown_name)``. Never follows a link, never enters a folder."""
+    if os.path.islink(root) or not os.path.isdir(root):
+        raise ValueError("PACKAGES_ROOT")
+    counts = dict.fromkeys(("entries", "active", "backups", "other", "hidden", "dirs", "links", "special", "unsafe",
+                            "unreadable"), 0)
+    rows: list[tuple] = []
+    total = 0
+    with os.scandir(root) as listing:
+        entries = []
+        for entry in listing:
+            entries.append(entry)
+            if len(entries) > MAX_PACKAGE_ENTRIES:
+                raise ValueError("PACKAGES_TOO_MANY_ENTRIES")
+    for entry in sorted(entries, key=lambda e: e.name):
+        name = entry.name
+        counts["entries"] += 1
+        if name.startswith("."):
+            counts["hidden"] += 1          # Home Assistant never loads a hidden name (Deployer stage files too)
+            continue
+        if not RE_PACKAGE_NAME.fullmatch(name):
+            counts["unsafe"] += 1
+            rows.append((3, "U", "-", -1, _plain(name, 80) or "(unprintable)"))
+            continue
+        try:
+            if entry.is_symlink():
+                counts["links"] += 1
+                rows.append((2, "L", "-", -1, name))
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                counts["dirs"] += 1
+                rows.append((2, "D", "-", -1, name))
+                continue
+            regular = entry.is_file(follow_symlinks=False)
+        except OSError:
+            counts["unreadable"] += 1
+            rows.append((2, "E", "UNREADABLE", -1, name))
+            continue
+        if not regular:
+            counts["special"] += 1
+            rows.append((2, "S", "-", -1, name))
+            continue
+        kind = package_kind(name)
+        if kind == "retained_backup":
+            counts["backups"] += 1         # inert to Home Assistant: counted, not hashed
+            continue
+        counts["active" if kind == "active_yaml" else "other"] += 1
+        if total >= MAX_PACKAGE_TOTAL_BYTES:
+            counts["unreadable"] += 1
+            rows.append((2, "E", "TOTAL_CAP", -1, name))
+            continue
+        sha, size = _hash_regular(os.path.join(root, name))
+        total += max(size, 0)
+        if len(sha) != 64:
+            counts["unreadable"] += 1
+            rows.append((2, "E", sha, size, name))
+            continue
+        rows.append((0 if kind == "active_yaml" else 1, "A" if kind == "active_yaml" else "O", sha, size, name))
+    rows.sort(key=lambda r: (r[0], r[4]))
+    return counts, rows
+
+
+def read_package_hashes(root: str, budget: int = MAX_OUTPUT_CHARS) -> str:
+    """``PKG1`` block, whole within ``budget``: full SHA-256 when every row fits, else the first
+    ``PACKAGE_PREFIX_CHARS`` hex digits for all rows; if even that does not fit, whole rows and the INCOMPLETE line.
+    The block always ends with ``END``."""
+    counts, rows = package_census_rows(root)
+    head = ("Package files in /config/packages (read-only: top-level names, sizes and SHA-256 fingerprints only; "
+            "nothing is opened for display, followed, entered or changed):")
+
+    def render(width: int) -> list[str]:
+        out = []
+        for _, letter, sha, size, name in rows:
+            shown = sha[:width] if len(sha) == 64 else sha
+            out.append(f"{letter} {shown} {size if size >= 0 else '-'} {name}")
+        return out
+
+    def pkg1(mode: str) -> str:
+        return "PKG1 hash=" + mode + " " + " ".join(f"{k}={v}" for k, v in counts.items())
+
+    full = [head, pkg1("full"), *render(64), "END"]
+    if len("\n".join(full)) <= budget:
+        return "\n".join(full)
+    mode = f"prefix{PACKAGE_PREFIX_CHARS}"
+    lines = fit_lines(head + "\n" + pkg1(mode), render(PACKAGE_PREFIX_CHARS), budget - len("\nEND"), PKG_MORE)
+    return "\n".join([*lines, "END"])
+
+
 def run_lookup(engine, lr: LookupRequest):
     """Ask the owner, then render read-only. Returns an engine Result."""
     from .engine import REJECTED, TIMED_OUT, Result
@@ -770,6 +928,9 @@ def run_lookup(engine, lr: LookupRequest):
                     f"{len(lr.statistics_entities)} entities: " + ", ".join(lr.statistics_entities[:6])
                     + (" ..." if len(lr.statistics_entities) > 6 else "")
                     + (f" (window from {lr.statistics_start})" if lr.statistics_start else ""))
+    if lr.package_hashes:
+        message += ("\nAlso lists the files in /config/packages with their size and fingerprint (SHA-256), read-only: "
+                    "nothing is opened for display, changed or restarted, and no file content leaves the house.")
     outcome = engine._ask(lr.request_id, "LOOKUP", "House Brain Deployer: approve lookup?", message,
                           engine.s.timing.approval_timeout)
     if outcome != approval.APPROVE:
@@ -778,7 +939,8 @@ def run_lookup(engine, lr: LookupRequest):
         rendered = engine.ha.render_template(lr.template)
     except Exception as err:  # noqa: BLE001 - template errors are reported, never retried
         return Result(LOOKUP_FAILED, [f"template error: {scrub(str(err))[:300]}"])
-    parts = sum(map(bool, (lr.zwave_config_entity, lr.history_entities, lr.statistics_entities, lr.sense_device_tags)))
+    parts = sum(map(bool, (lr.zwave_config_entity, lr.history_entities, lr.statistics_entities, lr.sense_device_tags,
+                           lr.package_hashes)))
     if parts and len(rendered) > TEMPLATE_CHARS_WITH_PARTS:   # 0.3.35: leave the parts their room
         cut = rendered.rfind("\n", 0, TEMPLATE_CHARS_WITH_PARTS - 100)
         rendered = (rendered[:cut if cut > 0 else TEMPLATE_CHARS_WITH_PARTS - 100]
@@ -817,5 +979,14 @@ def run_lookup(engine, lr: LookupRequest):
             return Result(LOOKUP_FAILED, [f"sense read error: {err}"], {"lookup_output": scrub(rendered)})
         except Exception as err:  # noqa: BLE001 - never echoes the exception text (it could hold a token)
             return Result(LOOKUP_FAILED, [f"sense read error: SENSE_READ_FAILED {type(err).__name__}"],
+                          {"lookup_output": scrub(rendered)})
+    if lr.package_hashes:
+        try:
+            rendered += "\n\n" + read_package_hashes(engine.pk.root, budget=budget())
+        except ValueError as err:
+            code = str(err) if str(err) in ("PACKAGES_ROOT", "PACKAGES_TOO_MANY_ENTRIES") else "PACKAGES_READ_FAILED"
+            return Result(LOOKUP_FAILED, [f"package census error: {code}"], {"lookup_output": scrub(rendered)})
+        except Exception as err:  # noqa: BLE001 - reported once by class only, never retried
+            return Result(LOOKUP_FAILED, [f"package census error: PACKAGES_READ_FAILED {type(err).__name__}"],
                           {"lookup_output": scrub(rendered)})
     return Result(LOOKUP_OK, [], {"lookup_output": scrub(rendered)})

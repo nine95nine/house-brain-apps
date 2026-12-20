@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.3.63 — 2026-12-20: find package files that were changed by hand
+
+**What changed.** The Deployer can now make a read-only list of the package files on your house: each file's name,
+size and fingerprint (a SHA-256 number that changes if even one letter of the file changes). An AI compares that
+list with the repository and tells you which files no longer match what was installed.
+
+**Why it helps you.** On December 20 an install stopped because one file had been edited by hand on the house, and
+nothing had noticed it before. With this list, a file changed by hand shows up within the week, before an install
+trips over it.
+
+**Anything to watch.**
+- Nothing is read until you tap Approve. The approval message says it lists the package files.
+- It only reads. It changes no file, restarts nothing and sends no file content anywhere: only names, sizes and
+  fingerprints go to the private GitHub issue the Deployer already posts its results to.
+- It does not follow links or look inside folders; it lists them by name so the AI can say what it could not check.
+
+<details><summary>Technical details</summary>
+
+Not merged, published, installed or live qualified merely because this changelog is present. Design review (R3):
+`docs/validation/DEPLOYER_0_3_63_PACKAGE_HASH_SWEEP_DESIGN_REVIEW_2026-12-20.md`. Owner reply 2026-12-20 04:20Z
+"All 5" (front desk backlog round, pick 3, MB-FABRIC-29).
+- `house_brain_lookup_request.v1` gains one optional boolean, `package_hashes`. Without it, lookup behaviour is
+  unchanged byte for byte. Built on 0.3.62; no D5 or restart-hold code touched.
+- `PKG1` block: one row per top-level entry of the packages root, sorted; `A <sha256> <size> <name>` for
+  `.yaml`/`.yml`, `O` for other regular files, `L`/`D`/`S` names only for links, folders and special files, `E <code>`
+  when a file is not fingerprinted (`TOO_LARGE` over 16 MiB, `TOTAL_CAP` past 64 MiB for the whole list, `LINK`,
+  `NOT_REGULAR`, `UNREADABLE`), `U` for a name outside the inventory's name rule (shown escaped). Backups and hidden
+  names are counted only. At most 1,000 entries.
+- Each file is opened with `O_NOFOLLOW` and checked with `fstat` as a regular file; nothing is written, no new
+  AppArmor rule, no new Home Assistant call.
+- Output bound: full hashes when the whole list fits; otherwise 16-digit prefixes for every row; otherwise whole rows
+  and a line saying the census is INCOMPLETE. Always ends with `END`.
+- Offline compare: `tools/package_hand_edit_sweep.py` (accepts only the Deployer App's own comment on #561).
+- Version order: numbered 0.3.63 and built on 0.3.62 (spa restart hold, which carries the 0.3.60 Core 2026.12.3
+  fence); first drafted as 0.3.61, never published. Rollback-safe to 0.3.62: an older Deployer refuses the new key
+  as `UNKNOWN_KEY`, reading nothing.
+
+</details>
+
 ## 0.3.62 — 2026-12-20: installs never restart Home Assistant during a spa session
 
 **What changed.** Before it changes anything, and again right before it restarts Home Assistant, the Deployer now looks
