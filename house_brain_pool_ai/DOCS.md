@@ -1,6 +1,6 @@
 # House Brain Pool AI
 
-Version 0.1.2 (shadow; 0.1.1 adds `GET /answer`, A4; 0.1.2 ignores a test logged with FC 0 and CYA 0, see below). Boot is manual. Only `SHADOW` mode exists. Design:
+Version 0.1.3 (shadow; 0.1.1 adds `GET /answer`, A4; 0.1.2 ignores a test logged with FC 0 and CYA 0; 0.1.3 keeps a real test when a reset press follows it within 30 minutes, see below). Boot is manual. Only `SHADOW` mode exists. Design:
 `docs/house-brain/POOL_AI_DESIGN_R1.md` (owner approval 2026-11-08 with decisions D1–D3).
 
 ## In plain words
@@ -31,6 +31,8 @@ help most (D1). It never reminds you or counts missed days.
   - the **demand** (ppm the pool uses per day).
 
   **A test with FC 0 and CYA 0 is "no test taken" (0.1.2).** After a Home Assistant restart the test boxes can fall back to their lowest value (FC 0, CYA 0, pH 6.5). If **Log Pool Water Test** is pressed while they read FC 0 and CYA 0, Pool AI does not learn from it: the tests before and after it pair as usual, and the page counts it under "Tests not used: zero test reset". An older stored row like it is ignored the same way and stays in the store. While the boxes read FC 0 and CYA 0 the page says "Test boxes look reset (FC 0, CYA 0): enter your next test." That is a page line only: no alert, and Pool AI's health does not change. FC 0 with a real CYA is still a real test. Design and owner pick: `docs/validation/POOL_AI_ZERO_TEST_DESIGN_REVIEW_2026-11-29.md` ("Ignore 0 / 0", 2026-11-29).
+
+  **A reset press never replaces a real test (0.1.3).** Presses less than 30 minutes after the previous press are one test, and the later entry wins (a corrected entry). From 0.1.3 a press on reset boxes (FC 0, CYA 0) inside such a test no longer replaces a real entry made before it: the real test is kept and the reset press is counted under "Tests not used: zero test reset". If a real entry follows within the same 30 minutes it is the correction, as before, and nothing is counted. Which presses form one test is unchanged. This does not change Pool AI's health. Design and owner pick: `docs/validation/POOL_AI_ZERO_TEST_MERGE_ORDER_DESIGN_REVIEW_2026-11-29.md` ("Fix in next update", 2026-11-29); build review `docs/validation/POOL_AI_0_1_3_LOST_TEST_DESIGN_REVIEW_2026-12-20.md`.
 
   It starts from nothing: never from the old CELL-5 production figure, which stays quarantined. Until it has **8 usable pairs** it says **"learning (n of 8 tests)"**. If your pump schedule is the same every day, the two numbers can't be told apart yet; it then shows only the net change per day, and says why.
 - **Forecast and score.** It forecasts the FC of your next test, using only the tests before it. When you log the test, the forecast is scored. The forecast is never advice.

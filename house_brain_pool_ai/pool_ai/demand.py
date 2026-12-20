@@ -21,6 +21,10 @@ Shadow only: a forecast is never advice in 0.1.
 and CYA 0 together is the test boxes reset to their minimum by a Home Assistant restart, not a test. It is
 dropped before pairing as "no test taken" and counted as ZERO_TEST_RESET; a stored row like it is ignored
 on read and kept in the store.
+
+0.1.3 (design POOL_AI_ZERO_TEST_MERGE_ORDER_DESIGN_REVIEW_2026-11-29 §7, owner pick "Fix in next update"): a 0 / 0
+press within 30 minutes after a real test no longer replaces it. The real test is kept and the press is counted
+(as ZERO_TEST_RESET), unless a later real press in the same test corrects it.
 """
 from bisect import bisect_left, bisect_right
 import math
@@ -81,18 +85,37 @@ def held(points, at):
 
 def tests(logged, fc, cya, ph, dropped=None):
     """The logged water tests: each distinct log-button time (its state IS the test time), with the FC, CYA
-    and pH the inputs held at that moment, as the Advisor's logbook entry pairs them. Presses within 30
-    minutes are one test (the later wins: a corrected entry). Then a 0 / 0 test is dropped as "no test
-    taken" and added to `dropped` (0.1.2)."""
+    and pH the inputs held at that moment, as the Advisor's logbook entry pairs them. Presses less than 30
+    minutes after the previous press are one test (the later wins: a corrected entry). Then a 0 / 0 test is
+    dropped as "no test taken" and added to `dropped` (0.1.2).
+
+    0.1.3 (POOL_AI_ZERO_TEST_MERGE_ORDER_DESIGN_REVIEW_2026-11-29 §7 Option B, hardened in
+    POOL_AI_0_1_3_LOST_TEST_DESIGN_REVIEW_2026-12-20): inside one test a 0 / 0 press never replaces a real
+    earlier entry. The real entry is kept and the 0 / 0 press is counted (added to `dropped` as
+    ZERO_TEST_RESET), unless a later real press in the same test corrects it, which, as in 0.1.2, counts
+    nothing. The 30 minutes are timed from the last press (`last`), not from the kept entry, so which presses
+    form one test is exactly as in 0.1.2; only which entry is kept, and that count, change."""
     times = sorted({at for at in (stamp(s) for _, _, s in logged) if at is not None})
-    out = []
+    out, absorbed = [], []
+    last = None
     for at in times:
         row = {'at': at, 'fc': number(held(fc, at)[0], *FC_RANGE), 'cya': number(held(cya, at)[0], *CYA_RANGE),
                'ph': number(held(ph, at)[0], *PH_RANGE)}
-        if out and at - out[-1]['at'] < MERGE_S:
-            out[-1] = row
+        if out and at - last < MERGE_S:
+            if zero_reset(row) and not zero_reset(out[-1]):
+                absorbed.append(row)            # a reset press inside a real test: the real entry stays
+            else:
+                if not zero_reset(row):
+                    absorbed = []               # a later real entry corrects the test: nothing in it is counted
+                out[-1] = row
         else:
+            if dropped is not None:
+                dropped.extend(absorbed)
+            absorbed = []
             out.append(row)
+        last = at
+    if dropped is not None:
+        dropped.extend(absorbed)
     return usable(out, dropped)
 
 
