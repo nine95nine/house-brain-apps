@@ -26,7 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import approval, diagnose, http_cleanup, recipe, undo
+from . import approval, diagnose, http_cleanup, recipe, state_length, undo
 from .fsops import FsError, Packages
 from .github import GitHub
 from .writer import WriterError
@@ -202,6 +202,15 @@ class Engine:
                 raise Refused("CONTENT_POLICY", f"{basename(op.target)}: {', '.join(errors[:5])}")
             flags.extend(f"{basename(op.target)} {f}" for f in file_flags)
             contents[op.target] = data
+        # 0.3.64 (MB-FABRIC-32): a package whose state text can pass Home Assistant's 255 characters (and is not on
+        # the known list) is refused here, before any ask or write. Fails closed; Undo is never checked.
+        skip = {basename(op.target) for op in m.files} | {basename(r.path) for r in m.retire}
+        try:
+            if contents:
+                flags.extend(state_length.check({basename(t): d for t, d in contents.items()}, self.pk.root,
+                                                skip).flags)
+        except state_length.CheckRefused as err:
+            raise Refused(err.code, err.detail) from None
         self.pk.check_root()
         pre = self.pk.snapshot(m.touched_paths())
         return Prepared(m, contents, flags, pre)

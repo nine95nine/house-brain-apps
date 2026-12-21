@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "contract": "ha_state_length_baseline",
+  "backlog": "MB-FABRIC-27",
+  "record": "docs/validation/HA_STATE_255_ESTATE_CHECK_DESIGN_REVIEW_2026-12-20.md",
+  "record_more_kinds_and_ci": "docs/validation/HA_STATE_255_MORE_KINDS_CI_DESIGN_REVIEW_2026-12-20.md",
+  "limit": 255,
+  "limit_source": "homeassistant/const.py MAX_LENGTH_STATE_STATE = 255; homeassistant/core.py stores a longer state as 'unknown' and logs 'State ... is longer than 255, falling back to unknown' (read at the 2026.12.2 tag, MB-FABRIC-21 record).",
+  "assumptions": {
+    "unknown_entity_state": 96,
+    "unknown_variable": 96,
+    "attribute_text": 96,
+    "payload_field": 96
+  },
+  "assumptions_why": {
+    "unknown_entity_state": "Longest state text of an entity the estate does not define (an integration's sensor). Home Assistant allows up to 255. Read-only snapshot 2026-12-20 04:26-04:32Z of the 89 such sensors and helpers the live estate reads (73 exported, 16 withheld by the read policy): longest 75 characters (the raw CWOP weather records), every other one 32 or less. 96 = 75 plus margin.",
+    "unknown_variable": "A template variable the checker cannot see (trigger variables, a variables: block, a custom template). Same 96 as above.",
+    "attribute_text": "Text read from an attribute the estate does not define, or an element of an unknown list. Attributes have no length limit, so this is an assumption, not a proof. Same 96 as above. Attributes the estate defines are measured from their own templates instead.",
+    "payload_field": "MB-FABRIC-33: one field of an external JSON payload (value_json.x, value_json['x'], value_json.get('x')) in a REST, command-line or MQTT value_template, printed as text. The service decides its length, so this is an assumption, not a proof; the whole raw payload (value) is never assumed and counts as unbounded. Read-only snapshot 2026-12-20 15:36Z of the estate's REST sensors that print a field: longest 13 characters (AEWS slot key; holiday label 9, neighbour status 12). Same 96 as above."
+  },
+  "numbers": "An unrounded float counts 24 characters, an int, count or length 12, round(k) 13 + k. Assumes no integer above 11 digits.",
+  "known": [
+    {
+      "id": "house_brain_ac_insight.yaml#house_brain_ac_health",
+      "risk": "assumption",
+      "why": "Reads trigger variables the checker cannot see (hc.row, hc.best); over 255 only if those held text longer than 96 characters.",
+      "follow_up": "MB-FABRIC-36"
+    },
+    {
+      "id": "house_brain_ac_insight.yaml#house_brain_ac_efficiency_baseline",
+      "risk": "assumption",
+      "why": "Prints a band key from the bands attribute twice; over 255 only if a key were longer than 96 characters (today keys are temperatures like 70).",
+      "follow_up": "MB-FABRIC-36"
+    },
+    {
+      "id": "house_brain_predictive_maintenance.yaml#house_brain_maintenance_reason",
+      "risk": "assumption",
+      "why": "Prints several integration sensor states (UPS, batteries, filter hours); over 255 only if those numbers were long text.",
+      "follow_up": "MB-FABRIC-36"
+    },
+    {
+      "id": "sensors_env.yaml#environment_summary_line",
+      "risk": "assumption",
+      "why": "No unknown input: the checker's number rule counts each of the three typed temperatures as 32 characters, so the bound is 260. The real text is three fixed room labels (17 characters at most) and three rounded temperatures, about 120 characters at most (89 live on 2026-12-20).",
+      "follow_up": "MB-FABRIC-36"
+    },
+    {
+      "id": "tesla_ev.yaml#tesla_digest_line",
+      "risk": "assumption",
+      "why": "Prints three Tesla integration states; over 255 only if those were long text (today about 35 characters in total).",
+      "follow_up": "MB-FABRIC-36"
+    }
+  ]
+}

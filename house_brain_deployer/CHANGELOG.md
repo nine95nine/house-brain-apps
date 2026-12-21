@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.3.64 — 2026-12-20: refuse a package whose text could be too long for Home Assistant
+
+**What changed.** Before it asks you to approve an install, the Deployer now checks every new package file for a
+sensor whose text could pass 255 characters. Home Assistant cannot store a longer state and shows "unknown" instead.
+A file like that is refused before anything is asked or changed, and the result names the sensor and how long its
+text could get.
+
+**Why it helps you.** From December 13 the pool advice read "unknown" every cold morning for a week, because its cold
+water note made the text too long. The repository already checks for this; now the Deployer checks too, at the last
+step before your house, so a file that skipped the repository check (or was built on a branch) cannot bring it back.
+
+**Anything to watch.**
+- An install can now be refused with "STATE_TOO_LONG". The fix is in the file (shorter text, or the long text in an
+  attribute); ask the AI that sent it.
+- Sensors already on the known long-text list still install; the approval message names them.
+- If the Deployer cannot read one of your other package files (a link, a folder, a broken file), the approval message
+  names it. The install can still go ahead.
+- Undo is never checked, so putting old files back always works.
+- The App now includes three widely used libraries (PyYAML, Jinja2, MarkupSafe), pinned to exact files.
+
+<details><summary>Technical details</summary>
+
+Not merged, published, installed or live qualified merely because this changelog is present. Design review (R3):
+`docs/validation/DEPLOYER_STATE_255_CHECK_DESIGN_REVIEW_2026-12-20.md` (MB-FABRIC-32; source MB-FABRIC-27 findings
+A5, N5). Built on 0.3.63.
+- `hbd/ha_state_length.py` is `tools/ha_state_length.py` shipped as is; `hbd/ha_state_length_baseline.v1.json` is the
+  App's copy of `contracts/ha_state_length_baseline.v1.json` (limit, assumptions, known list).
+- `hbd/state_length.py` runs it in `Engine.prepare` after the content policy: estate = top-level live package files
+  (`O_NOFOLLOW`, regular files, 2 MiB each, at most 1,000 entries and 64 MiB) minus the request's targets and retired
+  files, plus the request's new bytes; only the request's entities are judged. `over`, `unbounded` or `invalid` and
+  not on the known list: `STATE_TOO_LONG` (at most five named, the rest counted; names and numbers, never file text).
+- Fail closed: request file not one YAML mapping or checker cannot finish: `STATE_LENGTH_UNREADABLE`; checker or
+  known-list copy cannot load: `STATE_LENGTH_CHECK_UNAVAILABLE`; packages folder cannot be listed:
+  `STATE_LENGTH_ESTATE_UNREADABLE`. A live file that cannot be read is named in the approval message and counts at
+  the 96-character assumption.
+- New pinned wheels (hashes match PyPI): PyYAML 6.0.3 and MarkupSafe 3.0.3 (cp314 musllinux aarch64), Jinja2 3.1.6.
+  No new AppArmor rule, Home Assistant call or GitHub permission. Undo, the HTTP repair, the package tidy and the
+  weather add-on job are not checked.
+- Rollback-safe to 0.3.63: nothing is stored; an older Deployer simply does not check.
+
+</details>
+
 ## 0.3.63 — 2026-12-20: find package files that were changed by hand
 
 **What changed.** The Deployer can now make a read-only list of the package files on your house: each file's name,

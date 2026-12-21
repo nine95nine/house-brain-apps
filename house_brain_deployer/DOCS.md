@@ -17,6 +17,15 @@ lease (and, if Home Assistant was already restarted, it is restarted once more o
 If the write lease is lost, it stops touching files and keeps the recovery intent for a fresh,
 authorized recovery. You get a result notification.
 
+## Long-text check (source v0.3.64)
+
+Before it asks you anything, the Deployer checks every new package file for text that could pass Home Assistant's
+limit of 255 characters for a state (a longer state shows as "unknown"). It uses the same checker as the repository
+and reads your other package files so a sensor that prints another sensor's text is measured properly. A file that
+could pass the limit is refused with "STATE_TOO_LONG", naming the sensor and how long it could get; nothing is asked
+or changed. A file it cannot read is refused too ("STATE_LENGTH_UNREADABLE"). Sensors on the repository's known list
+pass and are named in the approval message. Undo is never checked: putting old files back always works.
+
 ## Spa restart hold (source v0.3.62)
 
 The Deployer never restarts Home Assistant while `binary_sensor.house_brain_restart_hold` is on (a spa session is
