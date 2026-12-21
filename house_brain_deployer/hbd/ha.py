@@ -47,6 +47,9 @@ _HTTP_ALLOW: tuple[tuple[str, re.Pattern], ...] = (
     ("POST", re.compile(r"^/core/api/config/config_entries/subentries/flow$")),
     ("POST", re.compile(r"^/core/api/config/config_entries/subentries/flow/[0-9a-f]{32}$")),
     ("DELETE", re.compile(r"^/core/api/config/config_entries/entry/[0-9A-Z]{26}$")),  # undo of this run's entry only
+    # 0.3.65 (MB-HOST-11, owner pop-up 2026-12-20 "Yes, build it"): one fixed question to the new Dell agent, to check
+    # it answers. The body is pinned by _body_guard (the fixed text, a conversation entity, nothing else).
+    ("POST", re.compile(r"^/core/api/services/conversation/process\?return_response$")),
     # 0.3.34 (#215, owner pop-up 2026-10-24): one read-only history window for an owner-approved lookup. GET only;
     # the ids and window are checked again in history_period() (at most 16 ids, at most 7 days).
     ("GET", re.compile(r"^/core/api/history/period/" + r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"
@@ -101,6 +104,50 @@ PIPELINE_KEYS = frozenset({"conversation_engine", "conversation_language", "lang
                            "wake_word_id", "prefer_local_intents"})
 RE_COMPANION_KEY = re.compile(r"^[0-9a-f]{48}$")
 
+# 0.3.65 (MB-HOST-11): the only values the Dell AI set-up can ever send. Literals, never from a request, except the
+# Dell's URL: the public store refuses a home-network address in App code, so the set-up request carries it and only
+# the URL whose SHA-256 is pinned here is ever accepted (the Companion pattern). The model must already be on the
+# Dell: Home Assistant's Ollama flow DOWNLOADS a model that is not.
+DELL_DOMAIN = "ollama"
+DELL_URL_SHA256 = "bedd6e2084c4a5261b4412d41a06b8543aa7c5d18dbddf9445c82540779a1fdd"
+DELL_MODEL = "qwen3:4b-instruct-2507-q4_K_M"
+DELL_AGENT_NAME = "House Brain (Dell)"
+DELL_PIPELINE = "House Brain (Dell)"
+DELL_INSTRUCTIONS_FILE = "dell_ai_instructions_v1_1_R2.txt"   # the reviewed .jinja bytes (the store admits .txt)
+DELL_INSTRUCTIONS_SHA256 = "148029f5e36a7270b8c3f879856cc92f5d2138a42a3dc0be8bf5947072c1be87"   # owner-approved bytes
+DELL_VERIFY_TEXT = "In one short sentence: is anything in the house needing attention right now?"
+# The Ollama conversation subentry form (core ollama/config_flow.py ollama_config_option_schema, 2026.12.3 = dev):
+# name and model required; prompt, llm_hass_api, num_ctx, max_history, keep_alive, think optional.
+DELL_FORM_FIELDS = frozenset({"name", "model", "prompt", "llm_hass_api", "num_ctx", "max_history", "keep_alive",
+                              "think"})
+DELL_FORM_REQUIRED = frozenset({"name", "model"})
+
+
+def dell_url_ok(url: Any) -> bool:
+    return (isinstance(url, str) and url.startswith("http://") and len(url) <= 64
+            and hmac.compare_digest(hashlib.sha256(url.encode("utf-8")).hexdigest(), DELL_URL_SHA256))
+
+
+def _read_dell_instructions() -> str | None:
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), DELL_INSTRUCTIONS_FILE)
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    if hashlib.sha256(raw).hexdigest() != DELL_INSTRUCTIONS_SHA256:
+        return None
+    return raw.decode("utf-8")
+
+
+def dell_subentry_body() -> dict:
+    """The one Dell agent: the approved instructions, the pinned model, NO llm_hass_api key (no AI tools)."""
+    text = _read_dell_instructions()
+    if text is None:
+        raise ForbiddenCall("Dell instructions missing or not the approved bytes")
+    return {"name": DELL_AGENT_NAME, "model": DELL_MODEL, "prompt": text, "num_ctx": 8192, "max_history": 20,
+            "keep_alive": -1, "think": False}
+
 
 def companion_url_ok(url: Any) -> bool:
     return (isinstance(url, str) and url.startswith("https://") and len(url) <= 200
@@ -135,8 +182,11 @@ _SUB_FLOW = re.compile(r"^/core/api/config/config_entries/subentries/flow/[0-9a-
 def _body_guard(method: str, path: str, body: Any) -> None:
     """0.3.30: the config-flow paths accept only the Companion's fixed bodies (checked before any I/O)."""
     if path == "/core/api/config/config_entries/flow":
-        if body != {"handler": COMPANION_DOMAIN, "show_advanced_options": False}:
+        if body not in ({"handler": COMPANION_DOMAIN, "show_advanced_options": False},
+                        {"handler": DELL_DOMAIN, "show_advanced_options": False}):   # 0.3.65
             raise ForbiddenCall("config flow for another integration")
+    elif _FLOW.fullmatch(path) and isinstance(body, dict) and set(body) == {"url"} and dell_url_ok(body["url"]):
+        pass   # 0.3.65: the Ollama server step, exactly the Dell's pinned address and no API key
     elif _FLOW.fullmatch(path):
         if not isinstance(body, dict) or not body or not set(body) <= {"base_url", "api_key", "chat_model"}:
             raise ForbiddenCall("config flow step shape")
@@ -145,6 +195,12 @@ def _body_guard(method: str, path: str, body: Any) -> None:
             raise ForbiddenCall("config flow server step")
         if "chat_model" in body and body != {"chat_model": COMPANION_MODEL}:
             raise ForbiddenCall("config flow model step")
+    elif path == "/core/api/config/config_entries/subentries/flow" and isinstance(body, dict) and set(body) == {"handler"}:
+        # 0.3.65: start a NEW conversation subentry (the Dell agent); what it may save is pinned below.
+        handler = body["handler"]
+        if (not isinstance(handler, list) or len(handler) != 2 or not RE_ENTRY_ID.fullmatch(str(handler[0]))
+                or handler[1] != "conversation"):
+            raise ForbiddenCall("subentry create shape")
     elif path == "/core/api/config/config_entries/subentries/flow":
         handler = body.get("handler") if isinstance(body, dict) else None
         if (not isinstance(body, dict) or set(body) != {"handler", "subentry_id"} or not isinstance(handler, list)
@@ -153,8 +209,13 @@ def _body_guard(method: str, path: str, body: Any) -> None:
             raise ForbiddenCall("subentry flow shape")
     elif _SUB_FLOW.fullmatch(path):
         # The re-save that removes control: recommended settings, the Companion model, and NO llm_hass_api key.
-        if body != {"recommended": True, "chat_model": COMPANION_MODEL}:
+        # 0.3.65: or the one Dell agent body (approved instructions, pinned model, NO llm_hass_api key).
+        if body != {"recommended": True, "chat_model": COMPANION_MODEL} and body != dell_subentry_body():
             raise ForbiddenCall("subentry step must be exactly recommended + model (no control API)")
+    elif path == "/core/api/services/conversation/process?return_response":
+        if (not isinstance(body, dict) or set(body) != {"text", "agent_id"} or body["text"] != DELL_VERIFY_TEXT
+                or not RE_CONVERSATION_ENTITY.fullmatch(str(body["agent_id"]))):
+            raise ForbiddenCall("conversation check is one fixed question to one conversation entity")
     elif method == "DELETE" and body is not None:
         raise ForbiddenCall("delete takes no body")
 
@@ -233,11 +294,11 @@ def _ws_guard(msg: dict) -> None:
         raise ForbiddenCall("ws config entry read is for the weather add-on only")
     if kind == "assist_pipeline/pipeline/create":
         fields = {k: v for k, v in msg.items() if k != "type"}
-        if (set(fields) != PIPELINE_KEYS or fields["name"] != COMPANION_PIPELINE
+        if (set(fields) != PIPELINE_KEYS or fields["name"] not in (COMPANION_PIPELINE, DELL_PIPELINE)
                 or not RE_CONVERSATION_ENTITY.fullmatch(str(fields["conversation_engine"]))
                 or fields["prefer_local_intents"] is not False
                 or fields["wake_word_entity"] is not None or fields["wake_word_id"] is not None):
-            raise ForbiddenCall("ws pipeline create must be the Companion pipeline")
+            raise ForbiddenCall("ws pipeline create must be the Companion or the Dell pipeline")
 
 
 def _statistics_guard(msg: dict) -> None:
@@ -474,6 +535,14 @@ class HomeAssistant:
         result = self._call("POST", path, body=data, timeout=60)
         if not isinstance(result, dict):
             raise HAError("SUBENTRY_FLOW_SHAPE")
+        return result
+
+    def conversation_check(self, agent: str) -> dict:
+        """0.3.65: the one fixed question to the new Dell agent (explain-only; the agent has no AI tools)."""
+        result = self._call("POST", "/core/api/services/conversation/process?return_response",
+                            body={"text": DELL_VERIFY_TEXT, "agent_id": agent}, timeout=90)
+        if not isinstance(result, dict):
+            raise HAError("CONVERSATION_SHAPE")
         return result
 
     def delete_entry(self, entry_id: str) -> None:

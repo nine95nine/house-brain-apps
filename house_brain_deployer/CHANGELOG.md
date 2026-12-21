@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.3.65 — 2026-12-21: connect Home Assistant to the AI on the Dell laptop, in one tap
+
+**What changed.** The Deployer can now connect Home Assistant to the AI running on your Dell laptop. After you tap
+Approve, it adds the Ollama connection for the Dell, sets up one assistant called "House Brain (Dell)" with the
+instructions you approved, asks it one test question, and adds a voice assistant of the same name. Nothing else can
+be asked for in the request: the Dell's address, the model, the instructions and the names are fixed in the App.
+
+**Why it helps you.** House Brain can then answer your questions with the house's own computer, so answers keep
+working when the internet or the cloud AI is down. Like the cloud assistant, it can explain but it cannot switch,
+lock, open or change anything.
+
+**Anything to watch.**
+- It stops, and deletes what it added, if the model is not already on the Dell (Home Assistant would otherwise start
+  a large download), if the set-up form has changed in a way it does not know, if the assistant could control
+  devices, or if it gives no answer to the test question.
+- The new voice assistant is not made your default. Pick "House Brain (Dell)" in Assist to try it.
+- The Dell must be on and at its reserved home address. If that address ever changes, the set-up stops with
+  "DELL_UNREACHABLE"; reserving the address in the Orbi prevents that.
+
+<details><summary>Technical details</summary>
+
+Not merged, published, installed or live qualified merely because this changelog is present. Design review (R3):
+`docs/validation/DELL_P3_HA_OLLAMA_AGENT_DESIGN_REVIEW_2026-12-20.md` (MB-HOST-11, findings G1, G2, G11); build
+review: `docs/validation/DEPLOYER_DELL_AI_SETUP_DESIGN_REVIEW_2026-12-21.md`. Built on 0.3.64.
+- New closed request kind `house_brain_dell_ai_setup_request.v1` (`hbd/dell_ai_setup.py`): keys `schema`,
+  `request_id`, `requested_by`, `tracking_issue` only.
+- `hbd/ha.py`: literals `DELL_URL_SHA256`, `DELL_MODEL`, agent and pipeline names; the approved instructions ship as
+  `hbd/dell_ai_instructions_v1_1_R2.txt` and are pinned by SHA-256 `148029f5…be87` (any other bytes refuse
+  before asking). `_body_guard` admits the Ollama flow start, exactly `{"url": <the pinned Dell URL>}`, a NEW conversation
+  subentry, the one Dell agent body (no `llm_hass_api` key), and one `conversation.process` call with a fixed text
+  to a conversation entity. The pipeline create admits the Dell pipeline name.
+- Before saving the agent it reads the form: only the 8 known fields (core `ollama/config_flow.py`, 2026.12.3 = dev),
+  `name` and `model` required, and the pinned model listed as "(downloaded)". After saving: no CONTROL feature, a
+  non-empty answer to the fixed question. Any failure after the entry is created deletes that entry.
+- History admission: `DELL_AI_SETUP_DONE`, `DELL_AI_SETUP_FAILED`, `DELL_AI_ALREADY_SET_UP` added to
+  `migration/qualify_deployer_history.OUTCOMES` in this release (the 0.3.33 lesson).
+- Tests: `tests/house_brain_deployer/test_dell_ai_setup.py` (16, L1 + L4 against the mimic, which now plays the Dell's
+  Ollama); 6/6 hand mutants killed.
+- The public store refuses a home-network address in App code, so the request carries `dell_url` and only the URL
+  whose SHA-256 is `ha.DELL_URL_SHA256` is accepted (the 0.3.30 Companion pattern). The instructions ship as `.txt`
+  (the store's allowed types), byte-identical to the reviewed `.jinja` candidate.
+
+</details>
+
 ## 0.3.64 — 2026-12-20: refuse a package whose text could be too long for Home Assistant
 
 **What changed.** Before it asks you to approve an install, the Deployer now checks every new package file for a

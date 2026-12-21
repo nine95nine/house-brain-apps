@@ -17,6 +17,15 @@ lease (and, if Home Assistant was already restarted, it is restarted once more o
 If the write lease is lost, it stops touching files and keeps the recovery intent for a fresh,
 authorized recovery. You get a result notification.
 
+## Dell AI set-up (source v0.3.65)
+
+One closed request connects Home Assistant to the AI on the Dell laptop (at its reserved home address), after you tap
+Approve. It adds the Ollama integration, then a conversation agent "House Brain (Dell)" with the instructions you
+approved (1.1-R2) and NO AI tools, so it can explain but never switch anything. It stops before saving if the agent
+form has a field it does not know, or if the model is not already on the Dell (Home Assistant would download it). It
+asks the agent one fixed test question and reports the answer, then adds the voice assistant "House Brain (Dell)",
+which is not made your default. Any failure deletes what it added. Nothing else can be named in the request.
+
 ## Long-text check (source v0.3.64)
 
 Before it asks you anything, the Deployer checks every new package file for text that could pass Home Assistant's

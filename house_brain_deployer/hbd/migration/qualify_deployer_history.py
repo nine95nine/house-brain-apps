@@ -36,6 +36,10 @@ OUTCOMES = {"SUCCEEDED", "DRY_RUN_OK", "DRY_RUN_BLOCKED", "ALREADY_APPLIED", "RE
             "D5_DASHBOARD_PATCHED", "D5_DASHBOARD_CREATED", "D5_DASHBOARD_FAILED",
             # 0.3.52: D5 replace of its own dashboard and verbatim transplant.
             "D5_DASHBOARD_REPLACED", "D5_DASHBOARD_TRANSPLANTED",
+            # 0.3.65 (MB-HOST-11): the Dell AI set-up records these; admitted in the same release so the first
+            # result cannot hold later starts (the 0.3.33 failure). Kept above the 0.3.53 line, which a mutant
+            # anchors on (tests/house_brain_deployer/mutation_d5_0352.py M53-09).
+            "DELL_AI_SETUP_DONE", "DELL_AI_SETUP_FAILED", "DELL_AI_ALREADY_SET_UP",
             # 0.3.53: promote (byte-for-byte copy between D5-owned dashboards) and adopt (no write).
             "D5_DASHBOARD_PROMOTED", "D5_DASHBOARD_ADOPTED"}
 STAGES = {"DEPLOY", "DRYRUN", "RESTART", "ROLLBACK", "LOOKUP"}
