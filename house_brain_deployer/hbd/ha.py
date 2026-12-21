@@ -152,11 +152,20 @@ def _read_dell_instructions(version: str = DELL_INSTRUCTIONS_CURRENT) -> str | N
 
 
 def dell_instructions_version(text: Any) -> str | None:
-    """0.3.66: which pinned version these exact instructions are (None = not one the owner approved)."""
+    """0.3.66: which pinned version these exact instructions are (None = not one the owner approved).
+
+    0.3.68 (live finding M13, #561 2026-12-21-dell-ai-update-r4): Home Assistant stores a template-selector value
+    stripped (core ``helpers/template`` ``Template.__init__``: ``self.template = template.strip()``), so the live agent
+    holds the approved bytes minus the final newline. A version matches the exact pinned bytes or those bytes with
+    leading/trailing whitespace removed, nothing looser."""
     if not isinstance(text, str):
         return None
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    return next((v for v, (_n, pinned) in DELL_INSTRUCTIONS.items() if hmac.compare_digest(digest, pinned)), None)
+    for version in DELL_INSTRUCTIONS:
+        pinned = _read_dell_instructions(version)
+        if pinned is not None and (hmac.compare_digest(text.encode("utf-8"), pinned.encode("utf-8"))
+                                   or hmac.compare_digest(text.encode("utf-8"), pinned.strip().encode("utf-8"))):
+            return version
+    return None
 
 
 def dell_reconfigure_body(version: str = DELL_INSTRUCTIONS_CURRENT) -> dict:

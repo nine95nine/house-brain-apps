@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.68 — 2026-12-21: fix — the Dell instructions update now recognises what Home Assistant saved
+
+**What changed.** The switch to the Dell's new instructions stopped safely with "INSTRUCTIONS_NOT_RECOGNISED" and
+changed nothing. Home Assistant saves the instructions without their final blank line, so the Deployer did not
+recognise the approved version it had installed itself. It now accepts the approved text exactly as Home Assistant
+keeps it, and nothing looser.
+
+**Why it helps you.** The switch to version 1.1-R4 (more house facts) can go ahead.
+
+**Anything to watch.** Nothing new to approve: the same Approve tap as before.
+
+<details><summary>Technical details</summary>
+
+`hbd/ha.py` `dell_instructions_version`: a pinned version matches the exact pinned bytes, or those bytes with
+leading/trailing whitespace removed (core `helpers/template` `Template.__init__` strips the template string). The mimic
+now stores prompts stripped like core. Tests: `test_live_stripped_r2_is_recognised`; the old exact-only check fails it
+(mutant killed). Live evidence: #561 result for `2026-12-21-dell-ai-update-r4`. Built on 0.3.67.
+
+</details>
+
 ## 0.3.67 — 2026-12-21: the Dell learns more about the house
 
 **What changed.** New Dell instructions (version 1.1-R4) can be switched on after your Approve. Besides the pool, the
