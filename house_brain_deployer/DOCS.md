@@ -17,9 +17,9 @@ lease (and, if Home Assistant was already restarted, it is restarted once more o
 If the write lease is lost, it stops touching files and keeps the recovery intent for a fresh,
 authorized recovery. You get a result notification.
 
-## Dell AI instructions update and dashboard button (source v0.3.66)
+## Dell AI instructions update and dashboard button (source v0.3.66; 1.1-R4 added in v0.3.67)
 
-One closed request switches the Dell agent's instructions to another approved version ("1.1-R3" adds the pool
+One closed request switches the Dell agent's instructions to another approved version ("1.1-R4" adds house-wide summaries, "1.1-R3" adds the pool
 temperature, pool water verdict and pool summary; "1.1-R2" puts the old one back), after you tap Approve. It reads
 the agent's settings first and stops, changing nothing, if the agent has AI tools selected, uses another model, or
 holds instructions that are not an approved version. It asks the agent one test question afterwards; if there is no

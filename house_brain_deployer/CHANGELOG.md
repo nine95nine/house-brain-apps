@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.67 — 2026-12-21: the Dell learns more about the house
+
+**What changed.** New Dell instructions (version 1.1-R4) can be switched on after your Approve. Besides the pool, the
+Dell is now told the house's overall status, the weather, the warmest and coolest spots, energy right now (solar, home
+use, export), outages, climate advice, the spa, irrigation and maintenance, all from summaries Home Assistant already
+has.
+
+**Why it helps you.** You can ask the Dell "is the solar working?", "is the power out?" or "is the spa on?" and get a
+real answer instead of "I don't have that reading".
+
+**Anything to watch.** Nothing changes until you approve the switch. Earlier versions stay available to switch back to.
+
+<details><summary>Technical details</summary>
+
+Review: `docs/validation/DELL_INSTRUCTIONS_1_1_R4_DESIGN_REVIEW_2026-12-21.md` (Q1–Q8). Built on 0.3.66.
+- `hbd/ha.py`: `DELL_INSTRUCTIONS` adds "1.1-R4" (`hbd/dell_ai_instructions_v1_1_R4.txt`, SHA-256 `a33acb2a…62ec`,
+  byte-identical to the reviewed candidate) as current; 1.1-R3 and 1.1-R2 stay pinned for Undo.
+- Tests: `tests/test_dell_ai_v4_1.py`, `tests/house_brain_deployer/test_dell_ai_update.py::test_r3_to_r4`.
+
+</details>
+
 ## 0.3.66 — 2026-12-21: a dashboard button for the Dell's AI, and the Dell learns about the pool
 
 **What changed.**

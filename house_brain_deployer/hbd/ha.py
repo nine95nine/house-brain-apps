@@ -118,8 +118,10 @@ DELL_PIPELINE = "House Brain (Dell)"
 DELL_INSTRUCTIONS = {
     "1.1-R2": ("dell_ai_instructions_v1_1_R2.txt", "148029f5e36a7270b8c3f879856cc92f5d2138a42a3dc0be8bf5947072c1be87"),
     "1.1-R3": ("dell_ai_instructions_v1_1_R3.txt", "35a91e069c6458adcf42da234adf686c6418e1e4b57fe014c85898ff4eb3be91"),
+    # 0.3.67: more read-only summary lines (DELL_INSTRUCTIONS_1_1_R4_DESIGN_REVIEW_2026-12-21.md); R3 and R2 stay as Undo.
+    "1.1-R4": ("dell_ai_instructions_v1_1_R4.txt", "a33acb2ae76aba7e9d9fb5a61ff2f9c21222e79ff56cf8e2257ec469674162ec"),
 }
-DELL_INSTRUCTIONS_CURRENT = "1.1-R3"
+DELL_INSTRUCTIONS_CURRENT = "1.1-R4"
 DELL_INSTRUCTIONS_FILE, DELL_INSTRUCTIONS_SHA256 = DELL_INSTRUCTIONS[DELL_INSTRUCTIONS_CURRENT]
 DELL_VERIFY_TEXT = "In one short sentence: is anything in the house needing attention right now?"
 # The Ollama conversation subentry form (core ollama/config_flow.py ollama_config_option_schema, 2026.12.3 = dev):
