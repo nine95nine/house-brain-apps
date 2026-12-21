@@ -1,0 +1,250 @@
+"""House Brain Dell AI instructions update (0.3.66, MB-HOST-11 P3d). One closed request kind, no free values.
+
+Owner pop-up 2026-12-21 (Claude chat "Dell laptop setup"): "Yes, build it, but make sure you go through the full
+improvement prompt and incorporate any discoveries" for the Dell button and "more house data". Design review:
+``docs/validation/DELL_BUTTON_AND_MORE_HOUSE_DATA_DESIGN_REVIEW_2026-12-21.md`` (findings L1-L6, M1-M8).
+
+``house_brain_dell_ai_update_request.v1`` names one PINNED instructions version (``ha.DELL_INSTRUCTIONS``: today
+"1.1-R3", or "1.1-R2" to put the old one back). After the owner's approval, and only then:
+  1. finds the one Dell agent: exactly one Ollama conversation entity in the entity registry, whose subentry is
+     titled "House Brain (Dell)";
+  2. opens Home Assistant's own re-configure form for that agent and reads it before saving anything: only known
+     fields, the pinned model listed as "(downloaded)" (nothing is ever downloaded), NO AI tools selected now, and
+     the instructions it holds now must be one of the pinned versions (an owner hand edit stops it);
+  3. saves the pinned model, settings and the requested instructions, with NO ``llm_hass_api`` key;
+  4. checks the agent does not report the CONTROL feature and asks it the one fixed question.
+If step 4 fails, it saves the instructions it found in step 2 back (they are pinned too) and reports that.
+Every body is pinned by ``ha._body_guard`` / ``ha._ws_guard``; this request cannot name an entry, agent, model, URL
+or text.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from dataclasses import dataclass
+
+from . import approval, net
+from .companion_setup import CONTROL_FEATURE, RE_SUBENTRY_FLOW_ID, SetupError, _expect, _flow_id
+from .dell_ai_setup import MAX_ANSWER_CHARS, VERIFY_SECONDS, _answer_text
+from .ha import (DELL_AGENT_NAME, DELL_DOMAIN, DELL_FORM_FIELDS, DELL_INSTRUCTIONS, DELL_MODEL,
+                 RE_CONVERSATION_ENTITY, RE_ENTRY_ID, dell_instructions_version, dell_reconfigure_body)
+from .manifest import RE_REQUEST_ID, REQUESTERS, ManifestError
+
+SCHEMA = "house_brain_dell_ai_update_request.v1"
+UPDATE_DONE = "DELL_AI_UPDATE_DONE"
+UPDATE_FAILED = "DELL_AI_UPDATE_FAILED"
+ALREADY_CURRENT = "DELL_AI_ALREADY_CURRENT"
+# Home Assistant's re-configure form for an existing subentry has no name field (ollama_config_option_schema with
+# is_new False); model is the one required field.
+RECONFIGURE_FIELDS = DELL_FORM_FIELDS - {"name"}
+RECONFIGURE_REQUIRED = frozenset({"model"})
+
+
+@dataclass(frozen=True)
+class UpdateRequest:
+    request_id: str
+    requested_by: str
+    tracking_issue: int
+    digest: str
+    instructions: str
+
+
+def is_request(raw_bytes: bytes) -> bool:
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("schema") == SCHEMA
+
+
+def parse(raw_bytes: bytes) -> UpdateRequest:
+    if len(raw_bytes) > 4096:
+        raise ManifestError("TOO_LARGE")
+
+    def _no_dupes(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ManifestError("DUPLICATE_KEY", str(key)[:40])
+            out[key] = value
+        return out
+
+    try:
+        data = json.loads(raw_bytes.decode("utf-8", errors="strict"), object_pairs_hook=_no_dupes)
+    except ManifestError:
+        raise
+    except (UnicodeDecodeError, ValueError, RecursionError) as err:
+        raise ManifestError("JSON") from err
+    if not isinstance(data, dict):
+        raise ManifestError("TYPE")
+    if data.get("schema") != SCHEMA:
+        raise ManifestError("SCHEMA_VERSION")
+    required = {"schema", "request_id", "requested_by", "tracking_issue", "instructions"}
+    if required - set(data):
+        raise ManifestError("MISSING_KEY", sorted(required - set(data))[0])
+    if set(data) - required:
+        raise ManifestError("UNKNOWN_KEY", sorted(set(data) - required)[0][:40])
+    rid = data["request_id"]
+    if not isinstance(rid, str) or not RE_REQUEST_ID.fullmatch(rid):
+        raise ManifestError("PATTERN", "request_id")
+    if data["requested_by"] not in REQUESTERS:
+        raise ManifestError("REQUESTER")
+    issue = data["tracking_issue"]
+    if isinstance(issue, bool) or not isinstance(issue, int) or not 1 <= issue <= 10_000_000:
+        raise ManifestError("RANGE", "tracking_issue")
+    if not isinstance(data["instructions"], str) or data["instructions"] not in DELL_INSTRUCTIONS:
+        raise ManifestError("PATTERN", "instructions")
+    return UpdateRequest(rid, data["requested_by"], issue, hashlib.sha256(raw_bytes).hexdigest(),
+                         data["instructions"])
+
+
+def _suggested(field: dict):
+    return (field.get("description") or {}).get("suggested_value")
+
+
+def check_reconfigure_form(form: dict) -> str:
+    """Read the re-configure form before saving. Returns the pinned version the agent holds now."""
+    fields = form.get("data_schema")
+    if not isinstance(fields, list) or not all(isinstance(f, dict) for f in fields):
+        raise SetupError("FORM_SHAPE")
+    by_name = {str(f.get("name")): f for f in fields}
+    names = set(by_name)
+    required = {n for n, f in by_name.items() if f.get("required")}
+    if not names <= RECONFIGURE_FIELDS:
+        raise SetupError("FORM_UNKNOWN_FIELD", ",".join(sorted(names - RECONFIGURE_FIELDS))[:120])
+    if required != RECONFIGURE_REQUIRED:
+        raise SetupError("FORM_REQUIRED_CHANGED", ",".join(sorted(required ^ RECONFIGURE_REQUIRED))[:120])
+    options = ((by_name["model"].get("selector") or {}).get("select") or {}).get("options")
+    if not isinstance(options, list):
+        raise SetupError("FORM_MODEL_LIST")
+    downloaded = {o.get("value") for o in options
+                  if isinstance(o, dict) and str(o.get("label", "")).endswith(" (downloaded)")}
+    if DELL_MODEL not in downloaded:
+        raise SetupError("MODEL_NOT_ON_DELL", f"{len(downloaded)} downloaded model(s) listed")
+    if _suggested(by_name["model"]) != DELL_MODEL:
+        raise SetupError("MODEL_CHANGED", "the agent does not use the pinned model now")
+    if "llm_hass_api" in by_name and _suggested(by_name["llm_hass_api"]):
+        raise SetupError("CONTROL_SELECTED", "the agent has AI tools selected now")
+    current = dell_instructions_version(_suggested(by_name.get("prompt", {})))
+    if current is None:
+        raise SetupError("INSTRUCTIONS_NOT_RECOGNISED", "the agent's instructions are not an approved version")
+    return current
+
+
+def find_agent(ha) -> tuple[str, str, str]:
+    """(entry_id, subentry_id, entity_id) of the one Dell agent, or SetupError."""
+    rows = [e for e in ha.ws_once({"type": "config/entity_registry/list"}, timeout=60) or []
+            if isinstance(e, dict) and e.get("platform") == DELL_DOMAIN
+            and RE_CONVERSATION_ENTITY.fullmatch(str(e.get("entity_id")))]
+    if len(rows) != 1:
+        raise SetupError("AGENT_NOT_FOUND" if not rows else "AGENT_NOT_UNIQUE", f"{len(rows)} Ollama agent(s)")
+    row = rows[0]
+    entry, sub = str(row.get("config_entry_id")), str(row.get("config_subentry_id"))
+    if not RE_ENTRY_ID.fullmatch(entry) or not RE_ENTRY_ID.fullmatch(sub):
+        raise SetupError("AGENT_IDS_SHAPE")
+    subs = ha.ws_once({"type": "config_entries/subentries/list", "entry_id": entry}) or []
+    match = [s for s in subs if isinstance(s, dict) and s.get("subentry_id") == sub]
+    if len(match) != 1 or match[0].get("title") != DELL_AGENT_NAME or match[0].get("subentry_type") != "conversation":
+        raise SetupError("AGENT_NOT_THE_DELL", "the Ollama agent is not \"House Brain (Dell)\"")
+    return entry, sub, str(row["entity_id"])
+
+
+def _save(ha, entry: str, sub: str, version: str) -> str:
+    """One re-configure run: open the form, check it, save ``version``. Returns the version found before saving."""
+    form = _expect(ha.subentry_flow(None, {"handler": [entry, "conversation"], "subentry_id": sub}), "form",
+                   "set_options")
+    flow = _flow_id(form, RE_SUBENTRY_FLOW_ID)
+    found = check_reconfigure_form(form)
+    saved = ha.subentry_flow(flow, dell_reconfigure_body(version))
+    if saved.get("type") != "abort" or saved.get("reason") != "reconfigure_successful":
+        raise SetupError("AGENT_NOT_SAVED", f"{saved.get('type')}/{saved.get('step_id') or saved.get('reason')}")
+    return found
+
+
+def _ready_without_control(ha, agent: str, sleep, monotonic) -> None:
+    deadline = monotonic() + VERIFY_SECONDS
+    while True:
+        state = ha.get_state(agent) or {}
+        features = (state.get("attributes") or {}).get("supported_features")
+        if isinstance(features, int) and state.get("state") != "unavailable":
+            if features & CONTROL_FEATURE:
+                raise SetupError("CONTROL_ON", f"supported_features={features}")
+            return
+        if monotonic() > deadline:
+            raise SetupError("AGENT_NOT_READY", f"state={state.get('state')}")
+        sleep(1.0)
+
+
+def update(ha, version: str, sleep=time.sleep, monotonic=time.monotonic, progress: dict | None = None) -> dict:
+    facts: dict = progress if progress is not None else {}
+    dell_reconfigure_body(version)   # refuses before any call if those bytes are not the approved ones
+    entry, sub, agent = find_agent(ha)
+    facts["agent"] = agent
+    # Read first, so "already current" changes nothing.
+    form = _expect(ha.subentry_flow(None, {"handler": [entry, "conversation"], "subentry_id": sub}), "form",
+                   "set_options")
+    found = check_reconfigure_form(form)
+    facts["before"] = found
+    if found == version:
+        facts["unchanged"] = True
+        return facts
+    facts["saved_from"] = found        # the caller restores this pinned version if a later step fails
+    facts["ids"] = (entry, sub)
+    saved = ha.subentry_flow(_flow_id(form, RE_SUBENTRY_FLOW_ID), dell_reconfigure_body(version))
+    if saved.get("type") != "abort" or saved.get("reason") != "reconfigure_successful":
+        raise SetupError("AGENT_NOT_SAVED", f"{saved.get('type')}/{saved.get('step_id') or saved.get('reason')}")
+    facts["after"] = version
+    _ready_without_control(ha, agent, sleep, monotonic)
+    facts["control"] = "none"
+    answer = _answer_text(ha.conversation_check(agent))
+    if not answer:
+        raise SetupError("NO_ANSWER")
+    facts["first_answer"] = answer[:MAX_ANSWER_CHARS]
+    return facts
+
+
+def run(engine, req: UpdateRequest, dry_run: bool):
+    from .engine import REJECTED, TIMED_OUT, Result
+
+    engine.j.audit(req.request_id, "RECEIVED", digest=req.digest, requested_by=req.requested_by,
+                   kind="dell_ai_update")
+    try:
+        dell_reconfigure_body(req.instructions)
+    except Exception as err:  # noqa: BLE001 - the approved instructions files are part of this App's own source
+        return Result(UPDATE_FAILED, [f"stopped before asking: {str(err)[:200]}"])
+    sha = DELL_INSTRUCTIONS[req.instructions][1]
+    message = (f"{req.request_id} from {req.requested_by}\nChange the instructions of the Dell's AI "
+               f"(\"{DELL_AGENT_NAME}\") to version {req.instructions} (SHA-256 {sha[:12]}).\n"
+               "- same model, still NO device control\n- nothing is downloaded\n- ask it one test question; "
+               "if it does not answer, the old instructions are put back\nNo files, no restart.")
+    outcome = engine._ask(req.request_id, "DEPLOY", "House Brain Deployer: update the Dell's AI instructions?",
+                          message, engine.s.timing.approval_timeout)
+    if outcome != approval.APPROVE:
+        return Result(REJECTED if outcome == approval.REJECT else TIMED_OUT, [outcome])
+    if dry_run:
+        return Result("DRY_RUN_OK", ["Dry-run mode: nothing was changed."],
+                      {"would_do": ["read the agent's form", f"save instructions {req.instructions}",
+                                    "one test question"]})
+    progress: dict = {}
+    try:
+        facts = update(engine.ha, req.instructions, progress=progress)
+    except Exception as err:  # noqa: BLE001 - every failure is reported, and undone when something was saved
+        reasons = [f"update stopped: {net.redact(str(err))[:300]}"]
+        old, ids = progress.get("saved_from"), progress.get("ids")
+        if old and ids and progress.get("after"):
+            try:
+                _save(engine.ha, ids[0], ids[1], old)
+                reasons.append(f"the instructions were put back to {old}")
+                progress["restored"] = old
+            except Exception as undo_err:  # noqa: BLE001
+                reasons.append(f"UNDO FAILED: put instructions {old} back by hand ({str(undo_err)[:120]})")
+        facts = {k: v for k, v in progress.items() if k != "ids"}
+        facts["error"] = getattr(err, "code", type(err).__name__)
+        return Result(UPDATE_FAILED, reasons, facts)
+    facts.pop("ids", None)
+    if facts.pop("unchanged", False):
+        return Result(ALREADY_CURRENT, [f"The Dell's AI already uses instructions {req.instructions}; nothing changed."],
+                      facts)
+    return Result(UPDATE_DONE, [f"The Dell's AI now uses instructions {req.instructions}. It explains; it cannot "
+                                "switch anything."], facts)

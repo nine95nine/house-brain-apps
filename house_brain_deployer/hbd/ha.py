@@ -113,8 +113,14 @@ DELL_URL_SHA256 = "bedd6e2084c4a5261b4412d41a06b8543aa7c5d18dbddf9445c82540779a1
 DELL_MODEL = "qwen3:4b-instruct-2507-q4_K_M"
 DELL_AGENT_NAME = "House Brain (Dell)"
 DELL_PIPELINE = "House Brain (Dell)"
-DELL_INSTRUCTIONS_FILE = "dell_ai_instructions_v1_1_R2.txt"   # the reviewed .jinja bytes (the store admits .txt)
-DELL_INSTRUCTIONS_SHA256 = "148029f5e36a7270b8c3f879856cc92f5d2138a42a3dc0be8bf5947072c1be87"   # owner-approved bytes
+# The reviewed .jinja bytes (the store admits .txt), each pinned to the bytes the owner approved. 0.3.66 (P3d): 1.1-R3
+# is the version a new set-up uses; 1.1-R2 stays pinned so the update request can put it back (Undo).
+DELL_INSTRUCTIONS = {
+    "1.1-R2": ("dell_ai_instructions_v1_1_R2.txt", "148029f5e36a7270b8c3f879856cc92f5d2138a42a3dc0be8bf5947072c1be87"),
+    "1.1-R3": ("dell_ai_instructions_v1_1_R3.txt", "35a91e069c6458adcf42da234adf686c6418e1e4b57fe014c85898ff4eb3be91"),
+}
+DELL_INSTRUCTIONS_CURRENT = "1.1-R3"
+DELL_INSTRUCTIONS_FILE, DELL_INSTRUCTIONS_SHA256 = DELL_INSTRUCTIONS[DELL_INSTRUCTIONS_CURRENT]
 DELL_VERIFY_TEXT = "In one short sentence: is anything in the house needing attention right now?"
 # The Ollama conversation subentry form (core ollama/config_flow.py ollama_config_option_schema, 2026.12.3 = dev):
 # name and model required; prompt, llm_hass_api, num_ctx, max_history, keep_alive, think optional.
@@ -128,25 +134,42 @@ def dell_url_ok(url: Any) -> bool:
             and hmac.compare_digest(hashlib.sha256(url.encode("utf-8")).hexdigest(), DELL_URL_SHA256))
 
 
-def _read_dell_instructions() -> str | None:
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), DELL_INSTRUCTIONS_FILE)
+def _read_dell_instructions(version: str = DELL_INSTRUCTIONS_CURRENT) -> str | None:
+    if version not in DELL_INSTRUCTIONS:
+        return None
+    name, pinned = DELL_INSTRUCTIONS[version]
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
     try:
         with open(path, "rb") as fh:
             raw = fh.read()
     except OSError:
         return None
-    if hashlib.sha256(raw).hexdigest() != DELL_INSTRUCTIONS_SHA256:
+    if hashlib.sha256(raw).hexdigest() != pinned:
         return None
     return raw.decode("utf-8")
 
 
-def dell_subentry_body() -> dict:
-    """The one Dell agent: the approved instructions, the pinned model, NO llm_hass_api key (no AI tools)."""
-    text = _read_dell_instructions()
+def dell_instructions_version(text: Any) -> str | None:
+    """0.3.66: which pinned version these exact instructions are (None = not one the owner approved)."""
+    if not isinstance(text, str):
+        return None
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return next((v for v, (_n, pinned) in DELL_INSTRUCTIONS.items() if hmac.compare_digest(digest, pinned)), None)
+
+
+def dell_reconfigure_body(version: str = DELL_INSTRUCTIONS_CURRENT) -> dict:
+    """0.3.66: the re-save of the existing Dell agent (Home Assistant's reconfigure form has no name field): the
+    approved instructions of ``version``, the pinned model and settings, NO llm_hass_api key (no AI tools)."""
+    text = _read_dell_instructions(version)
     if text is None:
         raise ForbiddenCall("Dell instructions missing or not the approved bytes")
-    return {"name": DELL_AGENT_NAME, "model": DELL_MODEL, "prompt": text, "num_ctx": 8192, "max_history": 20,
-            "keep_alive": -1, "think": False}
+    return {"model": DELL_MODEL, "prompt": text, "num_ctx": 8192, "max_history": 20, "keep_alive": -1,
+            "think": False}
+
+
+def dell_subentry_body() -> dict:
+    """The one Dell agent: the approved instructions, the pinned model, NO llm_hass_api key (no AI tools)."""
+    return {"name": DELL_AGENT_NAME, **dell_reconfigure_body()}
 
 
 def companion_url_ok(url: Any) -> bool:
@@ -210,7 +233,9 @@ def _body_guard(method: str, path: str, body: Any) -> None:
     elif _SUB_FLOW.fullmatch(path):
         # The re-save that removes control: recommended settings, the Companion model, and NO llm_hass_api key.
         # 0.3.65: or the one Dell agent body (approved instructions, pinned model, NO llm_hass_api key).
-        if body != {"recommended": True, "chat_model": COMPANION_MODEL} and body != dell_subentry_body():
+        # 0.3.66: or the re-save of the existing Dell agent with one of the pinned instruction versions.
+        if (body != {"recommended": True, "chat_model": COMPANION_MODEL} and body != dell_subentry_body()
+                and not any(body == dell_reconfigure_body(v) for v in DELL_INSTRUCTIONS)):
             raise ForbiddenCall("subentry step must be exactly recommended + model (no control API)")
     elif path == "/core/api/services/conversation/process?return_response":
         if (not isinstance(body, dict) or set(body) != {"text", "agent_id"} or body["text"] != DELL_VERIFY_TEXT

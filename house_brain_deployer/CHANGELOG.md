@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.3.66 — 2026-12-21: a dashboard button for the Dell's AI, and the Dell learns about the pool
+
+**What changed.**
+- The Deployer can now add a button to a dashboard that opens Assist straight on "House Brain (Dell)", so you tap
+  once instead of typing "Ask the Dell". It only allows a button for that one assistant, and only while that
+  assistant cannot control anything.
+- New Dell instructions (version 1.1-R3) can be switched on after your Approve. The Dell now gets the pool water
+  temperature, the pool water verdict and the pool summary. It says "I don't have that reading" for something it is
+  not told, and includes pool problems when you ask whether anything is wrong.
+
+**Why it helps you.** On December 21 the Dell said the pool temperature was "unavailable" (it was never told it) and
+said nothing was wrong while the pool sanitizer was very low. Both are fixed by giving it those facts.
+
+**Anything to watch.**
+- Each change still asks you first: one Approve for the new instructions, one for the button.
+- If the Dell's assistant ever gets device control, the button is refused, and the instructions update stops.
+- If the Dell does not answer its test question after the update, the old instructions are put back by themselves.
+
+<details><summary>Technical details</summary>
+
+Not merged, published, installed or live qualified merely because this changelog is present. Review (R3, two passes):
+`docs/validation/DELL_BUTTON_AND_MORE_HOUSE_DATA_DESIGN_REVIEW_2026-12-21.md` (MB-HOST-11). Built on 0.3.65.
+- D5 (`hbd/dashboard_d5.py`): one more action, `assist`, shape exactly `{"action": "assist", "pipeline_id":
+  <26 lower-case letters/digits>}` plus an optional boolean `start_listening`. "last_used" and "preferred" are refused.
+  `dashboard_d5_runner._assist_check` reads the live pipelines before the tap and again after it: every assist
+  pipeline the change adds must be named "House Brain (Dell)" and its agent must not report the CONTROL feature
+  (`ASSIST_PIPELINE_NOT_THE_DELL`, `ASSIST_AGENT_CAN_CONTROL`). The owner's tap text says what the button opens.
+- New closed request kind `house_brain_dell_ai_update_request.v1` (`hbd/dell_ai_update.py`): keys `schema`,
+  `request_id`, `requested_by`, `tracking_issue`, `instructions` ("1.1-R3", or "1.1-R2" to undo). It finds the one
+  Ollama conversation agent titled "House Brain (Dell)", reads Home Assistant's re-configure form first (known
+  fields, model downloaded, no AI tools selected, the current instructions one of the pinned versions), saves the
+  pinned body with no `llm_hass_api`, checks CONTROL off and asks the fixed question; on failure it saves the version
+  it found back. Outcomes `DELL_AI_UPDATE_DONE`, `DELL_AI_UPDATE_FAILED`, `DELL_AI_ALREADY_CURRENT` (history admission
+  in this release).
+- `hbd/ha.py`: `DELL_INSTRUCTIONS` pins 1.1-R2 (`148029f5…be87`) and 1.1-R3 (`35a91e06…be91`, shipped as
+  `hbd/dell_ai_instructions_v1_1_R3.txt`, byte-identical to the reviewed candidate); a new set-up uses 1.1-R3.
+  `_body_guard` admits the re-save body of either pinned version and nothing else.
+- Tests: `tests/house_brain_deployer/test_dell_ai_update.py`, `tests/test_hbd_dashboard_d5_assist.py`; the core
+  fence test now declares `conversation.process` (added in 0.3.65 without a declaration).
+
+</details>
+
 ## 0.3.65 — 2026-12-21: connect Home Assistant to the AI on the Dell laptop, in one tap
 
 **What changed.** The Deployer can now connect Home Assistant to the AI running on your Dell laptop. After you tap

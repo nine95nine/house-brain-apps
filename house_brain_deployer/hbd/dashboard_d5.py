@@ -107,6 +107,12 @@ R2_CARD_TYPES = frozenset({"markdown", "heading", "tile", "entities", "glance", 
                            "history-graph", "weather-forecast", "conditional", "grid", "vertical-stack",
                            "horizontal-stack"})
 R2_SAFE_ACTIONS = frozenset({"more-info", "none", "navigate"})
+# 0.3.66 (MB-HOST-11, review DELL_BUTTON_AND_MORE_HOUSE_DATA_DESIGN_REVIEW_2026-12-21 L4/M1): one more action, "assist",
+# which only opens the Assist dialog. It must name ONE pipeline id explicitly (the frontend default "last_used", and
+# "preferred", are refused: they would open whatever the phone used last), and the runner admits it only when that
+# live pipeline is "House Brain (Dell)" and its agent cannot control the house (dashboard_d5_runner._assist_check).
+ASSIST_ACTION = "assist"
+RE_PIPELINE_ID = re.compile(r"^[0-9a-z]{26}$")
 R2_ACTION_KEYS = frozenset({"tap_action", "hold_action", "double_tap_action", "icon_tap_action",
                             "icon_hold_action", "icon_double_tap_action"})
 R2_FORBIDDEN_KEYS = frozenset({"service", "perform_action", "service_data", "target", "url", "url_path",
@@ -375,6 +381,13 @@ def _display_only(node, *, root=False, depth=0) -> None:
 def _r2_actions(card: dict, entities: set, allowed: frozenset) -> None:
     for key in R2_ACTION_KEYS & set(card):
         act = card[key]
+        if isinstance(act, dict) and act.get("action") == ASSIST_ACTION:
+            _refuse_if(not {"action", "pipeline_id"} <= set(act)
+                       or set(act) - {"action", "pipeline_id", "start_listening"}
+                       or not isinstance(act["pipeline_id"], str) or not RE_PIPELINE_ID.fullmatch(act["pipeline_id"])
+                       or ("start_listening" in act and type(act["start_listening"]) is not bool),
+                       "R2_ASSIST_ACTION_SHAPE")
+            continue
         _refuse_if(not isinstance(act, dict) or set(act) - {"action", "navigation_path"}
                    or act.get("action") not in R2_SAFE_ACTIONS, "R2_ACTION_NOT_DISPLAY_ONLY")
         if act["action"] == "navigate":
@@ -812,6 +825,26 @@ def inventory(subtrees) -> dict:
     controls = {e for e in entities if e.split(".", 1)[0] in ACTUATOR_DOMAINS}
     return {"entities": sorted(entities), "controls": sorted(controls), "actions": sorted(actions),
             "templates": flags["templates"], "custom_cards": flags["custom_cards"]}
+
+
+def assist_pipelines(config) -> set:
+    """0.3.66: every pipeline id an "assist" action in this config opens (any depth, any action key; an assist
+    action without an explicit id counts as "" so the runner refuses it)."""
+    found: set = set()
+
+    def walk(node, depth=0):
+        _refuse_if(depth > 48, "DEPTH")
+        if isinstance(node, dict):
+            if node.get("action") == ASSIST_ACTION:
+                pid = node.get("pipeline_id")
+                found.add(pid if isinstance(pid, str) else "")
+            for v in node.values():
+                walk(v, depth + 1)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, depth + 1)
+    walk(config)
+    return found
 
 
 NAV_KEYS = ("navigation_path", "back_path")

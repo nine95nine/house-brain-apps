@@ -17,6 +17,18 @@ lease (and, if Home Assistant was already restarted, it is restarted once more o
 If the write lease is lost, it stops touching files and keeps the recovery intent for a fresh,
 authorized recovery. You get a result notification.
 
+## Dell AI instructions update and dashboard button (source v0.3.66)
+
+One closed request switches the Dell agent's instructions to another approved version ("1.1-R3" adds the pool
+temperature, pool water verdict and pool summary; "1.1-R2" puts the old one back), after you tap Approve. It reads
+the agent's settings first and stops, changing nothing, if the agent has AI tools selected, uses another model, or
+holds instructions that are not an approved version. It asks the agent one test question afterwards; if there is no
+answer, the old instructions are put back.
+
+Dashboard changes can now add a button that opens Assist on "House Brain (Dell)". The button must name that one
+assistant; the Deployer checks, before your tap and again after it, that the assistant is the Dell's and cannot
+control anything.
+
 ## Dell AI set-up (source v0.3.65)
 
 One closed request connects Home Assistant to the AI on the Dell laptop (at its reserved home address), after you tap

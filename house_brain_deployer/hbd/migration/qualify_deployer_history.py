@@ -40,6 +40,8 @@ OUTCOMES = {"SUCCEEDED", "DRY_RUN_OK", "DRY_RUN_BLOCKED", "ALREADY_APPLIED", "RE
             # result cannot hold later starts (the 0.3.33 failure). Kept above the 0.3.53 line, which a mutant
             # anchors on (tests/house_brain_deployer/mutation_d5_0352.py M53-09).
             "DELL_AI_SETUP_DONE", "DELL_AI_SETUP_FAILED", "DELL_AI_ALREADY_SET_UP",
+            # 0.3.66 (MB-HOST-11 P3d): the Dell instructions update, admitted in the same release.
+            "DELL_AI_UPDATE_DONE", "DELL_AI_UPDATE_FAILED", "DELL_AI_ALREADY_CURRENT",
             # 0.3.53: promote (byte-for-byte copy between D5-owned dashboards) and adopt (no write).
             "D5_DASHBOARD_PROMOTED", "D5_DASHBOARD_ADOPTED"}
 STAGES = {"DEPLOY", "DRYRUN", "RESTART", "ROLLBACK", "LOOKUP"}

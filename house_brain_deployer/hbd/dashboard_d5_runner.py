@@ -14,7 +14,8 @@ from __future__ import annotations
 
 from . import approval, dashboard_d5, dashboard_d5_owned, dashboard_d5_recovery, dashboards
 from .engine import Result, REJECTED, TIMED_OUT, FAILED_MANUAL
-from .ha import HAError, dashboard_storage_id_matches
+from .companion_setup import CONTROL_FEATURE
+from .ha import DELL_PIPELINE, RE_CONVERSATION_ENTITY, HAError, dashboard_storage_id_matches
 
 PATCHED = "D5_DASHBOARD_PATCHED"
 CREATED = "D5_DASHBOARD_CREATED"
@@ -112,10 +113,37 @@ def _preview_live(engine, req, owned_sha=None, source_owned_sha=None):
                     raise dashboard_d5.D5Refused("SOURCE_PROVENANCE_HASH_MISMATCH")
             source = dashboards.read_config(engine.ha, req.source_dashboard)
         candidate = dashboard_d5.preview(req, before, source)
+        _assist_check(engine.ha, before, candidate)
         return before, candidate, source
     if current is not None:
         raise dashboard_d5.D5Refused("CREATE_TARGET_EXISTS")
-    return None, dashboard_d5.preview(req, None), None
+    candidate = dashboard_d5.preview(req, None)
+    _assist_check(engine.ha, None, candidate)
+    return None, candidate, None
+
+
+def new_assist_pipelines(before, candidate) -> set:
+    return dashboard_d5.assist_pipelines(candidate) - (dashboard_d5.assist_pipelines(before) if before else set())
+
+
+def _assist_check(ha, before, candidate) -> None:
+    """0.3.66: an "assist" action the change ADDS may open only the live "House Brain (Dell)" pipeline, and only while
+    that pipeline's agent cannot control the house. Read live before the owner's tap and again after it."""
+    added = new_assist_pipelines(before, candidate)
+    if not added:
+        return
+    listed = ha.ws_once({"type": "assist_pipeline/pipeline/list"}) or {}
+    pipelines = {p.get("id"): p for p in listed.get("pipelines") or [] if isinstance(p, dict)}
+    for pid in sorted(added):
+        pipe = pipelines.get(pid)
+        if not pipe or pipe.get("name") != DELL_PIPELINE:
+            raise dashboard_d5.D5Refused("ASSIST_PIPELINE_NOT_THE_DELL")
+        agent = str(pipe.get("conversation_engine"))
+        if not RE_CONVERSATION_ENTITY.fullmatch(agent):
+            raise dashboard_d5.D5Refused("ASSIST_AGENT_SHAPE")
+        features = ((ha.get_state(agent) or {}).get("attributes") or {}).get("supported_features")
+        if not isinstance(features, int) or features & CONTROL_FEATURE:
+            raise dashboard_d5.D5Refused("ASSIST_AGENT_CAN_CONTROL")
 
 
 def _compact(ids) -> str:
@@ -127,9 +155,12 @@ def _compact(ids) -> str:
     return "; ".join(f"{d}: {', '.join(v)}" for d, v in groups.items())
 
 
-def _message(req, before, source) -> str:
+def _message(req, before, source, candidate=None) -> str:
     """The owner's phone text. Every control the change brings is listed; too long = refused, never cut."""
     head = f"{req.request_id} by {req.requested_by}\nDashboard: {req.dashboard}\n"
+    if candidate is not None and new_assist_pipelines(before, candidate):
+        # 0.3.66: _assist_check has proved each one is the Dell's explain-only pipeline.
+        head += f"Adds a button that opens Assist on \"{DELL_PIPELINE}\" (explains only; cannot control anything).\n"
     tail = (("Backup first; Undo kept. " if req.kind in dashboard_d5.REWRITE_KINDS
              else "" if req.kind == "adopt" else "Backup first. ")
             + "No restart, package install or device control. An AI's claimed approval is not trusted.")
@@ -277,7 +308,7 @@ def run(engine, req: dashboard_d5.D5Request, data_dir: str, dry_run: bool, *,
             if req.kind == "promote":
                 source_owned_sha = provenance(req.source_provenance_request_id, req.source_dashboard)
         before, candidate, source = _preview_live(engine, req, owned_sha, source_owned_sha)
-        message = _message(req, before, source)
+        message = _message(req, before, source, candidate)
     except Exception as err:  # noqa: BLE001 - fail closed before owner prompt
         return Result(FAILED, ["D5 preliminary validation: " + str(_errcode(err))[:80]])
     target = req.dashboard

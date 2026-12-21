@@ -29,6 +29,7 @@ from . import (
     dashboard_snapshot,
     dashboards,
     dell_ai_setup,
+    dell_ai_update,
     diagnose,
     forensics,
     ghauth,
@@ -695,6 +696,27 @@ class Service:
             self._offer_lift()
             return
         result = dell_ai_setup.run(self.ensure_engine(), req, self.o.dry_run)
+        self.finish(request_id, req.digest, req.tracking_issue, result, key=key)
+
+    def _dell_update(self, request_id: str, raw: bytes, digest: str, key: str) -> None:
+        """0.3.66 (MB-HOST-11 P3d): the owner-approved swap of the Dell agent's instructions to a pinned version."""
+        try:
+            req = dell_ai_update.parse(raw)
+        except ManifestError as err:
+            self.finish(request_id, digest, None, Result(REFUSED, [f"dell_ai_update: {err.code}"]), key=key)
+            return
+        if req.request_id != request_id:
+            self.finish(request_id, digest, req.tracking_issue,
+                        Result(REFUSED, ["request_id does not match its directory"]), key=key)
+            return
+        limited = self._limit_reason(request_id)
+        if limited:
+            self.j.audit(request_id, "RATE_LIMITED")
+            self.diag.add(limited)
+            self._announce_hold(limited, req.tracking_issue)
+            self._offer_lift()
+            return
+        result = dell_ai_update.run(self.ensure_engine(), req, self.o.dry_run)
         self.finish(request_id, req.digest, req.tracking_issue, result, key=key)
 
     def _dashboard(self, request_id: str, raw: bytes, digest: str, key: str) -> None:
@@ -1435,6 +1457,7 @@ class Service:
             d5 = dashboard_d5.is_d5(raw)            # 0.3.50: closed dashboard create/patch; 0.3.52 replace/transplant
             integration = integration_install.is_request(raw)   # 0.3.58: the weather add-on install (a change)
             dell = dell_ai_setup.is_request(raw)    # 0.3.65: the Dell AI agent set-up (a change, owner-approved)
+            dell_update = dell_ai_update.is_request(raw)   # 0.3.66: the Dell instructions swap (a change)
             if selected and legacy != legacy_migrate.UNSELECT:
                 # A selection waits for the next start; new results would not be in the moved history.
                 self.diag.add(diagnose.Reason("LEGACY_SELECTED_WAITING", diagnose.HOLD,
@@ -1446,7 +1469,7 @@ class Service:
             lookup = lookup or dash is not None or d5
             # lookups are read-only in both modes; the Companion set-up changes Home Assistant, so it is keyed per mode
             key = request_id if lookup and companion != "setup" else self.key(request_id)
-            if dash in ("rename", "undo") or d5 or integration or dell:
+            if dash in ("rename", "undo") or d5 or integration or dell or dell_update:
                 key = self.key(request_id)   # dashboard writes preserve dry-run ID separation
             seen = ledger.get(key)
             if seen:
@@ -1467,6 +1490,9 @@ class Service:
                 return  # at most one request per poll
             if dell:
                 self._dell(request_id, raw, digest, key)
+                return  # at most one request per poll
+            if dell_update:
+                self._dell_update(request_id, raw, digest, key)
                 return  # at most one request per poll
             if lookup:
                 if enroll:
