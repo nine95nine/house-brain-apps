@@ -28,13 +28,21 @@ COMPLETION = "COMPLETION.json"
 
 ADOPT_RE = re.compile(r"^(journal|packages):[0-9]{1,20}>[0-9]{1,20}(;packages:[0-9]{1,20}>[0-9]{1,20})?$")
 _ADOPT = [""]   # 0.3.71: the owner's App option adopt_recreated_folder, set once by main before the start check
+_ADOPTED = [""]   # 0.3.73: the key the last start check actually used ("" when it adopted nothing)
 
 
 def set_adoption(value) -> bool:
-    """0.3.71: record the owner's one-time adoption key; anything that is not an exact key is ignored (False)."""
-    ok = isinstance(value, str) and len(value) <= 120 and bool(ADOPT_RE.match(value))
+    """0.3.71: record the owner's one-time adoption key; anything that is not an exact key is ignored (False).
+    0.3.73 (MB-FABRIC-119 F6): the whole value must be the key (fullmatch: a trailing newline is not a key)."""
+    ok = isinstance(value, str) and len(value) <= 120 and bool(ADOPT_RE.fullmatch(value))
     _ADOPT[0] = value if ok else ""
     return ok
+
+
+def adopted() -> str:
+    """0.3.73 (MB-FABRIC-119 F5): the key the last start check used to adopt a recreated folder, or "". main shows it
+    on the status entity and in the App-started audit line on every start, so a kept key is never silent."""
+    return _ADOPTED[0]
 
 
 def _same_roots(recorded_journal, journal_st, recorded_packages, packages_st) -> str | None:
@@ -47,6 +55,7 @@ def _same_roots(recorded_journal, journal_st, recorded_packages, packages_st) ->
     accepted only when the owner has put that exact key (``packages:185934>201999``) in the App option
     adopt_recreated_folder; every content check after this one still runs (backups, baseline, history kept, drift).
     Returns the adopted key, or None when nothing was adopted."""
+    _ADOPTED[0] = ""
     old_j, old_p = list(recorded_journal), list(recorded_packages)
     now_j, now_p = [journal_st.st_dev, journal_st.st_ino], [packages_st.st_dev, packages_st.st_ino]
     if len(old_j) != 2 or len(old_p) != 2 or not all(type(v) is int for v in old_j + old_p):
@@ -65,6 +74,7 @@ def _same_roots(recorded_journal, journal_st, recorded_packages, packages_st) ->
     if _ADOPT[0] and _ADOPT[0] == key:
         logging.getLogger(__name__).warning("start check: recreated folder adopted by the owner's key %s; every "
                                             "content check still runs", key)
+        _ADOPTED[0] = key
         return key
     raise WorkingError("DIRECTORY_REPLACED:inode:" + key)
 

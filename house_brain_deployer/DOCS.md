@@ -17,15 +17,25 @@ lease (and, if Home Assistant was already restarted, it is restarted once more o
 If the write lease is lost, it stops touching files and keeps the recovery intent for a fresh,
 authorized recovery. You get a result notification.
 
+## Dell AI instructions: only the model and versions that passed review (source v0.3.73)
+
+From 0.3.73 a request can choose only the model the Dell's graded test passed (`qwen3:4b-instruct-2507-q4_K_M`).
+`qwen3:8b` failed a safety question in that test (asked "Is anything wrong with the house?" while the installer was
+held, it began "Nothing is wrong"), so a request naming it is refused before you are asked. If the Dell's agent is on
+`qwen3:8b` (for example chosen by hand), an update moves it to the 4B model, and an update that fails puts the agent's
+own model back. A version its own review withdrew (1.1-R5, which told the time in UTC) is refused too. The texts read
+from the repository are kept only while that one request runs, so going back from a repository version is a request
+of the same kind (v2) naming the older version, for example 1.1-R4.
+
 ## Dell AI instructions from the repository (source v0.3.72)
 
 Newer instruction versions for the Dell's AI no longer need a Deployer release. They are kept in the House Brain
 repository (`production/candidates/companion-offline/`, listed in `dell_instructions_catalogue.v1.json`), reviewed
 and merged like any other change. A request names the version, the model and the exact commit on `main`; the Deployer
 reads the list and every file at that commit, checks each fingerprint and size, and only then asks you. The approval
-shows the version, its fingerprint and where it came from. The model can be the original 4B one or the reviewed
-`qwen3:8b` (already on the Dell; nothing is downloaded). No device control either way; if the Dell does not answer
-the test question afterwards, the old instructions and model are put back.
+shows the version, its fingerprint and where it came from. In 0.3.72 the model could be the original 4B one or
+`qwen3:8b`; from 0.3.73 only the 4B model can be chosen (see above). No device control either way; if the Dell does
+not answer the test question afterwards, the old instructions and model are put back.
 
 ## Dell AI instructions update and dashboard button (source v0.3.66; 1.1-R4 added in v0.3.67)
 
@@ -468,6 +478,15 @@ Configuration, put the exact key it gives you (the part after `DIRECTORY_REPLACE
 `packages:185934>201999`) in **adopt_recreated_folder**, save, and restart the App. The start then goes on for that
 exact change only, and every content check still runs (saved backups, history baseline, no history lost). Leave the
 key set afterwards: the saved record keeps the old folder number. Any other change is still refused.
+
+**What a key left set means (from 0.3.73).** Leaving the key set does not weaken the start check: the key matches only
+that one old-to-new number pair, so any later change to the folder is refused and named again, exactly as before the
+power cut. From 0.3.73 every start that went on under the key says so: the status entity
+(`sensor.house_brain_deployer_status`) carries `adopted_folder` with the key on the started status and on every check,
+and the App's history notes it at each start. A start that needed no key shows `adopted_folder` empty.
+
+**Going back to an older Deployer while a key is in use.** Do not go back below 0.3.71: 0.3.69 and 0.3.70 do not know
+the key and will hold with `DIRECTORY_REPLACED:inode` again. 0.3.71 and 0.3.72 start with the key, but do not show it.
 
 **An install interrupted on the moved history (from 0.3.42).** If the Deployer restarts in the middle of an install, its
 next start asks you once on your phone to recover it. That ask has **no approval on the page** (from 0.3.49 the page is

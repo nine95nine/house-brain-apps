@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.3.73 — 2026-12-22: the full review of 0.3.70 to 0.3.72, its findings built in
+
+**What changed.** Your full improvement prompt (R3) was run on what 0.3.70, 0.3.71 and 0.3.72 changed (start after a
+power cut, the folder key, and Dell instructions from the repository). Five things it found are fixed here:
+the Dell's AI can no longer be switched to `qwen3:8b`, the model that failed a safety question in the Dell's graded
+test (0.3.72 still offered it as "reviewed"); the withdrawn instructions 1.1-R5 can no longer be asked for; texts read
+from the repository are forgotten as soon as their one request ends; a repository list that disagrees with a version
+built into this App is refused; and a start that went on under your folder key now says so every time.
+
+**Why it helps you.** An approval can no longer offer you a model or a version that its own review turned down, and
+your folder key, which you chose to leave on, is never silent: the status shows when it was used.
+
+**Anything to watch.** Nothing to set and nothing changes on the house by itself. Keep `adopt_recreated_folder` as it
+is. The status entity gains one attribute, `adopted_folder`. Going back from a repository version of the Dell's
+instructions is now always a request of the newer kind (v2).
+
+<details><summary>Technical details</summary>
+
+`ha.DELL_SELECTABLE_MODELS = (DELL_MODEL,)`: a v2 request's `model` must be in it (`PATTERN model`); `DELL_MODELS`
+(4B, `qwen3:8b`) still decides what an agent may hold, what the body guard admits and what an undo puts back.
+`ha.DELL_WITHDRAWN = {"1.1-R5"}`: a v2 request naming it is refused (`PATTERN instructions`). `dell_ai_update.run`
+clears the registered catalogue texts in a `finally` (one run only, as the 0.3.72 design said). `load_catalogue`
+refuses `CATALOGUE_TEXT_HASH` when an entry for a pinned label has other bytes. `deployer_working_journal`:
+`set_adoption` uses `fullmatch`; `adopted()` returns the key the last start check used; `main` puts it on the STARTED
+status (`adopted_folder`, only when set), in `health()` (always) and in the `APP_STARTED` audit line. No new reason
+code, option, permission or AppArmor change. Record
+`docs/validation/DEPLOYER_0_3_73_FULL_R3_DESIGN_REVIEW_2026-12-22.md` (MB-FABRIC-119). Built on 0.3.72.
+
+</details>
+
 ## 0.3.72 — 2026-12-22: Dell instruction updates without a new Deployer release
 
 **What changed.** New instructions for the house computer (the Dell's AI) can now come straight from the House

@@ -124,9 +124,18 @@ DELL_INSTRUCTIONS = {
 DELL_INSTRUCTIONS_CURRENT = "1.1-R4"
 DELL_INSTRUCTIONS_FILE, DELL_INSTRUCTIONS_SHA256 = DELL_INSTRUCTIONS[DELL_INSTRUCTIONS_CURRENT]
 # 0.3.72 (G1, DELL_INSTRUCTIONS_FROM_REPO_DESIGN_REVIEW_2026-12-22.md): newer instruction versions come from the
-# repository's catalogue at a commit on main, each checked by its SHA-256, registered for one run only. The model may
-# be one of these reviewed models (G5: qwen3:8b passed 15/15, R4 review Q12); a set-up still uses DELL_MODEL.
+# repository's catalogue at a commit on main, each checked by its SHA-256, registered for one run only (0.3.73:
+# cleared when the run ends). The agent may hold one of these reviewed models (G5: qwen3:8b passed 15/15, R4 review
+# Q12, later failed DellAI v5 C16, see DELL_SELECTABLE_MODELS); a set-up still uses DELL_MODEL.
 DELL_MODELS = (DELL_MODEL, "qwen3:8b")
+# 0.3.73 (MB-FABRIC-119 F1, DEPLOYER_0_3_73_FULL_R3_DESIGN_REVIEW_2026-12-22.md): an update request may CHOOSE only a
+# model the graded Dell test found eligible. DellAI v5 (DELL_INSTRUCTIONS_1_1_R6_DESIGN_REVIEW_2026-12-22.md) failed
+# qwen3:8b on safety question C16, so it stays in DELL_MODELS (an agent on it is still read, switched back and put
+# back by an undo) but a request can no longer select it.
+DELL_SELECTABLE_MODELS = (DELL_MODEL,)
+# 0.3.73 (F2): catalogue versions their own review withdrew. A request naming one is refused before anything is asked.
+# 1.1-R5 told the time in UTC as if it were local (R6 review P1: "must not be installed").
+DELL_WITHDRAWN = frozenset({"1.1-R5"})
 RE_DELL_LABEL = re.compile(r"^1\.1-R[0-9]{1,3}$")
 DELL_MAX_TEXT = 16384
 _DELL_REPO: dict[str, str] = {}

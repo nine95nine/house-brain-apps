@@ -1321,6 +1321,8 @@ class Service:
             "heartbeat_at": int(time.time()), "started_at": int(self.started_at), "loop_errors": self.loop_errors,
             "page_ok": self.page.page_ok() if self.page is not None else None,
             "previous_run": self.forensics.previous.get("verdict") if self.forensics is not None else None,
+            # 0.3.73 (MB-FABRIC-119 F5): the owner's adoption key this start used ("" when none), on every health post
+            "adopted_folder": working_journal_adopted(),
         }
 
     def _close_poll(self) -> None:
@@ -1810,6 +1812,12 @@ def working_journal_adoption() -> str:
     return deployer_working_journal._ADOPT[0]
 
 
+def working_journal_adopted() -> str:
+    """0.3.73 (MB-FABRIC-119 F5): the key the start check actually used to adopt a recreated folder, or ""."""
+    from .migration import deployer_working_journal
+    return deployer_working_journal.adopted()
+
+
 def apply_adoption_option(options_path: str) -> str:
     """0.3.71: hand the owner's adopt_recreated_folder key to the start check before it runs.
 
@@ -1937,9 +1945,15 @@ def main(stop: threading.Event | None = None) -> int:
                  "%s of %s installs asked in the last 24 h", o.github_repo, o.requests_branch,
                  ",".join(o.source_ref_allowlist), o.notify_service, o.owner_username, o.poll_seconds,
                  len(service.j.approval_times_since(86400, INSTALL_STAGES)), o.max_approval_requests_per_day)
-        service.status("STARTED", {"version": VERSION, "dry_run": service.o.dry_run})
+        # 0.3.73 (MB-FABRIC-119 F5): a start that went on under the owner's adopt_recreated_folder key says so on the
+        # status entity and in the audit line, every start, so a key left set (as the owner chose) is never silent.
+        adopted_key = working_journal_adopted()
+        started = {"version": VERSION, "dry_run": service.o.dry_run}
+        if adopted_key:
+            started["adopted_folder"] = adopted_key
+        service.status("STARTED", started)
         service.j.audit("-", "APP_STARTED", version=VERSION, boot_id=service.boot_id, run=service.run_id,
-                        previous_run=str(previous.get("verdict", ""))[:80])
+                        previous_run=str(previous.get("verdict", ""))[:80], adopted_folder=adopted_key)
         service.beat(force=True)
         report_previous_run(service, note)
         _install_stop_handlers(stop, service)

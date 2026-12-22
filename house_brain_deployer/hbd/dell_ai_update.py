@@ -30,8 +30,8 @@ from .dell_ai_setup import MAX_ANSWER_CHARS, VERIFY_SECONDS, _answer_text
 import re
 
 from .ha import (DELL_AGENT_NAME, DELL_DOMAIN, DELL_FORM_FIELDS, DELL_INSTRUCTIONS, DELL_MAX_TEXT, DELL_MODEL,
-                 DELL_MODELS, RE_CONVERSATION_ENTITY, RE_DELL_LABEL, RE_ENTRY_ID, dell_instructions_version,
-                 dell_reconfigure_body, register_dell_texts)
+                 DELL_MODELS, DELL_SELECTABLE_MODELS, DELL_WITHDRAWN, RE_CONVERSATION_ENTITY, RE_DELL_LABEL,
+                 RE_ENTRY_ID, dell_instructions_version, dell_reconfigure_body, register_dell_texts)
 from .manifest import RE_REQUEST_ID, REQUESTERS, ManifestError
 
 SCHEMA = "house_brain_dell_ai_update_request.v1"
@@ -111,9 +111,12 @@ def parse(raw_bytes: bytes) -> UpdateRequest:
     if isinstance(issue, bool) or not isinstance(issue, int) or not 1 <= issue <= 10_000_000:
         raise ManifestError("RANGE", "tracking_issue")
     if v2:
-        if not isinstance(data["instructions"], str) or not RE_DELL_LABEL.fullmatch(data["instructions"]):
+        # 0.3.73 (MB-FABRIC-119 F2): a version its own review withdrew is refused before anything is read or asked.
+        if (not isinstance(data["instructions"], str) or not RE_DELL_LABEL.fullmatch(data["instructions"])
+                or data["instructions"] in DELL_WITHDRAWN):
             raise ManifestError("PATTERN", "instructions")
-        if data["model"] not in DELL_MODELS:
+        # 0.3.73 (F1): only a model the graded Dell test found eligible may be chosen (DellAI v5 failed qwen3:8b).
+        if not isinstance(data["model"], str) or data["model"] not in DELL_SELECTABLE_MODELS:
             raise ManifestError("PATTERN", "model")
         if not isinstance(data["catalogue_commit"], str) or not RE_COMMIT.fullmatch(data["catalogue_commit"]):
             raise ManifestError("PATTERN", "catalogue_commit")
@@ -164,7 +167,11 @@ def load_catalogue(gh, commit: str) -> dict:
         except UnicodeDecodeError as err:
             raise SetupError("CATALOGUE_TEXT_UTF8", label) from err
         if label in DELL_INSTRUCTIONS:
-            continue          # a pinned version keeps its pinned bytes; the App's copy wins
+            # a pinned version keeps its pinned bytes; the App's copy wins. 0.3.73 (F4): a catalogue that lists a
+            # pinned label with other bytes contradicts this App, so the whole catalogue is refused.
+            if sha != DELL_INSTRUCTIONS[label][1]:
+                raise SetupError("CATALOGUE_TEXT_HASH", label)
+            continue
         texts[label] = text
         shown[label] = (path, sha, text.count("\n") + 1)
     register_dell_texts(texts)
@@ -283,6 +290,16 @@ def update(ha, version: str, sleep=time.sleep, monotonic=time.monotonic, progres
 
 
 def run(engine, req: UpdateRequest, dry_run: bool):
+    """0.3.73 (MB-FABRIC-119 F3): the catalogue texts registered for this run are cleared when it ends, whatever the
+    outcome, so they are registered for one run only (as the 0.3.72 design said) and no later run, guard or restart
+    depends on what an earlier request read."""
+    try:
+        return _run(engine, req, dry_run)
+    finally:
+        register_dell_texts({})
+
+
+def _run(engine, req: UpdateRequest, dry_run: bool):
     from .engine import REJECTED, TIMED_OUT, Result
 
     engine.j.audit(req.request_id, "RECEIVED", digest=req.digest, requested_by=req.requested_by,
@@ -304,8 +321,7 @@ def run(engine, req: UpdateRequest, dry_run: bool):
     except Exception as err:  # noqa: BLE001 - nothing was asked or changed
         return Result(UPDATE_FAILED, [f"stopped before asking: {net.redact(str(err))[:200]}"],
                       {"error": getattr(err, "code", type(err).__name__)})
-    model_line = ("- same model" if req.model == DELL_MODEL else
-                  f"- model {req.model} (reviewed; already on the Dell, nothing is downloaded)")
+    model_line = f"- model {req.model} (passed the Dell's graded test)"   # 0.3.73 F1: only an eligible model
     message = (f"{req.request_id} from {req.requested_by}\nChange the instructions of the Dell's AI "
                f"(\"{DELL_AGENT_NAME}\") to version {req.instructions} (SHA-256 {sha[:12]}; {source}).\n"
                f"{model_line}, still NO device control\n- nothing is downloaded\n- ask it one test question; "
