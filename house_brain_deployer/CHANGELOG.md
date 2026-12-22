@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.70 — 2026-12-22: fix — the Deployer starts again after a power cut
+
+**What changed.** After the Pi lost power on 21 December the Deployer refused every start with
+"DIRECTORY_REPLACED". When it starts it checks that its two working folders are the same ones it saved, by an ID
+made of a folder number and a disk number. A restart can give the same disk a new number. The Deployer now
+accepts a new disk number only when both folders moved to the same new number together; the folder numbers must
+still match exactly.
+
+**Why it helps you.** The Deployer can run again, so waiting jobs (the Dell's 1.1-R4 instructions) can go ahead.
+If a start check like this ever refuses again, the App no longer just shows "Error": its page says "Held" with
+the reason and your phone gets one notice.
+
+**Anything to watch.** If it still says DIRECTORY_REPLACED, the message now ends in ":inode" or ":device" so the
+cause is plain; send me the log line. Nothing new to approve.
+
+<details><summary>Technical details</summary>
+
+`hbd/migration/deployer_working_journal.py` `_same_roots`: the completion record's `journal_identity` and
+`packages_identity` ([st_dev, st_ino]) must match by inode; st_dev may differ only when both recorded roots shared
+one st_dev and both live roots share one st_dev (whole-disk renumbering). A single root on another device, any inode
+change or a malformed record still refuses (`DIRECTORY_REPLACED:device`, `:inode`, `DIRECTORY_REPLACED`). Live
+evidence: App log 2026-12-21 16:10:59 and 16:53:55 Arizona. Test `test_reboot_renumbered_disk_still_starts`; the old
+exact check fails it (mutant killed). `hbd/main.py`: any other `WorkingError` refusal now holds like a startup hold
+(page line + one push via `report_startup_held` with `WORKING_REFUSED_NOTE`; `HBD_ONCE=1` still exits 2) instead of a
+bare exit; test `tests/house_brain_deployer/test_working_refusal_holds.py` (old exit fails it). Built on 0.3.69 (the check-time release, PR #2663).
+
+</details>
+
 ## 0.3.69 — 2026-12-21: the long-text check says how long it took
 
 **What changed.** The long-text check added in 0.3.64 now records how long it took on your Raspberry Pi, every time

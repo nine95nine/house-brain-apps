@@ -23,6 +23,27 @@ SELECTOR = "WORKING_JOURNAL.json"
 COMPLETION = "COMPLETION.json"
 
 
+
+def _same_roots(recorded_journal, journal_st, recorded_packages, packages_st) -> None:
+    """The journal and packages folders must be the same directories the preparation recorded.
+
+    0.3.70 (live 2026-12-21, owner power-cycled the Pi: every start refused DIRECTORY_REPLACED): a device number
+    (st_dev) is not stable across a reboot; the kernel can number the same disk differently. The inode numbers must
+    still match exactly. A changed device number is accepted only when both folders were on one device before and are
+    on one device now (the whole disk was renumbered); one folder moved to another device still refuses. The refusal
+    says which part differed (inode or device) so the log shows the cause."""
+    old_j, old_p = list(recorded_journal), list(recorded_packages)
+    now_j, now_p = [journal_st.st_dev, journal_st.st_ino], [packages_st.st_dev, packages_st.st_ino]
+    if len(old_j) != 2 or len(old_p) != 2:
+        raise WorkingError("DIRECTORY_REPLACED")
+    if old_j[1] != now_j[1] or old_p[1] != now_p[1]:
+        raise WorkingError("DIRECTORY_REPLACED:inode")
+    if old_j[0] == now_j[0] and old_p[0] == now_p[0]:
+        return
+    if old_j[0] == old_p[0] and now_j[0] == now_p[0]:
+        return   # the disk was renumbered as a whole (reboot); inodes match
+    raise WorkingError("DIRECTORY_REPLACED:device")
+
 class WorkingError(ValueError):
     """Sanitized reason only."""
 
@@ -325,9 +346,8 @@ class WorkingJournal:
             descriptors.append(journal)
             packages = self._startup_root(packages_root, fence, authorization, root_bindings)
             descriptors.append(packages)
-            _require(completed["journal_identity"] == [os.fstat(journal).st_dev, os.fstat(journal).st_ino]
-                     and completed["packages_identity"] == [os.fstat(packages).st_dev, os.fstat(packages).st_ino],
-                     "DIRECTORY_REPLACED")
+            _same_roots(completed["journal_identity"], os.fstat(journal),
+                        completed["packages_identity"], os.fstat(packages))
             self._backups(packages, completed["backups"], fence)
             baseline = GenerationStore._directory(work, "baseline")
             descriptors.append(baseline)

@@ -1773,7 +1773,11 @@ STARTUP_HELD_NOTE = ("The Deployer found a migration start file it cannot use an
                      "App documentation.")
 
 
-def report_startup_held(code: str, options_path: str) -> None:
+WORKING_REFUSED_NOTE = ("The Deployer's saved working folders did not pass its start check, so it stayed stopped. "
+                        "Nothing was installed or changed. Send this line from the App log to the Deployer chat.")
+
+
+def report_startup_held(code: str, options_path: str, note: str = STARTUP_HELD_NOTE) -> None:
     """D6(c): bounded report of a held startup. Never constructs a Journal, Service, credentials or migration.
 
     The status entity also carries an open install's restart marker; it is never overwritten (that would hide a
@@ -1792,12 +1796,12 @@ def report_startup_held(code: str, options_path: str) -> None:
     if current.get("state") == "HELD" and attrs.get("reason") == code:
         return
     if readable and not attrs.get("txn_marker"):
-        ha.publish_status("HELD", {"reason": code, "version": VERSION, "recovery": STARTUP_HELD_NOTE})
+        ha.publish_status("HELD", {"reason": code, "version": VERSION, "recovery": note})
     try:
         notify = load_options(options_path).notify_service
     except Exception:  # noqa: BLE001 - no valid notify target: the status and the log carry it
         return
-    approval.inform(ha, notify, "House Brain Deployer: startup held", f"{code}. {STARTUP_HELD_NOTE}")
+    approval.inform(ha, notify, "House Brain Deployer: startup held", f"{code}. {note}")
 
 
 STARTUP_ATTEMPTS = 3                  # 0.3.49: an unexpected start failure is tried this many times, then exit 2
@@ -1836,9 +1840,10 @@ def main(stop: threading.Event | None = None) -> int:
         note.close()
         return rc
 
-    def hold(board: ApprovalBoard, code: str) -> int:
-        """A deliberate hold (STARTUP_*/FORWARD_*): stay up so the page can say why; HELD was reported once."""
-        board.set_startup("HELD", f"{code}. {STARTUP_HELD_NOTE}")
+    def hold(board: ApprovalBoard, code: str, why: str = STARTUP_HELD_NOTE) -> int:
+        """A deliberate hold (STARTUP_*/FORWARD_*, and from 0.3.70 any working-journal refusal): stay up so the page
+        can say why; HELD was reported once."""
+        board.set_startup("HELD", f"{code}. {why}")
         _install_stop_handlers(stop, None)
         if os.environ.get("HBD_ONCE") != "1":      # HBD_ONCE=1 (test and one-shot runs): report and exit, as before
             _wait(stop, note, board, float("inf"))
@@ -1866,7 +1871,10 @@ def main(stop: threading.Event | None = None) -> int:
                     report_startup_held(str(err), options_path)
                     return hold(board, str(err))
                 LOG.error("configuration refused: %s", err)
-                return finish(2, f"refused:{type(err).__name__}")
+                # 0.3.70 (live 2026-12-21: DIRECTORY_REPLACED after a power cut showed only "Error" with no page and
+                # no phone notice): say why on the page and once by push, the same bounded way as a startup hold.
+                report_startup_held(str(err)[:120], options_path, WORKING_REFUSED_NOTE)
+                return hold(board, str(err)[:120], WORKING_REFUSED_NOTE)
             except (OptionsError, ValueError) as err:
                 if str(err).startswith("FORWARD_"):
                     LOG.error("startup held: %s", err)
