@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.3.71 — 2026-12-22: the held start says which folder changed, and a safe way to go on
+
+**What changed.** 0.3.70 held the start with "DIRECTORY_REPLACED:inode": one of the Deployer's two saved folders
+(its own history folder, or Home Assistant's packages folder) is a different folder since the power cut, though
+nothing was installed. Now the held message names the folder and its old and new folder numbers, and the log shows
+the folder report even when the start is held. A new setting, **adopt_recreated_folder**, lets the start go on for
+that one exact change, but only with the exact key the Deployer chat gives you.
+
+**Why it helps you.** The chat can see exactly what changed instead of guessing, and the Deployer can be brought back
+without loosening its safety checks: everything it saved (backups, history) is still checked byte for byte.
+
+**Anything to watch.** Leave adopt_recreated_folder empty unless the chat gives you a key. A wrong or made-up key is
+ignored. Nothing else to approve.
+
+<details><summary>Technical details</summary>
+
+`deployer_working_journal._same_roots`: inode changes raise `DIRECTORY_REPLACED:inode:<journal|packages>:<saved>><live>`
+(both joined by `;`), a device change with an inode change `DIRECTORY_REPLACED:device:<key>`; malformed or non-integer
+records `DIRECTORY_REPLACED`. `set_adoption` takes only a key matching
+`^(journal|packages):[0-9]{1,20}>[0-9]{1,20}(;packages:[0-9]{1,20}>[0-9]{1,20})?$`; the check accepts only an exact
+match on the same device (or a whole-disk renumber), logs a warning, and `resolve` then runs every later check
+unchanged (backups, baseline, history kept, `qualify`, drift, `_same`). `main.apply_adoption_option` reads the option
+straight from the options file before the start check (a bad value is ignored and logged, never a refusal);
+`config.yaml` option + schema. `selfreport.log_report` now runs once, before the start check (DO_NOT_REGRESS line
+INTENTIONALLY MODIFIED). Tests: `test_owner_key_adopts_exactly_one_recreated_folder` (real resolve path; wrong keys
+refuse; a bad backup still refuses after adoption; mutant without adoption killed), the `_same_roots` cases,
+`test_folder_report_and_owner_key_come_before_the_start_check`, `test_a_bad_key_is_ignored_never_refused`. Record
+`docs/validation/DEPLOYER_0_3_71_RECREATED_FOLDER_DESIGN_REVIEW_2026-12-22.md`. Built on 0.3.70.
+
+</details>
+
 ## 0.3.70 — 2026-12-22: fix — the Deployer starts again after a power cut
 
 **What changed.** After the Pi lost power on 21 December the Deployer refused every start with

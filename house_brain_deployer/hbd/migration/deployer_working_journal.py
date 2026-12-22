@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import logging
 import os
+import re
 import secrets
 
 from .. import history
@@ -24,25 +26,47 @@ COMPLETION = "COMPLETION.json"
 
 
 
-def _same_roots(recorded_journal, journal_st, recorded_packages, packages_st) -> None:
+ADOPT_RE = re.compile(r"^(journal|packages):[0-9]{1,20}>[0-9]{1,20}(;packages:[0-9]{1,20}>[0-9]{1,20})?$")
+_ADOPT = [""]   # 0.3.71: the owner's App option adopt_recreated_folder, set once by main before the start check
+
+
+def set_adoption(value) -> bool:
+    """0.3.71: record the owner's one-time adoption key; anything that is not an exact key is ignored (False)."""
+    ok = isinstance(value, str) and len(value) <= 120 and bool(ADOPT_RE.match(value))
+    _ADOPT[0] = value if ok else ""
+    return ok
+
+
+def _same_roots(recorded_journal, journal_st, recorded_packages, packages_st) -> str | None:
     """The journal and packages folders must be the same directories the preparation recorded.
 
-    0.3.70 (live 2026-12-21, owner power-cycled the Pi: every start refused DIRECTORY_REPLACED): a device number
-    (st_dev) is not stable across a reboot; the kernel can number the same disk differently. The inode numbers must
-    still match exactly. A changed device number is accepted only when both folders were on one device before and are
-    on one device now (the whole disk was renumbered); one folder moved to another device still refuses. The refusal
-    says which part differed (inode or device) so the log shows the cause."""
+    0.3.70 (live 2026-12-21, owner power-cycled the Pi): a changed device number (st_dev) is accepted only when both
+    folders were on one device before and are on one device now (the whole disk was renumbered). 0.3.71 (live
+    2026-12-22, 0.3.70 held with DIRECTORY_REPLACED:inode): an inode change names the folder and its saved and current
+    numbers, for example ``DIRECTORY_REPLACED:inode:packages:185934>201999`` (numbers only, never a path). It is
+    accepted only when the owner has put that exact key (``packages:185934>201999``) in the App option
+    adopt_recreated_folder; every content check after this one still runs (backups, baseline, history kept, drift).
+    Returns the adopted key, or None when nothing was adopted."""
     old_j, old_p = list(recorded_journal), list(recorded_packages)
     now_j, now_p = [journal_st.st_dev, journal_st.st_ino], [packages_st.st_dev, packages_st.st_ino]
-    if len(old_j) != 2 or len(old_p) != 2:
+    if len(old_j) != 2 or len(old_p) != 2 or not all(type(v) is int for v in old_j + old_p):
         raise WorkingError("DIRECTORY_REPLACED")
-    if old_j[1] != now_j[1] or old_p[1] != now_p[1]:
-        raise WorkingError("DIRECTORY_REPLACED:inode")
-    if old_j[0] == now_j[0] and old_p[0] == now_p[0]:
-        return
-    if old_j[0] == old_p[0] and now_j[0] == now_p[0]:
-        return   # the disk was renumbered as a whole (reboot); inodes match
-    raise WorkingError("DIRECTORY_REPLACED:device")
+    same_device = ((old_j[0] == now_j[0] and old_p[0] == now_p[0])
+                   or (old_j[0] == old_p[0] and now_j[0] == now_p[0]))   # whole disk renumbered (reboot)
+    changed = [f"{name}:{old[1]}>{now[1]}" for name, old, now in (("journal", old_j, now_j), ("packages", old_p, now_p))
+               if old[1] != now[1]]
+    if not changed:
+        if same_device:
+            return None
+        raise WorkingError("DIRECTORY_REPLACED:device")
+    key = ";".join(changed)
+    if not same_device:
+        raise WorkingError("DIRECTORY_REPLACED:device:" + key)
+    if _ADOPT[0] and _ADOPT[0] == key:
+        logging.getLogger(__name__).warning("start check: recreated folder adopted by the owner's key %s; every "
+                                            "content check still runs", key)
+        return key
+    raise WorkingError("DIRECTORY_REPLACED:inode:" + key)
 
 class WorkingError(ValueError):
     """Sanitized reason only."""

@@ -55,7 +55,7 @@ from .manifest import RE_REQUEST_ID, Manifest, ManifestError, parse
 from .migration.deployer_startup_service import startup_hold
 from .reask import check_ledger, is_reask, page_id, page_offers, page_original, page_raw, parse_reask
 from .web import INGRESS_PEER, ApprovalBoard, IngressServer
-from .migration.deployer_working_journal import WorkingError
+from .migration.deployer_working_journal import WorkingError, set_adoption
 from .root_bindings import RootBindingError, root_binding_code
 from .writer import WriterError, WriterLease
 
@@ -1804,6 +1804,34 @@ def report_startup_held(code: str, options_path: str, note: str = STARTUP_HELD_N
     approval.inform(ha, notify, "House Brain Deployer: startup held", f"{code}. {note}")
 
 
+def working_journal_adoption() -> str:
+    """0.3.71: the adoption key the start check will use (read-only view, for the page and tests)."""
+    from .migration import deployer_working_journal
+    return deployer_working_journal._ADOPT[0]
+
+
+def apply_adoption_option(options_path: str) -> str:
+    """0.3.71: hand the owner's adopt_recreated_folder key to the start check before it runs.
+
+    Read straight from the options file so a key is honoured even when another option is being fixed. Only an exact
+    key of the shape the held message shows is used; anything else is ignored and logged (never a refusal)."""
+    try:
+        with open(options_path, encoding="utf-8") as fh:
+            value = json.load(fh).get("adopt_recreated_folder", "")
+    except Exception:  # noqa: BLE001 - no readable options: nothing adopted, the normal start check decides
+        value = ""
+    if value in ("", None):
+        set_adoption("")
+        return ""
+    if not set_adoption(value):
+        LOG.warning("adopt_recreated_folder ignored: it is not a key the Deployer shows (for example packages:1>2)")
+        return ""
+    LOG.warning("adopt_recreated_folder is set: a start that finds exactly this recreated folder goes on after "
+                "every content check. Leave it set: the saved record keeps the old folder number, and the key matches only "
+                "this exact change, so any further change is still refused")
+    return value
+
+
 STARTUP_ATTEMPTS = 3                  # 0.3.49: an unexpected start failure is tried this many times, then exit 2
 STARTUP_RETRY_SECONDS = 60.0
 LOOP_FAILURES_BEFORE_EXIT = 20        # 0.3.49: consecutive loop-level errors (not poll failures) before exit 3
@@ -1857,6 +1885,10 @@ def main(stop: threading.Event | None = None) -> int:
             page = start_page(board)
         except Exception as err:  # noqa: BLE001 - the push buttons still work without the page; it must never stop the App
             LOG.warning("approval page unavailable: %s", err if isinstance(err, OSError) else type(err).__name__)
+        # 0.3.71: the read-only folder report runs before the start check (it used to run only after a start), so a
+        # held start still shows each folder's device and inode numbers in the log.
+        selfreport.log_report(LOG)  # 0.3.16 read-only native facts; from 0.3.71 before the start check
+        apply_adoption_option(options_path)
         service = None
         attempt = 0
         while service is None:
@@ -1899,7 +1931,7 @@ def main(stop: threading.Event | None = None) -> int:
         board.set_stale_after(max(forensics.HANG_SECONDS, 3 * service.o.poll_seconds))
         board.set_startup("", "")
         LOG.info("House Brain Deployer %s started (dry_run=%s)", VERSION, service.o.dry_run)
-        selfreport.log_report(LOG)  # 0.3.16: read-only native facts for the shared-writer layout; never raises
+        # 0.3.16 read-only native facts: from 0.3.71 logged once, before the start check (above).
         o = service.o
         LOG.info("settings: repo=%s branch=%s sources=%s notify=%s owner=%s check every %ss; daily limit: "
                  "%s of %s installs asked in the last 24 h", o.github_repo, o.requests_branch,

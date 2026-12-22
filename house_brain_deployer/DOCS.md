@@ -445,11 +445,19 @@ From 0.3.44 the reason names its cause after a colon, for example `STARTUP_REFUS
 What to do: tell the Deployer chat. The file belongs to the history migration and is only created by that process; do
 not delete files by hand. Nothing in Home Assistant was changed.
 
-**Working folders refused (from 0.3.70).** If the start check of the Deployer's saved working folders fails (for
-example `DIRECTORY_REPLACED:inode` or `DIRECTORY_REPLACED:device`), it holds the same way: the page says "Held" with the
-code, the status entity says `HELD`, and you get one push. Before 0.3.70 it only stopped with "Error". A restart that
-renumbers the disk (same folders, new device number for both) is accepted from 0.3.70. Send the code to the Deployer
-chat; do not move or delete files by hand.
+**Working folders refused (from 0.3.70).** If the start check of the Deployer's saved working folders fails, it
+holds the same way: the page says "Held" with the code, the status entity says `HELD`, and you get one push. Before
+0.3.70 it only stopped with "Error". A restart that renumbers the disk (same folders, new device number for both) is
+accepted from 0.3.70. From 0.3.71 the code names the folder and its saved and current folder numbers, for example
+`DIRECTORY_REPLACED:inode:packages:185934>201999` (`journal` is the Deployer's own history folder, `packages` is Home
+Assistant's packages folder), and the folder report (`HBD-NATIVE` lines) is in the log even when the start is held.
+Send the code to the Deployer chat; do not move or delete files by hand.
+
+**Adopting a recreated folder (from 0.3.71).** Only when the Deployer chat asks you to: open the App's
+Configuration, put the exact key it gives you (the part after `DIRECTORY_REPLACED:inode:`, for example
+`packages:185934>201999`) in **adopt_recreated_folder**, save, and restart the App. The start then goes on for that
+exact change only, and every content check still runs (saved backups, history baseline, no history lost). Leave the
+key set afterwards: the saved record keeps the old folder number. Any other change is still refused.
 
 **An install interrupted on the moved history (from 0.3.42).** If the Deployer restarts in the middle of an install, its
 next start asks you once on your phone to recover it. That ask has **no approval on the page** (from 0.3.49 the page is
