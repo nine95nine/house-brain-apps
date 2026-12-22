@@ -17,6 +17,16 @@ lease (and, if Home Assistant was already restarted, it is restarted once more o
 If the write lease is lost, it stops touching files and keeps the recovery intent for a fresh,
 authorized recovery. You get a result notification.
 
+## Dell AI instructions from the repository (source v0.3.72)
+
+Newer instruction versions for the Dell's AI no longer need a Deployer release. They are kept in the House Brain
+repository (`production/candidates/companion-offline/`, listed in `dell_instructions_catalogue.v1.json`), reviewed
+and merged like any other change. A request names the version, the model and the exact commit on `main`; the Deployer
+reads the list and every file at that commit, checks each fingerprint and size, and only then asks you. The approval
+shows the version, its fingerprint and where it came from. The model can be the original 4B one or the reviewed
+`qwen3:8b` (already on the Dell; nothing is downloaded). No device control either way; if the Dell does not answer
+the test question afterwards, the old instructions and model are put back.
+
 ## Dell AI instructions update and dashboard button (source v0.3.66; 1.1-R4 added in v0.3.67)
 
 One closed request switches the Dell agent's instructions to another approved version ("1.1-R4" adds house-wide summaries, "1.1-R3" adds the pool

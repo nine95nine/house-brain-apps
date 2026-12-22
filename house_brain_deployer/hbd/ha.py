@@ -123,6 +123,31 @@ DELL_INSTRUCTIONS = {
 }
 DELL_INSTRUCTIONS_CURRENT = "1.1-R4"
 DELL_INSTRUCTIONS_FILE, DELL_INSTRUCTIONS_SHA256 = DELL_INSTRUCTIONS[DELL_INSTRUCTIONS_CURRENT]
+# 0.3.72 (G1, DELL_INSTRUCTIONS_FROM_REPO_DESIGN_REVIEW_2026-12-22.md): newer instruction versions come from the
+# repository's catalogue at a commit on main, each checked by its SHA-256, registered for one run only. The model may
+# be one of these reviewed models (G5: qwen3:8b passed 15/15, R4 review Q12); a set-up still uses DELL_MODEL.
+DELL_MODELS = (DELL_MODEL, "qwen3:8b")
+RE_DELL_LABEL = re.compile(r"^1\.1-R[0-9]{1,3}$")
+DELL_MAX_TEXT = 16384
+_DELL_REPO: dict[str, str] = {}
+
+
+def register_dell_texts(texts: dict) -> None:
+    """0.3.72: replace this run's catalogue texts (label -> text). Each must be a new label, UTF-8 text, at most
+    DELL_MAX_TEXT bytes, with no NUL. A pinned label keeps its pinned bytes and cannot be overridden."""
+    checked: dict[str, str] = {}
+    for label, text in texts.items():
+        if not isinstance(label, str) or not RE_DELL_LABEL.fullmatch(label) or label in DELL_INSTRUCTIONS:
+            raise ForbiddenCall("Dell instructions label not allowed")
+        if not isinstance(text, str) or "\x00" in text or not 0 < len(text.encode("utf-8")) <= DELL_MAX_TEXT:
+            raise ForbiddenCall("Dell instructions text not allowed")
+        checked[label] = text
+    _DELL_REPO.clear()
+    _DELL_REPO.update(checked)
+
+
+def dell_labels() -> list[str]:
+    return list(DELL_INSTRUCTIONS) + [label for label in _DELL_REPO if label not in DELL_INSTRUCTIONS]
 DELL_VERIFY_TEXT = "In one short sentence: is anything in the house needing attention right now?"
 # The Ollama conversation subentry form (core ollama/config_flow.py ollama_config_option_schema, 2026.12.3 = dev):
 # name and model required; prompt, llm_hass_api, num_ctx, max_history, keep_alive, think optional.
@@ -138,7 +163,7 @@ def dell_url_ok(url: Any) -> bool:
 
 def _read_dell_instructions(version: str = DELL_INSTRUCTIONS_CURRENT) -> str | None:
     if version not in DELL_INSTRUCTIONS:
-        return None
+        return _DELL_REPO.get(version)       # 0.3.72: a catalogue text registered for this run, else None
     name, pinned = DELL_INSTRUCTIONS[version]
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
     try:
@@ -160,7 +185,7 @@ def dell_instructions_version(text: Any) -> str | None:
     leading/trailing whitespace removed, nothing looser."""
     if not isinstance(text, str):
         return None
-    for version in DELL_INSTRUCTIONS:
+    for version in dell_labels():
         pinned = _read_dell_instructions(version)
         if pinned is not None and (hmac.compare_digest(text.encode("utf-8"), pinned.encode("utf-8"))
                                    or hmac.compare_digest(text.encode("utf-8"), pinned.strip().encode("utf-8"))):
@@ -168,13 +193,16 @@ def dell_instructions_version(text: Any) -> str | None:
     return None
 
 
-def dell_reconfigure_body(version: str = DELL_INSTRUCTIONS_CURRENT) -> dict:
+def dell_reconfigure_body(version: str = DELL_INSTRUCTIONS_CURRENT, model: str = DELL_MODEL) -> dict:
     """0.3.66: the re-save of the existing Dell agent (Home Assistant's reconfigure form has no name field): the
-    approved instructions of ``version``, the pinned model and settings, NO llm_hass_api key (no AI tools)."""
+    approved instructions of ``version``, the pinned model and settings, NO llm_hass_api key (no AI tools).
+    0.3.72: ``model`` is one of DELL_MODELS."""
     text = _read_dell_instructions(version)
     if text is None:
         raise ForbiddenCall("Dell instructions missing or not the approved bytes")
-    return {"model": DELL_MODEL, "prompt": text, "num_ctx": 8192, "max_history": 20, "keep_alive": -1,
+    if model not in DELL_MODELS:
+        raise ForbiddenCall("Dell model not one of the reviewed models")
+    return {"model": model, "prompt": text, "num_ctx": 8192, "max_history": 20, "keep_alive": -1,
             "think": False}
 
 
@@ -246,7 +274,7 @@ def _body_guard(method: str, path: str, body: Any) -> None:
         # 0.3.65: or the one Dell agent body (approved instructions, pinned model, NO llm_hass_api key).
         # 0.3.66: or the re-save of the existing Dell agent with one of the pinned instruction versions.
         if (body != {"recommended": True, "chat_model": COMPANION_MODEL} and body != dell_subentry_body()
-                and not any(body == dell_reconfigure_body(v) for v in DELL_INSTRUCTIONS)):
+                and not any(body == dell_reconfigure_body(v, m) for v in dell_labels() for m in DELL_MODELS)):
             raise ForbiddenCall("subentry step must be exactly recommended + model (no control API)")
     elif path == "/core/api/services/conversation/process?return_response":
         if (not isinstance(body, dict) or set(body) != {"text", "agent_id"} or body["text"] != DELL_VERIFY_TEXT

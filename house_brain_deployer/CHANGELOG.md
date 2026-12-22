@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.72 — 2026-12-22: Dell instruction updates without a new Deployer release
+
+**What changed.** New instructions for the house computer (the Dell's AI) can now come straight from the House
+Brain repository: the AI writes them, they go through review and are merged, and you approve the switch on your
+phone. Before, each new version needed a new Deployer release and an Update tap first (the 1.1-R4 switch took three).
+The switch can also move the Dell to a stronger reviewed model, qwen3:8b, which is already on the Dell and answered
+every house test question right.
+
+**Why it helps you.** Better answers reach you faster, with one Approve tap instead of an update plus an approval.
+
+**Anything to watch.** Still no device control: the Dell's AI explains and cannot switch anything. The approval
+names the version, its fingerprint and where it came from. If the Dell does not answer the test question afterwards,
+the old instructions and model are put back by themselves.
+
+<details><summary>Technical details</summary>
+
+`hbd/dell_ai_update.py`: request `house_brain_dell_ai_update_request.v2` = label (`1.1-R<n>`), `model` (one of
+`ha.DELL_MODELS`) and `catalogue_commit` (40-hex, must be on `main`). Before asking, the Deployer reads
+`production/candidates/companion-offline/dell_instructions_catalogue.v1.json` and every file it lists at that commit:
+path pattern `house_brain_offline_instructions_v1_1_R<n>.jinja` matching the label, SHA-256 match, at most 16 KB, UTF-8,
+at most 12 entries; any mismatch refuses before asking. Texts are registered for the run only
+(`ha.register_dell_texts`); pinned versions keep the App's bytes and cannot be overridden. `ha._body_guard` accepts
+only the reconfigure body built from a pinned or registered version and a reviewed model. v1 requests are unchanged.
+Record `docs/validation/DELL_INSTRUCTIONS_FROM_REPO_DESIGN_REVIEW_2026-12-22.md`. Built on 0.3.71.
+
+</details>
+
 ## 0.3.71 — 2026-12-22: the held start says which folder changed, and a safe way to go on
 
 **What changed.** 0.3.70 held the start with "DIRECTORY_REPLACED:inode": one of the Deployer's two saved folders

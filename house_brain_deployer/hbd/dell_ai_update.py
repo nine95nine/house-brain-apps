@@ -27,11 +27,23 @@ from dataclasses import dataclass
 from . import approval, net
 from .companion_setup import CONTROL_FEATURE, RE_SUBENTRY_FLOW_ID, SetupError, _expect, _flow_id
 from .dell_ai_setup import MAX_ANSWER_CHARS, VERIFY_SECONDS, _answer_text
-from .ha import (DELL_AGENT_NAME, DELL_DOMAIN, DELL_FORM_FIELDS, DELL_INSTRUCTIONS, DELL_MODEL,
-                 RE_CONVERSATION_ENTITY, RE_ENTRY_ID, dell_instructions_version, dell_reconfigure_body)
+import re
+
+from .ha import (DELL_AGENT_NAME, DELL_DOMAIN, DELL_FORM_FIELDS, DELL_INSTRUCTIONS, DELL_MAX_TEXT, DELL_MODEL,
+                 DELL_MODELS, RE_CONVERSATION_ENTITY, RE_DELL_LABEL, RE_ENTRY_ID, dell_instructions_version,
+                 dell_reconfigure_body, register_dell_texts)
 from .manifest import RE_REQUEST_ID, REQUESTERS, ManifestError
 
 SCHEMA = "house_brain_dell_ai_update_request.v1"
+# 0.3.72 (G1 + G5, DELL_INSTRUCTIONS_FROM_REPO_DESIGN_REVIEW_2026-12-22.md): v2 names a catalogue label, a reviewed
+# model and the commit on main to read the catalogue at. The text is never in the request: the Deployer reads the
+# catalogue and each listed file at that commit, checks every SHA-256 and size, and only then asks the owner.
+SCHEMA_V2 = "house_brain_dell_ai_update_request.v2"
+CATALOGUE_PATH = "production/candidates/companion-offline/dell_instructions_catalogue.v1.json"
+CATALOGUE_SCHEMA = "house_brain_dell_instructions_catalogue.v1"
+RE_CATALOGUE_FILE = re.compile(r"^production/candidates/companion-offline/house_brain_offline_instructions_v1_1_R([0-9]{1,3})\.jinja$")
+RE_COMMIT = re.compile(r"^[0-9a-f]{40}$")
+MAX_CATALOGUE_ENTRIES = 12
 UPDATE_DONE = "DELL_AI_UPDATE_DONE"
 UPDATE_FAILED = "DELL_AI_UPDATE_FAILED"
 ALREADY_CURRENT = "DELL_AI_ALREADY_CURRENT"
@@ -48,6 +60,8 @@ class UpdateRequest:
     tracking_issue: int
     digest: str
     instructions: str
+    model: str = DELL_MODEL               # 0.3.72: v1 requests keep the pinned model
+    catalogue_commit: str | None = None   # 0.3.72: v2 only
 
 
 def is_request(raw_bytes: bytes) -> bool:
@@ -55,7 +69,7 @@ def is_request(raw_bytes: bytes) -> bool:
         data = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return False
-    return isinstance(data, dict) and data.get("schema") == SCHEMA
+    return isinstance(data, dict) and data.get("schema") in (SCHEMA, SCHEMA_V2)
 
 
 def parse(raw_bytes: bytes) -> UpdateRequest:
@@ -78,9 +92,12 @@ def parse(raw_bytes: bytes) -> UpdateRequest:
         raise ManifestError("JSON") from err
     if not isinstance(data, dict):
         raise ManifestError("TYPE")
-    if data.get("schema") != SCHEMA:
+    if data.get("schema") not in (SCHEMA, SCHEMA_V2):
         raise ManifestError("SCHEMA_VERSION")
+    v2 = data["schema"] == SCHEMA_V2
     required = {"schema", "request_id", "requested_by", "tracking_issue", "instructions"}
+    if v2:
+        required |= {"model", "catalogue_commit"}
     if required - set(data):
         raise ManifestError("MISSING_KEY", sorted(required - set(data))[0])
     if set(data) - required:
@@ -93,18 +110,74 @@ def parse(raw_bytes: bytes) -> UpdateRequest:
     issue = data["tracking_issue"]
     if isinstance(issue, bool) or not isinstance(issue, int) or not 1 <= issue <= 10_000_000:
         raise ManifestError("RANGE", "tracking_issue")
+    if v2:
+        if not isinstance(data["instructions"], str) or not RE_DELL_LABEL.fullmatch(data["instructions"]):
+            raise ManifestError("PATTERN", "instructions")
+        if data["model"] not in DELL_MODELS:
+            raise ManifestError("PATTERN", "model")
+        if not isinstance(data["catalogue_commit"], str) or not RE_COMMIT.fullmatch(data["catalogue_commit"]):
+            raise ManifestError("PATTERN", "catalogue_commit")
+        return UpdateRequest(rid, data["requested_by"], issue, hashlib.sha256(raw_bytes).hexdigest(),
+                             data["instructions"], data["model"], data["catalogue_commit"])
     if not isinstance(data["instructions"], str) or data["instructions"] not in DELL_INSTRUCTIONS:
         raise ManifestError("PATTERN", "instructions")
     return UpdateRequest(rid, data["requested_by"], issue, hashlib.sha256(raw_bytes).hexdigest(),
                          data["instructions"])
 
 
+def load_catalogue(gh, commit: str) -> dict:
+    """0.3.72: read the catalogue and every text it lists at ``commit`` (which must be on main), check each, and
+    register them for this run. Returns {label: (path, sha256, lines)}. Any mismatch refuses; nothing is registered."""
+    if not RE_COMMIT.fullmatch(commit or ""):
+        raise SetupError("CATALOGUE_COMMIT")
+    if not gh.is_ancestor(commit, "main"):
+        raise SetupError("CATALOGUE_NOT_ON_MAIN", "the catalogue commit is not on main")
+    raw = gh.read_file(CATALOGUE_PATH, commit)
+    if not isinstance(raw, bytes) or len(raw) > 16384:
+        raise SetupError("CATALOGUE_SIZE")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as err:
+        raise SetupError("CATALOGUE_JSON") from err
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if (not isinstance(data, dict) or set(data) != {"schema", "entries"} or data["schema"] != CATALOGUE_SCHEMA
+            or not isinstance(entries, list) or not 1 <= len(entries) <= MAX_CATALOGUE_ENTRIES):
+        raise SetupError("CATALOGUE_SHAPE")
+    texts: dict[str, str] = {}
+    shown: dict[str, tuple] = {}
+    for e in entries:
+        if not isinstance(e, dict) or set(e) != {"label", "path", "sha256"}:
+            raise SetupError("CATALOGUE_ENTRY")
+        label, path, sha = e["label"], e["path"], e["sha256"]
+        m = RE_CATALOGUE_FILE.fullmatch(path) if isinstance(path, str) else None
+        if (not isinstance(label, str) or not RE_DELL_LABEL.fullmatch(label) or m is None
+                or label != f"1.1-R{m.group(1)}" or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha)
+                or label in texts):
+            raise SetupError("CATALOGUE_ENTRY", str(label)[:20])
+        body = gh.read_file(path, commit)
+        if not isinstance(body, bytes) or not 0 < len(body) <= DELL_MAX_TEXT:
+            raise SetupError("CATALOGUE_TEXT_SIZE", label)
+        if hashlib.sha256(body).hexdigest() != sha:
+            raise SetupError("CATALOGUE_TEXT_HASH", label)
+        try:
+            text = body.decode("utf-8")
+        except UnicodeDecodeError as err:
+            raise SetupError("CATALOGUE_TEXT_UTF8", label) from err
+        if label in DELL_INSTRUCTIONS:
+            continue          # a pinned version keeps its pinned bytes; the App's copy wins
+        texts[label] = text
+        shown[label] = (path, sha, text.count("\n") + 1)
+    register_dell_texts(texts)
+    return shown
+
+
 def _suggested(field: dict):
     return (field.get("description") or {}).get("suggested_value")
 
 
-def check_reconfigure_form(form: dict) -> str:
-    """Read the re-configure form before saving. Returns the pinned version the agent holds now."""
+def check_reconfigure_form(form: dict, target_model: str = DELL_MODEL) -> tuple[str, str]:
+    """Read the re-configure form before saving. Returns (the approved version the agent holds now, its model).
+    0.3.72: the model now in use must be one of DELL_MODELS, and ``target_model`` must be listed as downloaded."""
     fields = form.get("data_schema")
     if not isinstance(fields, list) or not all(isinstance(f, dict) for f in fields):
         raise SetupError("FORM_SHAPE")
@@ -120,16 +193,17 @@ def check_reconfigure_form(form: dict) -> str:
         raise SetupError("FORM_MODEL_LIST")
     downloaded = {o.get("value") for o in options
                   if isinstance(o, dict) and str(o.get("label", "")).endswith(" (downloaded)")}
-    if DELL_MODEL not in downloaded:
+    if target_model not in DELL_MODELS or target_model not in downloaded:
         raise SetupError("MODEL_NOT_ON_DELL", f"{len(downloaded)} downloaded model(s) listed")
-    if _suggested(by_name["model"]) != DELL_MODEL:
-        raise SetupError("MODEL_CHANGED", "the agent does not use the pinned model now")
+    model_now = _suggested(by_name["model"])
+    if model_now not in DELL_MODELS:
+        raise SetupError("MODEL_CHANGED", "the agent does not use a reviewed model now")
     if "llm_hass_api" in by_name and _suggested(by_name["llm_hass_api"]):
         raise SetupError("CONTROL_SELECTED", "the agent has AI tools selected now")
     current = dell_instructions_version(_suggested(by_name.get("prompt", {})))
     if current is None:
         raise SetupError("INSTRUCTIONS_NOT_RECOGNISED", "the agent's instructions are not an approved version")
-    return current
+    return current, model_now
 
 
 def find_agent(ha) -> tuple[str, str, str]:
@@ -150,13 +224,13 @@ def find_agent(ha) -> tuple[str, str, str]:
     return entry, sub, str(row["entity_id"])
 
 
-def _save(ha, entry: str, sub: str, version: str) -> str:
-    """One re-configure run: open the form, check it, save ``version``. Returns the version found before saving."""
+def _save(ha, entry: str, sub: str, version: str, model: str = DELL_MODEL) -> tuple[str, str]:
+    """One re-configure run: open the form, check it, save ``version`` with ``model``. Returns what was found."""
     form = _expect(ha.subentry_flow(None, {"handler": [entry, "conversation"], "subentry_id": sub}), "form",
                    "set_options")
     flow = _flow_id(form, RE_SUBENTRY_FLOW_ID)
-    found = check_reconfigure_form(form)
-    saved = ha.subentry_flow(flow, dell_reconfigure_body(version))
+    found = check_reconfigure_form(form, model)
+    saved = ha.subentry_flow(flow, dell_reconfigure_body(version, model))
     if saved.get("type") != "abort" or saved.get("reason") != "reconfigure_successful":
         raise SetupError("AGENT_NOT_SAVED", f"{saved.get('type')}/{saved.get('step_id') or saved.get('reason')}")
     return found
@@ -176,22 +250,26 @@ def _ready_without_control(ha, agent: str, sleep, monotonic) -> None:
         sleep(1.0)
 
 
-def update(ha, version: str, sleep=time.sleep, monotonic=time.monotonic, progress: dict | None = None) -> dict:
+def update(ha, version: str, sleep=time.sleep, monotonic=time.monotonic, progress: dict | None = None,
+           model: str = DELL_MODEL) -> dict:
     facts: dict = progress if progress is not None else {}
-    dell_reconfigure_body(version)   # refuses before any call if those bytes are not the approved ones
+    dell_reconfigure_body(version, model)   # refuses before any call if those bytes are not the approved ones
     entry, sub, agent = find_agent(ha)
     facts["agent"] = agent
     # Read first, so "already current" changes nothing.
     form = _expect(ha.subentry_flow(None, {"handler": [entry, "conversation"], "subentry_id": sub}), "form",
                    "set_options")
-    found = check_reconfigure_form(form)
+    found, model_now = check_reconfigure_form(form, model)
     facts["before"] = found
-    if found == version:
+    if model_now != model or model != DELL_MODEL:
+        facts["model_before"], facts["model"] = model_now, model
+    if found == version and model_now == model:
         facts["unchanged"] = True
         return facts
-    facts["saved_from"] = found        # the caller restores this pinned version if a later step fails
+    facts["saved_from"] = found        # the caller restores this approved version if a later step fails
+    facts["saved_model_from"] = model_now
     facts["ids"] = (entry, sub)
-    saved = ha.subentry_flow(_flow_id(form, RE_SUBENTRY_FLOW_ID), dell_reconfigure_body(version))
+    saved = ha.subentry_flow(_flow_id(form, RE_SUBENTRY_FLOW_ID), dell_reconfigure_body(version, model))
     if saved.get("type") != "abort" or saved.get("reason") != "reconfigure_successful":
         raise SetupError("AGENT_NOT_SAVED", f"{saved.get('type')}/{saved.get('step_id') or saved.get('reason')}")
     facts["after"] = version
@@ -209,14 +287,28 @@ def run(engine, req: UpdateRequest, dry_run: bool):
 
     engine.j.audit(req.request_id, "RECEIVED", digest=req.digest, requested_by=req.requested_by,
                    kind="dell_ai_update")
+    source = "pinned in this App"
     try:
-        dell_reconfigure_body(req.instructions)
-    except Exception as err:  # noqa: BLE001 - the approved instructions files are part of this App's own source
-        return Result(UPDATE_FAILED, [f"stopped before asking: {str(err)[:200]}"])
-    sha = DELL_INSTRUCTIONS[req.instructions][1]
+        if req.catalogue_commit:
+            shown = load_catalogue(engine.gh, req.catalogue_commit)
+            if req.instructions not in shown and req.instructions not in DELL_INSTRUCTIONS:
+                raise SetupError("NOT_IN_CATALOGUE", req.instructions)
+            if req.instructions in shown:
+                path, sha, lines = shown[req.instructions]
+                source = f"{path.rsplit('/', 1)[-1]}, {lines} lines, from main at {req.catalogue_commit[:10]}"
+            else:
+                sha = DELL_INSTRUCTIONS[req.instructions][1]
+        else:
+            sha = DELL_INSTRUCTIONS[req.instructions][1]
+        dell_reconfigure_body(req.instructions, req.model)
+    except Exception as err:  # noqa: BLE001 - nothing was asked or changed
+        return Result(UPDATE_FAILED, [f"stopped before asking: {net.redact(str(err))[:200]}"],
+                      {"error": getattr(err, "code", type(err).__name__)})
+    model_line = ("- same model" if req.model == DELL_MODEL else
+                  f"- model {req.model} (reviewed; already on the Dell, nothing is downloaded)")
     message = (f"{req.request_id} from {req.requested_by}\nChange the instructions of the Dell's AI "
-               f"(\"{DELL_AGENT_NAME}\") to version {req.instructions} (SHA-256 {sha[:12]}).\n"
-               "- same model, still NO device control\n- nothing is downloaded\n- ask it one test question; "
+               f"(\"{DELL_AGENT_NAME}\") to version {req.instructions} (SHA-256 {sha[:12]}; {source}).\n"
+               f"{model_line}, still NO device control\n- nothing is downloaded\n- ask it one test question; "
                "if it does not answer, the old instructions are put back\nNo files, no restart.")
     outcome = engine._ask(req.request_id, "DEPLOY", "House Brain Deployer: update the Dell's AI instructions?",
                           message, engine.s.timing.approval_timeout)
@@ -228,13 +320,13 @@ def run(engine, req: UpdateRequest, dry_run: bool):
                                     "one test question"]})
     progress: dict = {}
     try:
-        facts = update(engine.ha, req.instructions, progress=progress)
+        facts = update(engine.ha, req.instructions, progress=progress, model=req.model)
     except Exception as err:  # noqa: BLE001 - every failure is reported, and undone when something was saved
         reasons = [f"update stopped: {net.redact(str(err))[:300]}"]
         old, ids = progress.get("saved_from"), progress.get("ids")
         if old and ids and progress.get("after"):
             try:
-                _save(engine.ha, ids[0], ids[1], old)
+                _save(engine.ha, ids[0], ids[1], old, progress.get("saved_model_from") or DELL_MODEL)
                 reasons.append(f"the instructions were put back to {old}")
                 progress["restored"] = old
             except Exception as undo_err:  # noqa: BLE001
