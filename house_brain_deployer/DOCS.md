@@ -46,6 +46,8 @@ and reads your other package files so a sensor that prints another sensor's text
 could pass the limit is refused with "STATE_TOO_LONG", naming the sensor and how long it could get; nothing is asked
 or changed. A file it cannot read is refused too ("STATE_LENGTH_UNREADABLE"). Sensors on the repository's known list
 pass and are named in the approval message. Undo is never checked: putting old files back always works.
+From v0.3.69 the result note on GitHub also shows how long the check took ("255 check: PASS in … ms", with the number
+of package files read and sensors judged), and History keeps the same numbers as "STATE_LENGTH_CHECKED".
 
 ## Spa restart hold (source v0.3.62)
 

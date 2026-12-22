@@ -20,6 +20,11 @@ before anything is asked or written:
 
 Read-only: it opens package files without following links, never writes, and sends nothing anywhere. The refusal
 reason names file names, sensor keys and numbers only, never file text.
+
+0.3.69 (MB-FABRIC-57): ``measured`` runs the same check and also returns its time on this computer, as numbers only
+(elapsed milliseconds, live files read and not read, entities judged, the result code, and whether this call loaded
+the checker's libraries). The engine writes them as one ``STATE_LENGTH_CHECKED`` audit event per package request
+and puts them in the result's Facts, so the Pi time is read exactly, not bounded by the gap between two events.
 """
 from __future__ import annotations
 
@@ -27,6 +32,9 @@ import errno
 import json
 import os
 import stat
+import sys
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .lookup import MAX_PACKAGE_ENTRIES, MAX_PACKAGE_TOTAL_BYTES, package_kind
@@ -37,6 +45,9 @@ BASELINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ha_state_le
 MAX_SHOWN = 5  # risks named in one refusal; the rest are counted
 REQUEST = "request:"
 LIVE = "live:"
+CHECKER = __name__.rsplit(".", 1)[0] + ".ha_state_length"
+CHECK_OK = "PASS"   # the result code of a check that refused nothing
+TIMING_KEYS = ("elapsed_ms", "live_files_read", "live_files_unread", "entities_judged", "result", "loaded_checker")
 
 
 class CheckRefused(Exception):
@@ -46,6 +57,7 @@ class CheckRefused(Exception):
         super().__init__(f"{code}: {detail}" if detail else code)
         self.code = code
         self.detail = detail
+        self.outcome: Outcome | None = None   # 0.3.69: what was counted before the refusal (for the timing)
 
 
 @dataclass
@@ -158,7 +170,38 @@ def _parse(hsl, data: bytes):
 def check(new_files: dict[str, bytes], packages_root: str, skip: set[str], baseline: str = BASELINE) -> Outcome:
     """Judge every entity the request's files write. ``new_files``: target file name -> new bytes.
 
-    Raises ``CheckRefused`` when the request must not go on; returns the approval-message flags otherwise."""
+    Raises ``CheckRefused`` when the request must not go on (its ``outcome`` holds what was counted so far);
+    returns the approval-message flags otherwise."""
+    out = Outcome()
+    try:
+        return _check(new_files, packages_root, skip, baseline, out)
+    except CheckRefused as err:
+        err.outcome = out
+        raise
+
+
+def measured(new_files: dict[str, bytes], packages_root: str, skip: set[str], baseline: str = BASELINE,
+             clock: Callable[[], float] = time.monotonic) -> tuple[Outcome, CheckRefused | None, dict]:
+    """0.3.69 (MB-FABRIC-57): ``check`` with its time. Returns ``(outcome, refusal or None, timing)``.
+
+    ``timing`` holds numbers, one result code and one flag only (``TIMING_KEYS``), never a file name or file text,
+    so it can go in the audit and in the public result comment. ``loaded_checker`` is true when this call loaded
+    the checker and its libraries (the first check after the App starts pays that once)."""
+    loaded = sys.modules.get(CHECKER) is None
+    started = clock()
+    refusal: CheckRefused | None = None
+    try:
+        out = check(new_files, packages_root, skip, baseline)
+    except CheckRefused as err:
+        refusal, out = err, err.outcome or Outcome()
+    elapsed = max(0, int(round((clock() - started) * 1000)))
+    timing = {"elapsed_ms": elapsed, "live_files_read": out.estate_files,
+              "live_files_unread": len(out.estate_unread), "entities_judged": out.checked,
+              "result": refusal.code if refusal is not None else CHECK_OK, "loaded_checker": loaded}
+    return out, refusal, timing
+
+
+def _check(new_files: dict[str, bytes], packages_root: str, skip: set[str], baseline: str, out: Outcome) -> Outcome:
     hsl = _checker()
     assumptions, known = load_baseline(baseline)
     pkgs = []
@@ -169,7 +212,6 @@ def check(new_files: dict[str, bytes], packages_root: str, skip: set[str], basel
             raise CheckRefused("STATE_LENGTH_UNREADABLE",
                                f"{name} could not be read as one YAML mapping ({type(err).__name__}), so its "
                                "state text cannot be checked") from None
-    out = Outcome()
     live, out.estate_unread = live_estate(packages_root, set(skip) | set(new_files))
     estate = []
     for name, data in live:

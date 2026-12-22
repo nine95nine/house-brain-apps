@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.3.69 — 2026-12-21: the long-text check says how long it took
+
+**What changed.** The long-text check added in 0.3.64 now records how long it took on your Raspberry Pi, every time
+a package is installed. The result note the Deployer posts on GitHub shows one extra line, for example "255 check:
+PASS in 3650 ms (92 live files read, 0 not read, 4 entities judged)", and the Deployer's History keeps the same
+numbers.
+
+**Why it helps you.** Until now that time could only be guessed from the gap between two other History entries, and
+only on the Pi itself. With the line in the result note, the AIs can read the real time from GitHub and tell whether
+the check is fast enough (the goal is 10 seconds or less), without asking you to open anything.
+
+**Anything to watch.** Nothing changes in what is installed, refused or asked. The line holds numbers only, never a
+file name or file text. The first install after the App starts also loads the check's libraries, so that one can be
+a little slower; the line says so ("first check since the App started").
+
+<details><summary>Technical details</summary>
+
+Not merged, published, installed or live qualified merely because this changelog is present. Design review (R3):
+`docs/validation/DEPLOYER_0_3_69_CHECK_TIME_DESIGN_REVIEW_2026-12-21.md` (MB-FABRIC-57, from the MB-FABRIC-44
+review finding A4). Built on 0.3.68 (drafted as 0.3.66, then renumbered 0.3.67 and 0.3.68, before the Dell lane took each of
+those numbers; never published under any of them).
+- `hbd/state_length.py`: `measured()` runs `check()` unchanged and returns `(outcome, refusal, timing)`; `timing`
+  has exactly `elapsed_ms` (monotonic clock, whole call including the estate read and, on the first call, the
+  library import), `live_files_read`, `live_files_unread`, `entities_judged`, `result` (`PASS` or the refusal code)
+  and `loaded_checker`. A refusal keeps the counts it reached (`CheckRefused.outcome`).
+- `hbd/engine.py` `prepare`: one `STATE_LENGTH_CHECKED` audit event per package request whose check ran, pass or
+  refusal, written before a refusal is raised; one log line; `facts["state_length_check"]` on the result, also on a
+  refusal after the check (other refusals keep an empty Facts block, as before). Undo, rollbacks, the HTTP repair,
+  the package tidy and the weather add-on job never run the check and write no event.
+- `hbd/main.py` `report_markdown`: a "255 check" line above the Facts block (the block is cut at 6,000 characters and
+  the key sorts last).
+- Tests: `tests/house_brain_deployer/test_state_length_check.py` class E (6): one event on pass and on refusal with
+  the same numbers in the result comment, numbers only, no event when the check does not run, exact milliseconds with
+  a fake clock, the line survives a long Facts block.
+
+</details>
+
 ## 0.3.68 — 2026-12-21: fix — the Dell instructions update now recognises what Home Assistant saved
 
 **What changed.** The switch to the Dell's new instructions stopped safely with "INSTRUCTIONS_NOT_RECOGNISED" and

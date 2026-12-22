@@ -156,6 +156,7 @@ class Engine:
         self.s = settings
         self.sleep = sleep
         self.notes: list[str] = []   # plain-English explanations added to the next result (0.3.1)
+        self.check_time: dict | None = None   # 0.3.69 (MB-FABRIC-57): the last request's 255 check time
 
     def _check_stop(self, where: str) -> None:
         if self.s.should_stop is not None and self.s.should_stop():
@@ -163,6 +164,7 @@ class Engine:
 
     # ------------------------------------------------------------------ prepare
     def prepare(self, m: Manifest) -> Prepared:
+        self.check_time = None   # 0.3.69: set only when this request's 255 check ran
         if m.http_operation == "remove":
             try:
                 data, facts = http_cleanup.inspect(self.ha, self.pk)
@@ -205,12 +207,19 @@ class Engine:
         # 0.3.64 (MB-FABRIC-32): a package whose state text can pass Home Assistant's 255 characters (and is not on
         # the known list) is refused here, before any ask or write. Fails closed; Undo is never checked.
         skip = {basename(op.target) for op in m.files} | {basename(r.path) for r in m.retire}
-        try:
-            if contents:
-                flags.extend(state_length.check({basename(t): d for t, d in contents.items()}, self.pk.root,
-                                                skip).flags)
-        except state_length.CheckRefused as err:
-            raise Refused(err.code, err.detail) from None
+        if contents:
+            # 0.3.69 (MB-FABRIC-57): the check's own time, one audit event per package request (pass or refusal),
+            # one log line and the result's Facts. Numbers and a result code only, never file names or text.
+            out, refusal, timing = state_length.measured({basename(t): d for t, d in contents.items()},
+                                                         self.pk.root, skip)
+            self.check_time = timing
+            self.j.audit(m.request_id, "STATE_LENGTH_CHECKED", **timing)
+            LOG.info("255 check: %s %s ms, %s live files read (%s not read), %s entities judged%s", timing["result"],
+                     timing["elapsed_ms"], timing["live_files_read"], timing["live_files_unread"],
+                     timing["entities_judged"], ", libraries loaded" if timing["loaded_checker"] else "")
+            if refusal is not None:
+                raise Refused(refusal.code, refusal.detail) from None
+            flags.extend(out.flags)
         self.pk.check_root()
         pre = self.pk.snapshot(m.touched_paths())
         return Prepared(m, contents, flags, pre)
@@ -573,14 +582,15 @@ class Engine:
                      commit=m.source_commit)
         try:
             p = self.prepare(m)
-        except Refused as err:
-            return Result(REFUSED, [str(err)])
-        except FsError as err:
-            return Result(REFUSED, [str(err)])
+        except (Refused, FsError) as err:
+            # 0.3.69 (MB-FABRIC-57): a refusal after the 255 check still shows its time in the #561 Facts.
+            return Result(REFUSED, [str(err)], {"state_length_check": self.check_time} if self.check_time else {})
         facts: dict[str, Any] = {
             "live_sha256": {basename(k): v for k, v in p.pre.items()},
             "flags": p.flags,
         }
+        if self.check_time:
+            facts["state_length_check"] = self.check_time
         if m.http_operation:
             facts["http_cleanup"] = True
             facts["stable_http_sha256"] = m.stable_http_sha256

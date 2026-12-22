@@ -228,6 +228,12 @@ def report_markdown(request_id: str, result: Result, dry_run: bool) -> str:
     ]
     if result.facts.get("reask_of"):   # 0.3.8: a re-ask links its original request
         lines.append(f"- **Re-ask of:** `{result.facts['reask_of']}` (that request's approval expired unanswered)")
+    check = result.facts.get("state_length_check")
+    if isinstance(check, dict):   # 0.3.69 (MB-FABRIC-57): above the Facts block, which is cut at 6,000 characters
+        lines.append(f"- **255 check:** `{check.get('result')}` in {check.get('elapsed_ms')} ms "
+                     f"({check.get('live_files_read')} live files read, {check.get('live_files_unread')} not read, "
+                     f"{check.get('entities_judged')} entities judged"
+                     + ("; first check since the App started" if check.get("loaded_checker") else "") + ")")
     for reason in result.reasons[:10]:
         lines.append(f"- Reason: {net.redact(str(reason))[:400]}")
     if "lookup_output" in result.facts:
