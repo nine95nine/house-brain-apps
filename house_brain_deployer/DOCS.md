@@ -201,6 +201,9 @@ the list with the repository record (`tools/package_hand_edit_sweep.py`) to find
   save, and a check that the saved dashboard is exactly the renamed one. No restart.
 - **Undo** (`house_brain_dashboard_undo_request.v1` with `undo_of`): puts the old dashboard back, but only if nobody
   has edited it since the rename. YAML-mode dashboards cannot be changed (Home Assistant refuses the save).
+- **Messages page** (0.3.74): live text (a template) on a new page is refused, with one exception: the reviewed Messages
+  page, matched letter for letter by its fingerprint. Your approval names it: "Shows live text, read only". It only
+  shows the phone messages already sent.
 - **Snapshot** (`house_brain_dashboard_snapshot_request.v1`, 0.3.54): read-only. After your Approve it reads every
   dashboard and the entity list and posts a copy of all dashboards on the request's issue, as `DSNAP1` comment parts
   followed by the usual result. Values that look secret (tokens in addresses, keys named like `api_key`) are replaced by

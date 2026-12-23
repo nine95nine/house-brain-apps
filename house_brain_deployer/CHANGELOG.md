@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.74 — 2026-12-23: may install your new Messages page
+
+**What changed.** The Deployer can now create one new page in Home Assistant: **Messages**. It lists the phone messages
+House Brain sent you, newest first, with the full text. Until now the Deployer refused every page that shows live text.
+It still does, except for this one page, which was reviewed and is matched letter for letter.
+
+**Why it helps you.** A tap on a phone message can open this page, so a message no longer disappears before you have
+read it, and you can look back at older ones.
+
+**Anything to watch.** Updating this App does not add the page and changes nothing else. The page comes as its own
+request, with a backup and your Approve tap. The page only shows text; it cannot control anything.
+
+<details><summary>Technical details</summary>
+
+`dashboard_d5.LIVE_MARKDOWN`: a closed map of SHA-256 to label. A Markdown card whose whole `content` hashes to an entry
+passes the "no templates" rule of `_r2_card`; its other fields are still checked, and every other template is refused as
+before (`ACTIVE_CONTENT`). The approval text names it ("Shows live text, read only: ..."). The one entry is
+`production/candidates/dashboards/phone_messages/messages_card_v1.md.jinja`. No new option, permission, request kind or
+reason code. Record `docs/validation/MORNING_MESSAGE_FITS_THE_PHONE_DESIGN_REVIEW_2026-12-23.md` (MB-HOST-11). Built on
+0.3.73.
+
+</details>
+
 ## 0.3.73 — 2026-12-22: the full review of 0.3.70 to 0.3.72, its findings built in
 
 **What changed.** Your full improvement prompt (R3) was run on what 0.3.70, 0.3.71 and 0.3.72 changed (start after a

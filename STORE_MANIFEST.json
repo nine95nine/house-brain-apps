@@ -22,9 +22,11 @@
     },
     "house_brain_deployer": {
       "files": 82,
-      "source_commit": "63fdc4a05baf3611b6388b117ade7894ec524409",
-      "source_manifest_sha256": "81abcea3a463beee66b0bf91f4d374c13ac8856a1011797cc4478a25fc1f9b0a",
-      "version": "0.3.73"
+      "review_record": "docs/validation/MORNING_MESSAGE_FITS_THE_PHONE_DESIGN_REVIEW_2026-12-23.md",
+      "review_record_blob": "f737d3900486ec57f9b4c27cd149ac1ded1a264c",
+      "source_commit": "879a34393ffa8a25697be631edd74946ae31afc5",
+      "source_manifest_sha256": "e3328452d65006bb397772beca6a15e2bdae933929164360521689a66791485d",
+      "version": "0.3.74"
     },
     "house_brain_energy_ai": {
       "files": 43,
@@ -104,14 +106,9 @@
     }
   },
   "released_apps": [
-    "house_brain_cooling_ai",
-    "house_brain_energy_ai",
-    "house_brain_house_health_ai",
-    "house_brain_maintenance_inventory_scout",
-    "house_brain_tang",
-    "house_brain_water_ai"
+    "house_brain_deployer"
   ],
   "schema_version": "house_brain_apps_store_manifest.v1",
-  "source_commit": "fc9b9c618e8d65fe3e40dfb5a9c79cc550365429",
+  "source_commit": "879a34393ffa8a25697be631edd74946ae31afc5",
   "source_repository": "private engineering repository"
 }

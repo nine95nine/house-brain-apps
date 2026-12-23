@@ -161,6 +161,9 @@ def _message(req, before, source, candidate=None) -> str:
     if candidate is not None and new_assist_pipelines(before, candidate):
         # 0.3.66: _assist_check has proved each one is the Dell's explain-only pipeline.
         head += f"Adds a button that opens Assist on \"{DELL_PIPELINE}\" (explains only; cannot control anything).\n"
+    live = dashboard_d5.live_markdown_labels(candidate) - dashboard_d5.live_markdown_labels(before)
+    if live:   # 0.3.74: only a reviewed text, matched whole, can be here (dashboard_d5.LIVE_MARKDOWN)
+        head += f"Shows live text, read only: {', '.join(sorted(live))}.\n"
     tail = (("Backup first; Undo kept. " if req.kind in dashboard_d5.REWRITE_KINDS
              else "" if req.kind == "adopt" else "Backup first. ")
             + "No restart, package install or device control. An AI's claimed approval is not trusted.")

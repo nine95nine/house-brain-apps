@@ -113,6 +113,14 @@ R2_SAFE_ACTIONS = frozenset({"more-info", "none", "navigate"})
 # live pipeline is "House Brain (Dell)" and its agent cannot control the house (dashboard_d5_runner._assist_check).
 ASSIST_ACTION = "assist"
 RE_PIPELINE_ID = re.compile(r"^[0-9a-z]{26}$")
+# 0.3.74 (MB-HOST-11, review MORNING_MESSAGE_FITS_THE_PHONE_DESIGN_REVIEW_2026-12-23 F12): templates stay refused, with
+# one closed exception: a Markdown card whose content is, byte for byte, a reviewed repository file named here. It can
+# only show text. A new or changed text needs a new Deployer release; never widen this to a pattern, prefix or request field.
+LIVE_MARKDOWN = {
+    # production/candidates/dashboards/phone_messages/messages_card_v1.md.jinja, without its last line break
+    "f5a07fb3070753471d9d9049e4cfb8e4b44a0bfc953925577a5fb245942b4549":
+        "Messages (reads sensor.house_brain_phone_messages)",
+}
 R2_ACTION_KEYS = frozenset({"tap_action", "hold_action", "double_tap_action", "icon_tap_action",
                             "icon_hold_action", "icon_double_tap_action"})
 R2_FORBIDDEN_KEYS = frozenset({"service", "perform_action", "service_data", "target", "url", "url_path",
@@ -425,6 +433,23 @@ def _r2_entities(node, out: set, depth=0) -> None:
             _r2_entities(v, out, depth + 1)
 
 
+def live_markdown_label(content) -> str | None:
+    """0.3.74: the label of a reviewed live text, or None. The whole text must match."""
+    if not isinstance(content, str):
+        return None
+    return LIVE_MARKDOWN.get(hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest())
+
+
+def live_markdown_labels(config) -> set:
+    """0.3.74: labels of every reviewed live text in this config (any depth)."""
+    if isinstance(config, dict):
+        own = {live_markdown_label(config.get("content"))} if config.get("type") == "markdown" else set()
+        return (own - {None}).union(*(live_markdown_labels(v) for v in config.values()))
+    if isinstance(config, list):
+        return set().union(*(live_markdown_labels(v) for v in config))
+    return set()
+
+
 def _r2_card(card, allowed: frozenset, depth=0) -> None:
     """R2 closed card guard (replaces static-Markdown-only for generated cards)."""
     _refuse_if(depth > 12 or not isinstance(card, dict), "CARD_SHAPE")
@@ -435,6 +460,9 @@ def _r2_card(card, allowed: frozenset, depth=0) -> None:
         _refuse_if(set(card) - STATIC_MARKDOWN_FIELDS, "NEW_CARD_UNREVIEWED_FIELDS")
         _refuse_if(not isinstance(card.get("content"), str) or not 1 <= len(card["content"]) <= 4000,
                    "MARKDOWN_CONTENT")
+        if live_markdown_label(card["content"]):
+            _display_text({k: v for k, v in card.items() if k != "content"})
+            return
     # strings: no templates or active content anywhere (R1 rule kept)
     _display_text(card)
     if ctype == "conditional":
