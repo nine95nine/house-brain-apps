@@ -1,0 +1,90 @@
+// Who is probably where. Each person has a chance for every room; doors limit how they can move.
+// Input is only "someone moved here" and "phone home or away", so most answers are guesses and say so.
+(function (G) {
+  'use strict';
+  function Guess(rooms, people) {
+    this.rooms = rooms; this.R = Object.keys(rooms).filter(function (r) { return r !== '__baby'; }); this.p = {}; this.h = {}; this.last = {};
+    const own = {}, baby = rooms.__baby || {}; people.forEach(function (x) { if (x.own) own[x.own] = x.id; });
+    people.forEach(function (x) {
+      const h = {}, self = this;
+      this.R.forEach(function (r) {
+        h[r] = baby[r] ? (x.age === 'adult' ? .7 : .05) : !own[r] ? (rooms[r].bed && x.group === 'visitor' ? .2 : 1) : own[r] === x.id ? 4 : x.age === 'adult' && x.group === 'home' ? .5 : .3;
+      });
+      this.h[x.id] = h; this.p[x.id] = {};
+      this.R.forEach(function (r) { self.p[x.id][r] = h[r] * Math.sqrt(rooms[r].stay); });
+      this.norm(x.id);
+    }, this);
+    this.who = people.map(function (x) { return x.id; });
+  }
+  Guess.prototype = {
+    norm: function (w) { const p = this.p[w]; let s = 0; this.R.forEach(function (r) { s += p[r]; }); this.R.forEach(function (r) { p[r] /= s || 1; }); },
+    step: function (min) {
+      this.who.forEach(function (w) {
+        const a = this.p[w], b = {}, h = this.h[w], rooms = this.rooms; this.R.forEach(function (r) { b[r] = 0; });
+        this.R.forEach(function (r) {
+          const k = Math.exp(-min / (rooms[r].stay * (h[r] > 1 ? 1.5 : 1))); let tot = 0; b[r] += a[r] * k;
+          rooms[r].near.forEach(function (n) { tot += h[n]; });
+          rooms[r].near.forEach(function (n) { b[n] += a[r] * (1 - k) * h[n] / tot; });
+        });
+        this.p[w] = b;
+      }, this);
+    },
+    // someone moved in this room: share the credit by who could have been there
+    motion: function (room, t) {
+      let none = 1; this.who.forEach(function (w) { none *= 1 - this.p[w][room]; }, this);
+      const any = 1 - none; if (any < 1e-4) return;
+      this.who.forEach(function (w) {
+        const p = this.p[w], old = p[room], q = Math.min(.85, old / any); if (q <= old) return;
+        const k = (1 - q) / (1 - old || 1); this.R.forEach(function (r) { p[r] *= k; }); p[room] = q; if (q > .5) this.last[w] = { how: 'room', room: room, t: t };
+      }, this);
+    },
+    // the sensor holds "someone" for about half an hour, so on is a hint and clear is a stronger hint
+    lean: function (room, on) {
+      let none = 1; this.who.forEach(function (w) { none *= 1 - this.p[w][room]; }, this);
+      if (on && 1 - none > .6) return;
+      this.who.forEach(function (w) { this.p[w][room] *= on ? 1.12 : .8; this.norm(w); }, this);
+    },
+    told: function (w, room, t) { if (!this.p[w]) return; const p = this.p[w]; this.R.forEach(function (r) { p[r] *= r === room ? .95 : .004; }); if (!p[room]) p[room] = .5; this.norm(w); this.last[w] = { how: 'told', room: room, t: t }; },
+    best: function (w) {
+      const p = this.p[w]; let r = this.R[0]; this.R.forEach(function (x) { if (p[x] > p[r]) r = x; });
+      const c = p[r], l = this.last[w], alone = this.who.length === 1, told = l && l.how === 'told' && l.room === r;
+      return { room: r, sure: c, word: (alone || told) && c >= .68 ? 'Likely' : c >= (alone || told ? .4 : .5) ? 'Best guess' : 'Rough guess', how: l && l.room === r ? l.how : 'guess', t: l && l.room === r ? l.t : null };
+    }
+  };
+  // rebuild the answer from the last three hours, so every screen agrees and nothing about people is saved
+  function guess(rooms, people, away, events, now, told) {
+    const here = people.filter(function (x) { return away[x.id] !== true && (x.group === 'home' || x.here_until > now); });
+    const movers = here.filter(function (x) { return x.age !== 'baby' && x.age !== 'dog'; }), out = {};
+    const baby = {}; people.forEach(function (x) { if (x.age === 'baby' && x.own) baby[x.own] = 1; });
+    const g = new Guess(Object.assign({ __baby: baby }, rooms), movers), start = now - 10800, on = {};
+    const list = events.map(function (e) { return { t: e[0], room: e[1], on: e[2] }; }).concat((told || []).map(function (k) { return { t: k.t, who: k.who, room: k.room }; }))
+      .filter(function (e) { return e.t <= now && rooms[e.room]; }).sort(function (a, b) { return a.t - b.t; });
+    let t = start;
+    function run(to) {
+      while (t < to - 1) {
+        const d = Math.min(60, to - t); g.step(d / 60); t += d;
+        if (d >= 59) g.R.forEach(function (r) { if (on[r] === undefined || (on[r] && baby[r]) || (!on[r] && rooms[r].bed && asleep(t))) return; g.lean(r, on[r]); });
+      }
+    }
+    list.forEach(function (e) {
+      if (e.t < start) { if (!e.who) on[e.room] = e.on; return; }
+      run(e.t);
+      if (e.who) g.told(e.who, e.room, e.t); else { on[e.room] = e.on; if (e.on && !baby[e.room]) g.motion(e.room, e.t); }
+    });
+    run(now);
+    movers.forEach(function (x) { out[x.id] = g.best(x.id); });
+    people.forEach(function (x) {
+      if (away[x.id] === true) { out[x.id] = { room: null, word: 'Away' }; return; }
+      if (out[x.id]) return;
+      if (here.indexOf(x) < 0) { out[x.id] = { room: null, word: 'Not here' }; return; }
+      const k = (told || []).filter(function (e) { return e.who === x.id && now - e.t < 1200; }).pop();
+      if (k) { out[x.id] = { room: k.room, word: 'Best guess', how: 'told', t: k.t }; return; }
+      if (x.age === 'baby' && x.own && on[x.own]) { out[x.id] = { room: x.own, word: 'Best guess', how: 'own' }; return; }
+      const near = movers.filter(function (m) { return m.age === 'adult' && m.group === 'home'; }).map(function (m) { return out[m.id]; }).sort(function (a, b) { return b.sure - a.sure; })[0];
+      out[x.id] = { room: near ? near.room : x.own || g.R[0], word: 'Rough guess', how: x.age === 'baby' ? 'near' : 'none' };
+    });
+    return out;
+  }
+  function asleep(t) { const h = new Date(t * 1000).getHours(); return h >= 21 || h < 7; }
+  G.GUESS = { Guess: Guess, guess: guess };
+})(typeof window !== 'undefined' ? window : globalThis);

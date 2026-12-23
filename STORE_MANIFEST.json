@@ -42,6 +42,12 @@
       "source_manifest_sha256": "9bf2f96ba638f81eeb32229c6e429a9fb4f00018a53a1d779e0712890bddddba",
       "version": "0.2.5"
     },
+    "house_brain_family_map": {
+      "files": 20,
+      "source_commit": "cb45953a30758d5b10bbb153de6587cd2517f5b7",
+      "source_manifest_sha256": "5436b0d9e7ac0ff77407d842983d5ec85db76ce2dda670d83212801e138e4f8a",
+      "version": "0.1.0"
+    },
     "house_brain_house_health_ai": {
       "files": 28,
       "source_commit": "92dd016f8a8eff4d2efdcf26978e4483f999efa7",
@@ -86,9 +92,9 @@
     }
   },
   "released_apps": [
-    "house_brain_deployer"
+    "house_brain_family_map"
   ],
   "schema_version": "house_brain_apps_store_manifest.v1",
-  "source_commit": "63fdc4a05baf3611b6388b117ade7894ec524409",
+  "source_commit": "cb45953a30758d5b10bbb153de6587cd2517f5b7",
   "source_repository": "private engineering repository"
 }

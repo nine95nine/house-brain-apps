@@ -1,0 +1,132 @@
+// Written for an older fridge browser: no newer shortcuts, no libraries.
+(function () {
+  'use strict';
+  const $ = function (i) { return document.getElementById(i); }, AGE = { baby: 0, kid: 1, adult: 2 };
+  const esc = function (t) { return String(t).replace(/[&<>"']/g, function (c) { return '&#' + c.charCodeAt(0) + ';'; }); };
+  let house = null, family = null, now = null, told = [], people = [], res = {}, skew = 0, cam = null, choices = null, openAt = 0, photo = null, failed = 0;
+  const get = function (u) { return fetch(u, { cache: 'no-store', credentials: 'same-origin' }).then(function (r) { if (!r.ok) throw Error('x'); return r.json(); }); };
+  const post = function (u, b) { return fetch(u, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Family-Map': '1' }, body: JSON.stringify(b) }).then(function (r) { return r.json().then(function (j) { if (!r.ok) throw Error(j.error || 'That did not work.'); return j; }); }); };
+  const face = function (p) { return p.photo ? '<img src="' + p.photo + '" alt="">' : p.age === 'dog' ? FACES.dog : FACES.draw(Object.assign({ skin: 1, hair: 1, style: 'short', shirt: 0, beard: 0, glass: 0 }, p.look), AGE[p.age]); };
+  const by = function (id) { return people.filter(function (p) { return p.id === id; })[0]; };
+  const ago = function (t) { const m = Math.max(0, Math.round((now.t - t) / 60)); return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : Math.floor(m / 60) + ' h ago'; };
+  const room = function (r) { return house.rooms[r].name; };
+  const own = function (p, r) { return r === p.own && p.age !== 'adult' ? 'Own room' : room(r); };
+
+  function setup() { return get('api/setup').then(function (s) { house = s.house; family = s.family; people = family ? family.people : []; frame(); draw(); }); }
+  function frame() {
+    if (!house) { $('map').style.paddingTop = 0; $('map').innerHTML = '<div class="card"><h2>Load your house</h2><p>Choose the private house file. It stays on this Home Assistant.</p><span class="pill go up">Choose file<input type="file" id="hf" accept=".json,application/json"></span><p id="hm"></p></div>'; return; }
+    $('map').style.paddingTop = house.ratio * 100 + '%'; $('map').innerHTML = '<img id="pic" alt="Our house from above">';
+    pic();
+  }
+  function pic() { const n = now && now.night; document.body.className = n ? 'night' : ''; const e = $('pic'); if (e && e.dataset.n !== String(!!n)) { e.dataset.n = String(!!n); e.src = n ? house.night : house.day; } }
+  function clock() { const d = new Date(); let h = d.getHours(); $('time').textContent = (h % 12 || 12) + ':' + ('0' + d.getMinutes()).slice(-2) + (h < 12 ? ' AM' : ' PM'); $('day').textContent = d.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }); }
+  function draw() {
+    if (!now) return; pic();
+    const deg = function (v) { const n = parseFloat(v); return isFinite(n) ? Math.round(n) + '°' : '–'; };
+    $('temp').textContent = deg(now.outside); $('sky').textContent = 'Inside ' + deg(now.inside);
+    const live = now.live && failed < 3;
+    $('notes').innerHTML = (live ? '' : '<div class="card n l2"><div class="g">Lost touch with the house. People and notices are hidden until it is back.</div></div>') + (live ? now.notices : []).map(function (n) { return '<div class="card n l' + n.level + '"><div class="g">' + esc(n.text) + '</div>' + (n.level < 3 ? '<button class="pill" data-ok="' + esc(n.id) + '">OK</button>' : '') + '</div>'; }).join('');
+    $('notes').className = live && now.notices.some(function (n) { return n.level === 3; }) ? 'danger' : '';
+    $('eggs').innerHTML = now.eggs ? '<h3>Chicks</h3><div class="card">' + esc(now.eggs.text) + '</div>' : '';
+    $('camw').style.display = family && family.cameras.length ? '' : 'none';
+    $('cams').innerHTML = family ? family.cameras.map(function (c, i) { return '<button class="pill" data-cam="' + i + '">' + esc(c.name) + '</button>'; }).join('') : '';
+    if (!house || !family) { $('names').innerHTML = ''; return; }
+    res = live ? GUESS.guess(house.rooms, people, now.away, now.events, now.t, told) : {};
+    const used = {}, seen = {};
+    let strip = '';
+    people.forEach(function (p) {
+      const g = res[p.id]; if (p.group === 'visitor' && !(p.here_until > now.t)) return;
+      let e = $('w_' + p.id);
+      if (g && g.room) {
+        if (!e) { e = document.createElement('div'); e.id = 'w_' + p.id; $('map').appendChild(e); }
+        const f = p.photo || JSON.stringify(p.look); if (e.f !== f) { e.f = f; e.innerHTML = '<span class="fc">' + face(p) + '</span>'; }
+        const s = house.rooms[g.room].spots, n = used[g.room] = (used[g.room] || 0) + 1, q = s[(n - 1) % s.length], x = Math.floor((n - 1) / s.length) * 4;
+        e.style.left = q[0] + x + '%'; e.style.top = q[1] + '%'; e.className = 'who ' + (g.word === 'Likely' ? 'lk' : g.word === 'Best guess' ? 'bg' : 'rg'); seen['w_' + p.id] = 1;
+      }
+      strip += '<button data-who="' + p.id + '" class="' + (g && g.room ? '' : 'off') + '"><span class="fc">' + face(p) + '</span>' + esc(p.name) + '<small>' + (!g ? '–' : g.room ? esc(own(p, g.room)) : g.word) + '</small></button>';
+    });
+    Array.prototype.slice.call(document.querySelectorAll('.who')).forEach(function (e) { if (!seen[e.id]) e.parentNode.removeChild(e); });
+    $('names').innerHTML = strip + '<button data-guests="1"><span class="fc" style="font:400 34px/56px Caprasimo;color:#17605f;background:var(--teal)">+</span>Visitor</button>';
+    const n = now.score.right + now.score.wrong;
+    $('why').textContent = 'Room sensors only know that someone moved, so these are guesses.' + (n ? ' Right ' + Math.round(100 * now.score.right / n) + '% of the ' + n + ' times you checked.' : '');
+  }
+  function sheet(h) { $('sheetin').innerHTML = h; $('sheet').className = 'show'; $('sheet').scrollTop = 0; openAt = Date.now(); }
+  function shut() { $('sheet').className = ''; $('sheetin').innerHTML = ''; cam = null; }
+  const top = function (t) { return '<div class="row"><h2>' + esc(t) + '</h2><button class="pill go" data-shut="1">Done</button></div>'; };
+  const HOW = { room: 'That room’s sensor noticed someone', told: 'You told me', guess: 'Worked out from who moved where', own: 'Something moved in the room', near: 'Usually with a grown-up', none: 'No sensor for this one yet' };
+  function person(id) {
+    const p = by(id), g = res[id] || {};
+    sheet(top(p.name) + '<div class="row" style="margin-top:14px"><span class="fc" style="width:110px;height:110px;flex:none">' + face(p) + '</span><div class="g"><h2>' + (g.room ? esc(room(g.room)) : esc(g.word || 'Not known')) + '</h2><p class="dim">' + (g.room ? g.word + '. ' + HOW[g.how] + (g.t ? ', ' + ago(g.t) : '') + '.' : '') + '</p></div></div>' +
+      (g.room ? '<h3>Is that right?</h3><button class="pill" data-right="' + id + '">Yes</button><button class="pill" data-wrong="' + id + '">No</button><div id="wr"></div>' : '') +
+      '<h3>More</h3><button class="pill" data-edit="' + id + '">Change face</button>' + (p.group === 'visitor' ? '<button class="pill" data-leave="' + id + '">Went home</button>' : ''));
+  }
+  function guests() { const list = people.filter(function (p) { return p.group === 'visitor' && !(p.here_until > now.t); }); sheet(top('Who is visiting?') + '<div id="names">' + list.map(function (p) { return '<button data-here="' + p.id + '"><span class="fc">' + face(p) + '</span>' + esc(p.name) + '</button>'; }).join('') + '</div><p class="dim sm">Stays on the map for 12 hours or until you tap Went home.</p><button class="pill" data-new="1">Add someone new</button><p id="msg"></p>'); }
+  const copy = function () { return JSON.parse(JSON.stringify(family)); };
+  function save(f, then) { return post('api/family', f).then(function () { family = f; people = f.people; draw(); if (then) then(); }).catch(function (e) { const m = $('msg'); if (m) m.textContent = e.message; }); }
+  function change(id, fn, then) { const f = copy(); f.people.forEach(function (p) { if (p.id === id) fn(p); }); return save(f, then); }
+  function edit(id) {
+    const p = by(id), L = p.look || {}, y = $('sheet').scrollTop, F = FACES;
+    const sw = function (n, a) { return '<div class="sw">' + a.map(function (c, i) { return '<button data-look="' + id + '|' + n + '|' + i + '" class="' + (L[n] === i ? 'on' : '') + '" style="background:' + c + '" aria-label="Choice ' + (i + 1) + '"></button>'; }).join('') + '</div>'; };
+    const ch = function (n, a) { return a.map(function (c) { return '<button class="pill ' + ((L[n] || 0) === c[0] ? 'on' : '') + '" data-look="' + id + '|' + n + '|' + c[0] + '">' + c[1] + '</button>'; }).join(''); };
+    sheet(top(p.name) + '<div class="row" style="margin-top:14px"><span class="fc" style="width:120px;height:120px;flex:none">' + face(p) + '</span><div class="g"><span class="pill go up">Use a photo<input type="file" accept="image/*" id="pf" data-k="' + id + '"></span>' + (p.photo ? '<button class="pill" data-nophoto="' + id + '">Use the drawing</button>' : '') + '<p class="dim sm">Saved on your Home Assistant only.</p></div></div><p id="msg"></p>' +
+      (p.photo && photo && photo.id === id ? '<h3>Move the photo</h3>' + ['Up', 'Down', 'Left', 'Right', 'Bigger', 'Smaller'].map(function (w) { return '<button class="pill" data-move="' + w + '">' + w + '</button>'; }).join('') : '') +
+      (p.photo || p.age === 'dog' ? '' : '<h3>Skin</h3>' + sw('skin', F.SKIN) + '<h3>Hair</h3>' + ch('style', F.STYLE) + sw('hair', F.HAIR) + '<h3>Shirt</h3>' + sw('shirt', F.SHIRT) + '<h3>Glasses</h3>' + ch('glass', [[0, 'No'], [1, 'Yes']]) + (p.age === 'adult' ? '<h3>Beard</h3>' + ch('beard', [[0, 'None'], [1, 'Stubble'], [2, 'Full'], [3, 'Goatee'], [4, 'Mustache']]) : '')) +
+      '<label>Name<input type="text" id="nm" maxlength="24" value="' + esc(p.name) + '"></label><button class="pill" data-name="' + id + '">Save name</button>');
+    if (y) $('sheet').scrollTop = y;
+  }
+  function crop() {
+    const m = photo.im, s = Math.min(m.width, m.height) / photo.z, c = document.createElement('canvas'); c.width = c.height = 192;
+    photo.x = Math.max(s / 2, Math.min(m.width - s / 2, photo.x)); photo.y = Math.max(s / 2, Math.min(m.height - s / 2, photo.y));
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, 192, 192); g.drawImage(m, photo.x - s / 2, photo.y - s / 2, s, s, 0, 0, 192, 192);
+    const id = photo.id; change(id, function (p) { p.photo = c.toDataURL('image/jpeg', .85); }, function () { edit(id); });
+  }
+  function settings() {
+    sheet(top('Set up') + '<h3>Phones</h3><p class="dim sm">Pick each person’s phone, so the map knows when they leave.</p><div id="ph">Loading…</div><h3>Cameras on this screen</h3><p class="dim sm">They open only when tapped. Baby, bedroom and bathroom cameras are never offered.</p><div id="cl">Loading…</div><h3>Chicken eggs</h3><label>Day the eggs went in<input type="date" id="eg" value="' + esc(family.eggs || '') + '"></label><button class="pill" data-eggs="1">Save</button><button class="pill" data-noeggs="1">No eggs</button><h3>House file</h3><span class="pill up">Load a new one<input type="file" id="hf" accept=".json,application/json"></span><p id="hm"></p><p id="msg"></p>');
+    get('api/choices').then(function (c) {
+      choices = c; if (!$('ph')) return;
+      $('ph').innerHTML = people.filter(function (p) { return p.group === 'home' && p.age !== 'dog' && p.age !== 'baby'; }).map(function (p) { return '<label>' + esc(p.name) + '<select data-phone="' + p.id + '"><option value="">No phone</option>' + c.phones.map(function (x) { return '<option value="' + esc(x[0]) + '"' + (x[0] === p.tracker ? ' selected' : '') + '>' + esc(x[1]) + '</option>'; }).join('') + '</select></label>'; }).join('');
+      $('cl').innerHTML = c.cameras.map(function (x, i) { const on = family.cameras.some(function (q) { return q.entity === x[0]; }); return '<button class="pill ' + (on ? 'on' : '') + '" data-addcam="' + i + '">' + esc(x[1]) + '</button>'; }).join('') + family.cameras.map(function (q, i) { return '<label>Name shown for ' + esc(q.entity.slice(7)) + '<input type="text" maxlength="30" data-camname="' + i + '" value="' + esc(q.name) + '"></label>'; }).join('') || 'No cameras found.';
+    }).catch(function () { if ($('ph')) $('ph').textContent = $('cl').textContent = 'Could not ask Home Assistant. Try again.'; });
+  }
+  function view(i) {
+    const c = family.cameras[i], key = cam = {}; sheet(top(c.name) + '<img class="view" id="cv" alt="Picture from the ' + esc(c.name) + ' camera" style="margin-top:12px"><p class="dim sm" id="cm">Opening…</p>');
+    const end = Date.now() + 60000; let bad = 0;
+    (function next() {
+      if (cam !== key) return; if (Date.now() > end) { shut(); return; }
+      const im = new Image();
+      im.onload = function () { if (cam !== key) return; bad = 0; $('cv').src = im.src; $('cm').textContent = 'A new picture every two seconds. Closes after a minute.'; setTimeout(next, 2000); };
+      im.onerror = function () { if (cam !== key) return; bad++; $('cm').textContent = bad > 2 ? 'This camera is not sending a picture. It may need its own app.' : 'Trying again…'; if (bad < 4) setTimeout(next, 2500); };
+      im.src = 'api/cam/' + i + '?t=' + Date.now();
+    })();
+  }
+  document.addEventListener('click', function (ev) {
+    let e = ev.target; while (e && e.tagName !== 'BUTTON') e = e.parentNode; if (!e || !e.dataset) return; const d = e.dataset;
+    if (d.shut) shut(); else if (d.who) person(d.who); else if (d.guests) guests(); else if (e.id === 'setb') { if (family) settings(); } else if (d.cam) view(+d.cam); else if (d.edit) edit(d.edit);
+    else if (d.ok) post('api/dismiss', { id: d.ok }).then(tick);
+    else if (d.right) { told.push({ who: d.right, room: res[d.right].room, t: now.t }); post('api/vote', { right: true }).then(tick); shut(); }
+    else if (d.wrong) { post('api/vote', { right: false }); $('wr').innerHTML = '<p>Where then?</p>' + Object.keys(house.rooms).map(function (r) { return '<button class="pill" data-at="' + d.wrong + '|' + r + '">' + esc(room(r)) + '</button>'; }).join(''); e.disabled = true; }
+    else if (d.at) { const a = d.at.split('|'); told.push({ who: a[0], room: a[1], t: now.t }); shut(); draw(); }
+    else if (d.here) change(d.here, function (p) { p.here_until = now.t + 43200; }, shut);
+    else if (d.leave) change(d.leave, function (p) { delete p.here_until; }, shut);
+    else if (d.look) { const a = d.look.split('|'); change(a[0], function (p) { p.look = p.look || {}; p.look[a[1]] = a[1] === 'style' ? a[2] : +a[2]; }, function () { edit(a[0]); }); }
+    else if (d.nophoto) change(d.nophoto, function (p) { delete p.photo; }, function () { edit(d.nophoto); });
+    else if (d.name) change(d.name, function (p) { p.name = $('nm').value; }, function () { edit(d.name); });
+    else if (d['new']) { const f = copy(), id = 'p' + Date.now().toString(36); f.people.push({ id: id, name: 'New visitor', group: 'visitor', age: 'adult', look: { skin: 1, hair: 1, style: 'short', shirt: 0 }, here_until: now.t + 43200 }); save(f, function () { edit(id); }); }
+    else if (d.move) { const q = Math.min(photo.im.width, photo.im.height) * .07; if (d.move === 'Up') photo.y += q; if (d.move === 'Down') photo.y -= q; if (d.move === 'Left') photo.x += q; if (d.move === 'Right') photo.x -= q; if (d.move === 'Bigger') photo.z = Math.min(6, photo.z * 1.2); if (d.move === 'Smaller') photo.z = Math.max(1, photo.z / 1.2); crop(); }
+    else if (d.addcam) { const x = choices.cameras[+d.addcam], f = copy(), n = f.cameras.filter(function (c) { return c.entity !== x[0]; }); if (n.length === f.cameras.length) n.push({ name: x[1].slice(0, 30), entity: x[0] }); f.cameras = n; save(f, settings); }
+    else if (d.eggs) { const f = copy(); f.eggs = $('eg').value; save(f, function () { shut(); tick(); }); }
+    else if (d.noeggs) { const f = copy(); delete f.eggs; save(f, function () { shut(); tick(); }); }
+  });
+  document.addEventListener('change', function (ev) {
+    const e = ev.target, file = e.files && e.files[0];
+    if (e.dataset.phone) change(e.dataset.phone, function (p) { if (e.value) p.tracker = e.value; else delete p.tracker; });
+    else if (e.dataset.camname) { const f = copy(); f.cameras[+e.dataset.camname].name = e.value; save(f); }
+    else if (e.id === 'hf' && file) { const r = new FileReader(); $('hm').textContent = 'Loading…'; r.onload = function () { let h; try { h = JSON.parse(r.result); } catch (x) { $('hm').textContent = 'That is not a house file.'; return; } post('api/house', h).then(function () { shut(); return setup(); }).catch(function (x) { $('hm').textContent = x.message; }); }; r.readAsText(file); }
+    else if (e.id === 'pf' && file) { const u = URL.createObjectURL(file), m = new Image(), id = e.dataset.k; m.onload = function () { photo = { id: id, im: m, z: 1.4, x: m.width / 2, y: m.height * .42 }; crop(); URL.revokeObjectURL(u); }; m.onerror = function () { $('msg').textContent = 'That file could not be opened as a photo.'; URL.revokeObjectURL(u); }; m.src = u; }
+  });
+  function tick() { return get('api/now').then(function (n) { now = n; failed = 0; told = told.filter(function (k) { return n.t - k.t < 10800; }); if (!house || !family) return; draw(); }).catch(function () { failed++; if (now) draw(); }); }
+  setInterval(function () { if ($('sheet').className && !cam && Date.now() - openAt > 300000) shut(); }, 10000);
+  clock(); setInterval(clock, 5000);
+  tick().then(setup).then(function () { return draw(); }).catch(function () { setTimeout(function () { location.reload(); }, 15000); });
+  setInterval(tick, 4000); setInterval(function () { if (!$('sheet').className) get('api/setup').then(function (s) { family = s.family; people = family ? family.people : []; }).catch(function () {}); }, 60000);
+})();
