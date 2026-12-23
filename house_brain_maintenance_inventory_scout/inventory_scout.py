@@ -1,14 +1,26 @@
 #!/usr/bin/env python3
-"""One-shot, privilege-isolated all-App inventory producer for House Brain."""
+"""One-shot, privilege-isolated all-App inventory producer for House Brain.
+
+App 0.1.3 (MB-FABRIC-149, full R3 of installed 0.1.2):
+* the Maintenance Broker destination is the one account-pinned host ``BROKER_HOST`` (the same literal the AI
+  Access App pins and the store privacy gate allows), not any account's worker of the same name (A2);
+* every response body is read against a 30 s total deadline, and transport, protocol and JSON faults map to
+  bounded codes (``*_deadline_timeout``, ``*_timeout``, ``*_unavailable``, ``*_protocol_error``,
+  ``*_malformed_json``) the way the Engineering Observer does (A3);
+* the one Supervisor read (an exact GET of the Supervisor's App list) is fenced by a static test (A1).
+The wire ``producer_version`` stays ``0.1.0``, the exact value the live Broker accepts.
+"""
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+import time
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
@@ -22,6 +34,9 @@ SOURCE_INSTANCE = "house-brain-primary"
 SUPERVISOR_URL = "http://supervisor/addons"
 OPTIONS_PATH = Path("/data/options.json")
 BROKER_HOST_RE = re.compile(r"^house-brain-maintenance-broker\.[a-z0-9-]+\.workers\.dev$", re.I)
+# 0.1.3 (A2): the owner's own Broker only. The shape check above stays as a first fence; the host must also
+# equal this account-pinned literal (owner decision 2026-10-02, "Allow this one address").
+BROKER_HOST = "house-brain-maintenance-broker.nine95nine.workers.dev"
 SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:-]{0,63}$")
 SAFE_STATES = frozenset({"startup", "started", "stopped", "unknown", "error"})
@@ -31,11 +46,62 @@ MAX_SUPERVISOR_BYTES = 262144
 MAX_BROKER_BYTES = 65536
 MAX_POST_BYTES = 32768
 HTTP_TIMEOUT_SECONDS = 10
+# 0.1.3 (A3): urllib timeouts are per socket operation, so a peer trickling bytes could hold a read open.
+# Every body is read against this total deadline from the request start (as Engineering Observer 0.2.4).
+RESPONSE_DEADLINE_SECONDS = 30.0
+READ_CHUNK_BYTES = 65536
 SECRET_RE = re.compile(r"^[!-~]{32,512}$")
 
 
 class InventoryScoutError(RuntimeError):
     """Bounded local diagnostic error."""
+
+
+class ResponseDeadlineExceeded(Exception):
+    """A response body was still arriving when the total response deadline passed."""
+
+
+def read_bounded(response: Any, limit: int, deadline_at: float, *, clock: Callable[[], float] = time.monotonic) -> bytes:
+    """Read at most ``limit + 1`` body bytes, failing once ``deadline_at`` (monotonic) has passed.
+
+    Same rule as the Engineering Observer's ``read_bounded``: real responses are read with ``read1`` (one
+    socket read per call) so the deadline is checked between reads; a body shorter than its declared length
+    raises ``http.client.IncompleteRead`` without the partial body; other objects get one bounded ``read``.
+    """
+    read1 = getattr(response, "read1", None)
+    if not callable(read1):
+        if clock() > deadline_at:
+            raise ResponseDeadlineExceeded()
+        return response.read(limit + 1)
+    chunks: list[bytes] = []
+    total = 0
+    while total <= limit:
+        if clock() > deadline_at:
+            raise ResponseDeadlineExceeded()
+        chunk = read1(min(READ_CHUNK_BYTES, limit + 1 - total))
+        if not chunk:
+            remaining = getattr(response, "length", None)
+            if isinstance(remaining, int) and not isinstance(remaining, bool) and remaining > 0:
+                raise http.client.IncompleteRead(b"", remaining)
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def transport_error_code(err: BaseException) -> str:
+    """Bounded code for a failure that is not an HTTP status (the Engineering Observer's vocabulary)."""
+    if isinstance(err, ResponseDeadlineExceeded):
+        return "deadline_timeout"
+    if isinstance(err, TimeoutError) or (isinstance(err, URLError) and isinstance(err.reason, TimeoutError)):
+        return "timeout"
+    if isinstance(err, (URLError, OSError)):
+        return "unavailable"
+    return "protocol_error"
+
+
+TRANSPORT_ERRORS = (ResponseDeadlineExceeded, URLError, OSError, http.client.HTTPException)
+JSON_DECODE_ERRORS = (ValueError, RecursionError)  # ValueError covers JSONDecodeError and UnicodeDecodeError
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -99,7 +165,7 @@ def validate_broker_url(value: Any) -> str:
         raise InventoryScoutError("broker_url_invalid")
     if parsed.path != "/v1/inventory":
         raise InventoryScoutError("broker_url_path_invalid")
-    if not hostname or not BROKER_HOST_RE.fullmatch(hostname):
+    if not hostname or not BROKER_HOST_RE.fullmatch(hostname) or hostname.lower() != BROKER_HOST:
         raise InventoryScoutError("broker_url_host_not_allowlisted")
     if port not in (None, 443):
         raise InventoryScoutError("broker_url_port_not_allowlisted")
@@ -218,20 +284,21 @@ def supervisor_inventory(
             "User-Agent": f"house-brain-maintenance-inventory-scout/{PRODUCER_VERSION}",
         },
     )
+    started = time.monotonic()
     try:
         with opener(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             if response.status != 200:
                 raise InventoryScoutError(f"supervisor_http_{response.status}")
-            raw = response.read(MAX_SUPERVISOR_BYTES + 1)
+            raw = read_bounded(response, MAX_SUPERVISOR_BYTES, started + RESPONSE_DEADLINE_SECONDS)
     except HTTPError as err:
         raise InventoryScoutError(f"supervisor_http_{err.code}") from err
-    except (URLError, TimeoutError, OSError) as err:
-        raise InventoryScoutError("supervisor_unavailable") from err
+    except TRANSPORT_ERRORS as err:
+        raise InventoryScoutError(f"supervisor_{transport_error_code(err)}") from err
     if len(raw) > MAX_SUPERVISOR_BYTES:
         raise InventoryScoutError("supervisor_response_too_large")
     try:
         body = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+    except JSON_DECODE_ERRORS as err:
         raise InventoryScoutError("supervisor_malformed_json") from err
     if not isinstance(body, dict) or body.get("result") != "ok" or not isinstance(body.get("data"), dict):
         raise InventoryScoutError("supervisor_unexpected_envelope")
@@ -282,20 +349,21 @@ def publish_inventory(
             "User-Agent": f"house-brain-maintenance-inventory-scout/{PRODUCER_VERSION}",
         },
     )
+    started = time.monotonic()
     try:
         with opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             if response.status != 202:
                 raise InventoryScoutError(f"broker_http_{response.status}")
-            raw = response.read(MAX_BROKER_BYTES + 1)
+            raw = read_bounded(response, MAX_BROKER_BYTES, started + RESPONSE_DEADLINE_SECONDS)
     except HTTPError as err:
         raise InventoryScoutError(f"broker_http_{err.code}") from err
-    except (URLError, TimeoutError, OSError) as err:
-        raise InventoryScoutError("broker_unavailable") from err
+    except TRANSPORT_ERRORS as err:
+        raise InventoryScoutError(f"broker_{transport_error_code(err)}") from err
     if len(raw) > MAX_BROKER_BYTES:
         raise InventoryScoutError("broker_response_too_large")
     try:
         value = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+    except JSON_DECODE_ERRORS as err:
         raise InventoryScoutError("broker_malformed_json") from err
     if (
         not isinstance(value, dict)

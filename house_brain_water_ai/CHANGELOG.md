@@ -2,6 +2,12 @@
 
 Plain-words notes for each version of this App, newest first. Home Assistant shows them on the Update screen.
 
+## 0.2.2 — 2026-12-23
+
+**What changed:** Fixes from a full review of the installed 0.2.1. The timer battery dates now aim at the same low-battery threshold your irrigation package uses: your helper reads 0 % today, which the package treats as "use 40 %", so Water AI now uses 40 % too (before, it aimed at an empty battery), and the page says where the number came from. Each timer now has a weekly count of the times Water AI could not read its valve, by how long, so the short-gap limits added in 0.2.1 can be checked against real gaps. The page and status show how big Home Assistant's list of states is (Water AI downloads the whole list each minute and refuses one over 4 MB), and say so once it passes half of that. A slow history read no longer makes the same minute wait for a weather call too. An unexpected error in one minute is now reported as a failed minute and the App carries on, instead of stopping. The App runs under its own locked-down AppArmor profile. The notes say how long each kind of data is kept, and no longer suggest deleting the database.
+**Why it helps:** Battery warnings on the page now agree with your irrigation package, a growing house or a slow history read shows up before it causes blind spots, and the App keeps running through a one-off error.
+**Anything to watch:** Nothing new is read or sent, and it still changes nothing. On the page, under "Yard watering", check the line "Low-battery threshold: 40 % (irrigation default; your helper reads 0 %)", and under "History" the size of Home Assistant's state list. If the App does not start after the update, the new AppArmor profile is the first thing to check (it is new in this version); going back to 0.2.1 is safe.
+
 ## 0.2.1 — 2026-12-14
 
 **What changed:** Four fixes from the first day of the weather comparison. A short blip in a timer's valve reading (up to 15 minutes, for example when Home Assistant restarts) no longer stops that whole day from being compared, as long as the valve was closed before and after and Orbit reported no extra water. A B-hyve rain delay now counts only for its own zone, and the page says whether "possible rain" came from a station or from that timer's rain delay. The page shows each zone's 7-day gallons even when the weather is missing, and says why when they are not complete. The comparison now updates as soon as new weather arrives, instead of up to 5 minutes later.

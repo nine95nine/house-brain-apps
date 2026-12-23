@@ -19,6 +19,7 @@ from .entities import ATTRIBUTES, HISTORY, READ, REFUSED_DOMAINS, number
 
 SUPERVISOR = 'http://supervisor'
 MAX_BYTES = 4_000_000
+NEAR_CAP_BYTES = MAX_BYTES // 2      # 0.1.2 (MB-FABRIC-153 A7): the states reply is named on the status from here
 KEEP = ('entity_id', 'state', 'last_changed', 'last_updated')
 
 
@@ -48,15 +49,18 @@ class Client:
         self.token = token
         self.opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         self.calls = 0
+        self.last_bytes = self.states_bytes = None
 
     def _get(self, url, timeout=10):
         self.calls += 1
+        self.last_bytes = None
         request = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + self.token}, method='GET')
         try:
             with self.opener.open(request, timeout=timeout) as r:
                 raw = r.read(MAX_BYTES + 1)
         except http.client.HTTPException:
             raise TransportError('HTTP_PROTOCOL')   # a malformed reply never reaches the loop as a crash
+        self.last_bytes = len(raw)                 # MAX_BYTES + 1 means "more than the cap" (only that much is read)
         if len(raw) > MAX_BYTES:
             raise TransportError('RESPONSE_TOO_LARGE')
         return raw
@@ -71,7 +75,12 @@ class Client:
     def states(self):
         """Only the listed ids, only id/state/times (strings, else None) and the listed attribute numbers:
         nothing else is ever held in memory past this call."""
-        result = self._json(self._get(SUPERVISOR + '/core/api/states'))
+        try:
+            raw = self._get(SUPERVISOR + '/core/api/states')
+        finally:
+            if self.last_bytes is not None:
+                self.states_bytes = self.last_bytes   # the whole list is downloaded before it is cut down
+        result = self._json(raw)
         if not isinstance(result, list):
             raise TransportError('STATE_LIST_REQUIRED')
         return {r['entity_id']: _row(r) for r in result

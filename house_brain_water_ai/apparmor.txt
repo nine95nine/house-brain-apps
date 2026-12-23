@@ -1,0 +1,44 @@
+#include <tunables/global>
+
+# House Brain Water AI 0.2.2 (MB-FABRIC-152 A4): its own narrowed profile, on the Inventory Scout's and the
+# Observer's pattern. The App only runs Python from its own folder, keeps its own SQLite under /data, serves its
+# read-only page on its ingress port and makes outbound TCP calls (the Supervisor's Core proxy; AZMET over https).
+profile house_brain_water_ai flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+  #include <abstractions/nameservice>
+
+  signal,
+  network inet stream,
+  network inet6 stream,
+
+  /usr/local/bin/python3 rix,
+  /usr/local/bin/python3.14 rix,
+  /opt/house-brain-water-ai/ r,
+  /opt/house-brain-water-ai/** r,
+  /usr/local/lib/python3.14/ r,
+  /usr/local/lib/python3.14/** mr,
+  /usr/local/lib/libpython3.14.so* mr,
+  /lib/** mr,
+  /usr/lib/** mr,
+  /etc/ssl/** r,
+  /etc/resolv.conf r,
+  /etc/hosts r,
+  /etc/nsswitch.conf r,
+  /etc/host.conf r,
+  /etc/ca-certificates/** r,
+  # Arizona local time for the day boundaries (zoneinfo America/Phoenix).
+  /etc/localtime r,
+  /usr/share/zoneinfo/** r,
+
+  # Own persistent state only: options and its SQLite database (with its journal).
+  /data/ r,
+  /data/** rwk,
+
+  /proc/ r,
+  /proc/self/** r,
+  /sys/devices/system/cpu/** r,
+
+  # SQLite may place a temporary file here for a large sort.
+  /tmp/ rw,
+  /tmp/** rwk,
+}

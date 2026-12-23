@@ -5,6 +5,12 @@ then update the shadow scorecard. Nothing here writes to Home Assistant.
 
 A kill-switch hold stops collection, backfill and learning; it is shown as HELD, never as a problem
 unless the switch itself is missing, stale or unknown.
+
+0.1.2 (MB-FABRIC-153): every finished UPS event goes into a ledger kept for good, and the battery band reads the
+ledger (A1); the first collection after more than 2 minutes without one marks the silence as a gap (A3); idle
+versus stale is measured from the App's own change points (A4); an unexpected error in one cycle is CYCLE_FAILED
+with its class on the status, never the end of the App (A5); the size of the states reply is on the status (A7);
+the hourly prune no longer touches the store's unused legacy tables (A9, part).
 """
 import resource
 import sqlite3
@@ -18,7 +24,8 @@ from .entities import (CONTEXT, LEARNING_BASELINE, LEARNING_MEAN, LEARNING_PERIO
 from .scorecard import Scorecard
 from .series import Series
 from .store import Store
-from .transport import TransportError
+from .transport import MAX_BYTES, NEAR_CAP_BYTES, TransportError
+from .ups_ledger import UpsLedger
 
 FAST_S, LEARN_S, PRUNE_S = 60, 300, 3600
 UPS_WINDOW_S = 45 * 86400
@@ -39,6 +46,8 @@ class Runtime:
         self.client, self.gate = client, gate
         self.series = Series(self.store)
         self.score = Scorecard(self.store)
+        self.ups_ledger = UpsLedger(self.store)
+        self.failure = None
         self.memory = self.store.get('memory', {'drift': {}, 'mold': None, 'episode': None})
         self.last = {'fast': 0., 'learn': 0., 'prune': 0.}
         self.cycle_at = self.good_at = None
@@ -60,11 +69,18 @@ class Runtime:
         ok = False
         try:
             ok = self.fast(now)
+        except Exception as error:      # noqa: BLE001 - one bad cycle is a failed cycle, never the end of the App
+            self.failure = {'at': int(now), 'error': type(error).__name__}
         finally:
             self.cycle_seconds = time.monotonic() - started
+            try:
+                self.status = self.report(now)
+            except Exception as error:  # noqa: BLE001 - the last status stays, with the failure named in it
+                ok = False
+                self.failure = {'at': int(now), 'error': type(error).__name__}
+                self.status = {**self.status, 'last_failure': self.failure}
             if ok:
                 self.good_at = int(now)
-            self.status = self.report(now)
 
     def fast(self, now):
         try:
@@ -86,6 +102,7 @@ class Runtime:
 
     def collect(self, states, now):
         self.inputs['store'] = True
+        self.series.mark_silence(now)
         self.series.add_live(states, now)
         self.now_view = self.view(states, now)
         try:
@@ -97,8 +114,9 @@ class Runtime:
             self.learn(now, states)
         if now - self.last['prune'] >= PRUNE_S:
             self.last['prune'] = now
+            # Only the App's own 45-day change points are pruned. The store's legacy tables (samples, hourly, events,
+            # copied from Energy AI and never used here) are no longer touched (0.1.2, A9 part).
             self.series.prune(now)
-            self.store.prune(now)
         return True
 
     def read_history(self, entity, start, end):
@@ -158,7 +176,10 @@ class Runtime:
         since_ups = now - UPS_WINDOW_S
         evs = ups.events(self.series.points(UPS['status'], since_ups), self.series.points(UPS['charge'], since_ups),
                          self.series.points(UPS['load'], since_ups), self.series.points(UPS['runtime_min'], since_ups))
-        ups_view = ups.assess(evs, ups.live_values(states, UPS))
+        self.ups_ledger.merge(evs, since_ups, now)
+        ongoing = [e for e in evs if e.get('status') == 'ONGOING']
+        ups_view = ups.assess(self.ups_ledger.events() + ongoing, ups.live_values(states, UPS))
+        ups_view['ledger_events'] = self.ups_ledger.count()
         calendar = replacements.calendar(states, now, ups_view['band'])
         parity = replacements.pm_parity(calendar, {k: val(e) for k, e in PM.items()})
         self.score.rooms(now, views, live_baselines)
@@ -177,7 +198,12 @@ class Runtime:
             peak, db = 0, None
         rooms_out = {r: {k: v for k, v in d.items() if k != 'periods'} | {'periods': {
             s: p['mean'] for s, p in d['periods'].items()}} for r, d in (self.learned.get('rooms') or {}).items()}
+        size = getattr(self.client, 'states_bytes', None)
+        reply = {'states_bytes': size, 'cap_bytes': MAX_BYTES, 'near_cap_bytes': NEAR_CAP_BYTES,
+                 'near_cap': None if size is None else size >= NEAR_CAP_BYTES,
+                 'over_cap': None if size is None else size > MAX_BYTES}
         return {'state': 'HELD' if self.hold else 'SHADOW', 'hold_reason': self.hold, 'version': __version__,
+                'core_api_reply': reply, 'last_failure': self.failure,
                 'now': self.now_view, 'rooms': rooms_out or None, 'mold': self.learned.get('mold'),
                 'ups': self.learned.get('ups'), 'calendar': self.learned.get('calendar'),
                 'pm_parity': self.learned.get('pm_parity'), 'scorecard': self.score.report(now),

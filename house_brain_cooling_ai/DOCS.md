@@ -29,6 +29,7 @@ full plan list", "Read Systems AI's archive", "Approve design").
   - pre-cool value per weekday (a 2 °F pre-cool before 12:00), $0 while the bank covers on-peak, "bank unknown" when its reading is missing;
   - Humid Boost calibration;
   - forecast calibration.
+- **Measured cost per degree (0.3.1, MB-HOME-04; reviewed and corrected under MB-FABRIC-145).** Beside the simulated list, each scorecard day carries a `measured` block for the comparable minutes: minutes run, degree-hours above target, degrees the indoor reading fell while a mode ran (only from one reading to the next, never across a gap, a missing reading or a restart), kWh and dollars. Its class is `MEASURED_RUNTIME_MODELLED_POWER`: the minutes and temperatures are measured, but the power is the learned median per mode (A/C from Sense, evap from the modelled `sensor.evap_estimated_power_now`). A minute with no learned power, no price or an unknown EPR-6 bank counts in `unpriced_minutes`, never as $0, and `cost_per_degree_h` and `cost_per_deg_cooled` appear only when every comparable minute of the day is priced. This code was merged on 2026-12-15 under the published number 0.3.0 but never shipped; 0.3.1 is the first version that carries it.
 - **Forecasts honestly.** Each hour it freezes the indoor temperature 1 hour ahead under the current mode. At 22:00 it freezes the 06:00 temperature if the plant stays idle, using last night's outdoor temperatures. Each is scored later beside "no change", and is called a forecast only after it beat that on at least 5 scored days. A 1-hour forecast whose mode changed is not scored (one unknown minute is not a change). A night when the plant ran is not scored, and a night with less than 90 % of its readings is MISSING, never "idle". The overnight band is the hourly band times 8, because a steady rate error adds up.
 - **Episodes:** each clean run of one mode becomes a `house_brain_cooling_thermal_episode.v1` record (MEASURED_PHYSICAL, TRAIN or HOLDOUT by day).
 
@@ -102,16 +103,20 @@ Every cycle reads `sensor.house_brain_ai_kill_switch_effective`. FULL_STOP holds
 - About 1,450 local requests a day: states each minute (1,440), plus one Supervisor lookup of Systems AI an hour at most (24), plus archive days. While catching up it reads one day a minute (up to 120 reads once); after that, 1 a day. Without Systems AI it adds only the hourly lookup. No external calls and no paid API.
 - Python standard library only.
 - 256 MiB address cap. App-owned SQLite (mode 0600, at most 96 MB): 5-minute rows for 120 days (about 27 MB), models, a 14-day scorecard, 600 frozen forecasts, and the start ledger (at most 1.5 MB).
+- **Scores are archived, not deleted (0.3.1, owner rule 2026-11-15).** A scorecard day older than 14 days, a regret-ledger day older than 120 days, a 1-hour forecast past the newest 600, an overnight forecast past the newest 60 and a Humid Boost run past the newest 30 leave the working copy only after a sealed copy was written to the `day_records` table in the same database (append-only, checksummed, read back) and matched. The sealed copies share a 24 MB budget; when it is full, or a write fails, nothing is trimmed and the page's `score_archive` block says `FULL` or `FAILED`. The 5-minute learning grid still keeps 120 days, because it is rebuilt from Systems AI's archive.
+- **No age-based delete after a clock jump (0.3.1).** When a cycle comes more than 2 days after the previous one (a clock jump, or the App stopped that long), the grid, the regret ledger, the scorecard and the App's other age limits delete nothing for 7 days (`prune_guard` on the page), or until the clock is back near the old time.
+- **One bad minute does not stop the App (0.3.1).** An unexpected error ends that cycle only: health says `CYCLE_FAILED`, the page shows `cycle_error` (the error's type and fixed words, never its message) and the next minute runs as usual. A damaged database still stops the App at start.
 - The hourly relearn reads back only the keys learning needs. With a full 120 days it peaked at 94 MB resident and about 1.4 s on the build machine, and it also completes under a 160 MiB address cap. The Pi figure is measured after install.
 
 ## Not in 0.1 to 0.3
 
 - Any action, proposal, YAML suggestion, push, notice or Home Assistant sensor.
-- Naming a part, airflow or equipment health from a start pattern. "What to check" hints are a separate owner-approved step (0.3.1) with their own governance line.
+- Naming a part, airflow or equipment health from a start pattern. "What to check" hints are a separate owner-approved step (a later version) with their own governance line.
+- A machine-readable "is it running" signal on the House Brain connector: the owner chooses its form (a Cooling AI status sensor, which would be this App's first Home Assistant write, or a Systems AI family-health sensor) before it is built.
 - Pad-scaling claims before the #119 supply probe.
 - Weather-forecast inputs (Open-Meteo would be a new external call and its own owner decision).
 - Natural acceptance: about two weeks of scorecard, read back, before any claim beyond SHADOW.
 
 ## Recovery
 
-Stop the App; it holds nothing that needs undoing. Its database can be deleted to start learning again; the history comes back from Systems AI's archive.
+Stop the App; it holds nothing that needs undoing. To start learning again, keep a copy of its database first (since 0.3.1 it holds the sealed archive of the App's own scores, which cannot be rebuilt), then remove it; the 5-minute history comes back from Systems AI's archive.

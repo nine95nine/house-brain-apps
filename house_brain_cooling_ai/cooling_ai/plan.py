@@ -13,11 +13,17 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from .entities import MODES, SHADOW_MODE, actual_mode, decision
+from .archive import Sealed
 
 ZONE = ZoneInfo('America/Phoenix')
 START_BAND_F = 0.5          # start cooling at target + 0.5 °F, keep going until the target is met
 ORDER = ('VENT', 'WET_EVAP', 'AC')     # cheapest first (fan, fan + pump, compressor)
 KEEP_DAYS = 14
+# 0.3.1 (MB-FABRIC-145 A2): the "measured" block measures runtime and indoor temperature; its kW are the learned
+# median power per mode (A/C from Sense, evap from the MODELLED evap power estimate), so that is its class.
+MEASURED_CLASS = 'MEASURED_RUNTIME_MODELLED_POWER'
+MEASURED_NOTE = ('Minutes and indoor temperatures are measured; power is the learned median per mode (A/C from '
+                 'Sense, evap from a modelled estimate). Ratios appear only when every minute is priced.')
 TRANSITION_PHASES = frozenset({'EVAP_RELEASE', 'RECONCILE', 'OFF', 'DISABLED', 'EVAP_DRYOUT', 'MANUAL_EVAP'})
 LEARNING = 'LEARNING'
 # Fixed reason codes. Comparable minutes are AGREE or AI_PREFERS_<plan>_ARBITER_<actual>.
@@ -164,8 +170,10 @@ def human_override(row, now):
 class Scorecard:
     """Minutes per code per local day, plant switches each side would make, and the SIMULATED plan list."""
 
-    def __init__(self, store):
+    def __init__(self, store, sealed=None, guard=None):
         self.store = store
+        self.sealed = sealed if sealed is not None else Sealed(store)
+        self.guard = guard
         self.days = store.get('scorecard:days', {})
         self.sim = store.get('scorecard:sim', {'t_sim': None})
         self.last = store.get('scorecard:last', {})
@@ -179,16 +187,24 @@ class Scorecard:
                                                                        'minutes': 0, 'bank_covered_minutes': 0,
                                                                        'bank_unknown_minutes': 0}})
         rec['codes'][code] = rec['codes'].get(code, 0) + minutes
+        rec.setdefault('measured', self._empty_measured())
         outcome = None
         actual = actual_mode(row)
         if ai in MODES and self.last.get('ai') in MODES and ai != self.last['ai']:
             rec['ai_switches'] += 1
         if actual in MODES and self.last.get('house') in MODES and actual != self.last['house']:
             rec['house_switches'] += 1
+        # 0.3.1 (A2): the previous indoor reading counts only when it is from the step just before this one, never
+        # across a gap, a restart or a missing reading.
+        last_at = self.last.get('at')
+        prev_t_in = self.last.get('t_in') if (isinstance(last_at, (int, float))
+                                              and 0 < now - last_at <= minutes * 60 + 30) else None
         self.last = {'ai': ai if ai in MODES else self.last.get('ai'),
-                     'house': actual if actual in MODES else self.last.get('house')}
+                     'house': actual if actual in MODES else self.last.get('house'),
+                     't_in': row.get('t_in'), 'at': now}
         shadow = SHADOW_MODE.get(row.get('shadow'))
         if code == 'AGREE' or code in DISAGREE:
+            self._record_measured(rec['measured'], prev_t_in, row, actual, power, minutes)
             if shadow is not None:
                 rec['shadow_compared'] += minutes
                 rec['shadow_agree'] += minutes if shadow == ai else 0
@@ -246,14 +262,18 @@ class Scorecard:
         return outcome
 
     def _prune(self, now):
+        # 0.3.1 (A5, A8): an old day leaves only after its sealed copy was read back, and never after a clock jump.
+        if self.guard is not None and not self.guard.allowed():
+            return
         keep = {local_day(now - n * 86400) for n in range(KEEP_DAYS)}
-        for day in [d for d in self.days if d not in keep]:
-            self.days.pop(day)
+        for day in sorted(d for d in self.days if d not in keep):
+            if self.sealed.seal('cooling-scorecard-day-v1', day, day, {'day': day, 'scorecard': self.days[day]}):
+                self.days.pop(day)
 
     def report(self, now):
         today = self.days.get(local_day(now)) or {}
         out = {}
-        for day, rec in sorted(self.days.items()):
+        for day, rec in sorted(self.days.items())[-KEEP_DAYS:]:     # older days wait here only for the archive
             codes = rec['codes']
             comparable = sum(v for k, v in codes.items() if k == 'AGREE' or k in DISAGREE)
             top = sorted(((v, k) for k, v in codes.items() if k in DISAGREE), reverse=True)[:3]
@@ -267,8 +287,62 @@ class Scorecard:
                         'simulated': {**{k: round(v, 3) if isinstance(v, float) else v for k, v in rec['sim'].items()},
                                       'evidence_class': 'SIMULATED',
                                       'note': 'Modelled from learned rates; not a measured result and not savings.'}}
+            out[day]['measured'] = self._format_measured(rec.get('measured') or self._empty_measured())
         return {'today': out.get(local_day(now)), 'days': out, 'executed': False,
                 'has_today': bool(today)}
+
+    @staticmethod
+    def _empty_measured():
+        return {'kwh': 0., 'cost_usd': 0., 'degree_h': 0., 'cooling_deg_f': 0., 'minutes': 0,
+                'priced_minutes': 0, 'bank_covered_minutes': 0, 'bank_unknown_minutes': 0, 'unpriced_minutes': 0}
+
+    @staticmethod
+    def _record_measured(meas, prev_t_in, row, actual, power, minutes):
+        meas['minutes'] += minutes
+        meas.setdefault('unpriced_minutes', 0)
+        target, t_in = target_of(row), row.get('t_in')
+        if target is not None and t_in is not None:
+            meas['degree_h'] += max(0., t_in - target) * (minutes / 60.)
+        if prev_t_in is not None and t_in is not None and actual in MODES and actual != 'IDLE':
+            meas['cooling_deg_f'] += max(0., prev_t_in - t_in)
+        house_kw = power.get(actual)
+        if house_kw is None:
+            meas['unpriced_minutes'] += minutes          # no learned power: unknown, never $0
+            return
+        hours = minutes / 60.
+        meas['kwh'] += house_kw * hours
+        peak_flag, bank_now = row.get('on_peak'), row.get('bank_kwh')
+        if peak_flag == 'on' and bank_now is None:
+            meas['bank_unknown_minutes'] += minutes
+            meas['unpriced_minutes'] += minutes
+        elif peak_flag == 'on' and bank_now > 0:
+            meas['bank_covered_minutes'] += minutes      # known $0 by the EPR-6 bank rule, not an unknown
+            meas['priced_minutes'] += minutes
+        elif row.get('price') is not None and peak_flag in ('on', 'off'):
+            meas['cost_usd'] += house_kw * hours * row['price']
+            meas['priced_minutes'] += minutes
+        else:
+            meas['unpriced_minutes'] += minutes          # no price or no period: unknown, never $0
+
+    @staticmethod
+    def _format_measured(meas):
+        unpriced = meas.get('unpriced_minutes', meas['minutes'] - meas['priced_minutes'])
+        # 0.3.1 (A2): a ratio only when every comparable minute is priced; otherwise unknown minutes would count as $0.
+        complete_pricing = meas['priced_minutes'] > 0 and meas['priced_minutes'] == meas['minutes'] and unpriced == 0
+        return {
+            'evidence_class': MEASURED_CLASS, 'note': MEASURED_NOTE,
+            'unpriced_minutes': unpriced,
+            'kwh': round(meas['kwh'], 3),
+            'cost_usd': round(meas['cost_usd'], 3),
+            'degree_h': round(meas['degree_h'], 3),
+            'cooling_deg_f': round(meas['cooling_deg_f'], 3),
+            'minutes': meas['minutes'],
+            'priced_minutes': meas['priced_minutes'],
+            'bank_covered_minutes': meas['bank_covered_minutes'],
+            'bank_unknown_minutes': meas['bank_unknown_minutes'],
+            'cost_per_degree_h': round(meas['cost_usd'] / meas['degree_h'], 4) if complete_pricing and meas['degree_h'] > 0 else None,
+            'cost_per_deg_cooled': round(meas['cost_usd'] / meas['cooling_deg_f'], 4) if complete_pricing and meas['cooling_deg_f'] > 0 else None,
+        }
 
 
 def precool_value(rows, models, power, prices, precool_f=2.):

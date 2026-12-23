@@ -1,10 +1,12 @@
 # House Brain Water AI
 
-Version 0.2.1 (shadow; 0.1.1 added `GET /answer`, A4; 0.2.0 adds the AZMET weather comparison, Stage A,
+Version 0.2.2 (shadow; 0.1.1 added `GET /answer`, A4; 0.2.0 adds the AZMET weather comparison, Stage A,
 design `docs/house-brain/WATER_AI_AZMET_STAGE_A_DESIGN_2026-11-21.md`, build review
 `docs/validation/WATER_AI_AZMET_STAGE_A_DESIGN_REVIEW_2026-12-14.md`, owner picks 2026-12-13: the
 median of four Phoenix-area stations and the Penman-Monteith ET0; 0.2.1 fixes what the first live read showed,
-build review `docs/validation/WATER_AI_0_2_1_FIRST_READ_FIXES_REVIEW_2026-12-14.md`). Boot is manual. Only `SHADOW` mode exists. Design:
+build review `docs/validation/WATER_AI_0_2_1_FIRST_READ_FIXES_REVIEW_2026-12-14.md`; 0.2.2 builds the findings of the
+full review of installed 0.2.1, `docs/validation/WATER_AI_0_2_1_INSTALLED_FULL_R3_DESIGN_REVIEW_2026-12-23.md`, build
+review `docs/validation/WATER_AI_0_2_2_DESIGN_REVIEW_2026-12-23.md`, MB-FABRIC-152). Boot is manual. Only `SHADOW` mode exists. Design:
 `docs/house-brain/WATER_AI_DESIGN_R1.md` (owner pop-ups 2026-10-26 "RO + yard ledger, slots
 reserved", "Reserve a slot now", "Separate Apps", "Approve design").
 
@@ -27,7 +29,8 @@ reserved", "Reserve a slot now", "Separate Apps", "Approve design").
   - **Gallons:** the rise in v2.2's Orbit-reported total between a run's start and the next run (or three hours after it). Until that window closes, a run with no rise yet is **waiting for Orbit**; after it, a run with no rise is **not reported**: a null Orbit volume is a gap, never runtime × GPM, and never zero. A valve that goes unavailable mid-run makes that run a gap; `opening` and `closing` neither start nor end a run.
   - **Renamed entities:** the pool-equipment timer's renamed `_2` entities are read as the same series. When both spellings hold a reading, the one that changed last wins, so a stale old entity never hides its replacement.
   - **Schedule kept:** each scheduled start is on time, missed, skipped for a rain delay, or the run was unscheduled. When the valve was a gap around the scheduled time it is **no data**, never missed. One run keeps one scheduled start.
-  - **Battery:** a trend, with the date it reaches *your own* v2.2 low-battery threshold. No date without that threshold; a date more than a year out reads "beyond a year".
+  - **Battery:** a trend, with the date it reaches the low-battery threshold your irrigation package uses. From 0.2.2 that is the package's own rule: your helper `input_number.house_brain_irrigation_low_battery_threshold_percent` when it is above 0, and 40 % when it reads 0 or less or cannot be read (the package reads it with `|float(0)` and uses `w if w>0 else 40`). The page says which it is ("your irrigation helper" or "irrigation default"), and a test reads the irrigation file that runs on the house (v2.2-R2) so the two rules cannot drift apart. A date more than a year out reads "beyond a year".
+  - **Valve gap ledger (0.2.2):** for each active timer, how many times in each of the last 8 weeks Water AI could not read the valve, by length: up to 5 minutes, 5 to 15, 15 to 30, 30 to 60 and over 60 minutes. It comes from Water AI's own stored change points, and is the measurement the 15-minute and 30-minute bridge limits of 0.2.1 wait for; nothing changes because of it.
   - **Orbit-reported flow** per zone, with a note when the last runs reported a different flow. That note is advisory; v2.2's flow-anomaly sensor stays the alert source.
   - **Garden temperature against gallons:** context only, never a water need.
 - **Watering vs this week's weather (0.2.0; 0.2.1)**, per zone, for yesterday, scored again as soon as a weather call stores new days:
@@ -56,6 +59,7 @@ Home Assistant keeps full detail for 40 days. Once started, Water AI reads those
   - `GET /digest`: one line of at most 255 characters.
   - `GET /proposals`: always empty.
   - `GET /answer?topic=<topic>` (0.1.1, `house_brain_specialist_answer.v1`, design A4 R1, owner pop-up 2026-11-09 "Approve and merge"): Systems AI's questions, answered only from what the App already holds (no Home Assistant read, no network call, no store read). Topics: `self` (its own health detail: reasons, last cycle, inputs, store) and `water_data` (the RO monitor, the yard timers (zone keys only), the history read, and from 0.2.0 one fact with each zone's watering against the week's weather, or `weather:AZMET_WEATHER_STALE` when the station weather is more than 48 hours old; leak sensors and the R7 probes are always named as not checked; as of the last cycle). The query must be exactly `topic=<topic>`; anything else, or another App's topic, is a 200 `NOT_MY_TOPIC` answer. At most 5 facts of at most 160 characters, each with its evidence and age; `ANSWERED`, `NOTHING_SEEN`, `NOT_CHECKED` (with reasons) or `NOT_MY_TOPIC`. A kill-switch hold, no finished cycle, an unreadable Core API or an overdue loop is `NOT_CHECKED`, never "nothing seen"; a missing or unusable input is a fact and is also named as not checked. Nothing beyond what the page shows, and `authority: NO_EXECUTION_AUTHORITY`.
+- **On `/status` and the page (0.2.2):** the size of Home Assistant's states reply (`core_api_reply`: bytes, the 4 MB cap, and `near_cap` from half of it; the whole list is downloaded before it is cut down, so a much bigger house would leave the App unable to read, and it would fail closed); since the App started, the clock minutes it skipped, recorder reads slower than 20 seconds and weather calls moved to a later minute (`cycle`); and the last failed cycle with its error class (`last_failure`). The `self` answer names a states reply past half the cap. `/health` keeps its fixed contract and does not carry these numbers yet.
 - It raises no alerts and sends nothing to the phone. v2.2's problem sensors and the planned fish-room notices stay the alert sources.
 - Any other method (POST, PUT, PATCH, DELETE, HEAD, OPTIONS) gets HTTP 405 `READ_ONLY_APP`.
 
@@ -68,6 +72,8 @@ Every cycle reads `sensor.house_brain_ai_kill_switch_effective`. FULL_STOP holds
 - About 1,472 local requests a day: states each minute (1,440), plus 32 history reads a night after the first catch-up (1,248 once, over about 11 hours). Outside Home Assistant: at most 40 AZMET calls a day (4 on a normal night). No paid API.
 - Python standard library only.
 - 256 MiB address cap. App-owned SQLite (mode 0600, at most 64 MB): the RO minute series and the change points for 120 days (about 20 MB). If the database cannot be written, the cycle fails and is reported as a problem; the App keeps running.
+- From 0.2.2 any other unexpected error in one cycle is also a failed cycle (`CYCLE_FAILED`, the error's class on the status), and the next minute runs as usual. A minute whose recorder read took more than 20 seconds makes no AZMET call; the call waits for a later minute.
+- From 0.2.2 the App runs under its own AppArmor profile (`apparmor.txt`): Python from its own folder, its own `/data`, Arizona time zone data, outbound TCP and its ingress port; nothing else on the host.
 
 Health names `AZMET_WEATHER_STALE` only when the newest usable weather day ended more than 48 hours ago (one failed call is not a problem); before any weather arrives it is idle for 48 hours.
 
@@ -79,6 +85,19 @@ Health names `AZMET_WEATHER_STALE` only when the newest usable weather day ended
 - Leak handling before the #124 hardware.
 - Indoor plants before their hardware.
 
+## What it keeps, and for how long (0.2.2)
+
+Everything is in the App's own SQLite (`/data/water_ai.sqlite`), never in Home Assistant's recorder.
+
+| Table | What | Kept |
+|---|---|---|
+| `psi` | RO tank pressure, one value a minute | 120 days, then the oldest minutes are pruned each hour (a learner's working copy; Home Assistant's recorder holds the source for 40 days) |
+| `pts` | change points of the yard and context series (valve edges and gaps, Orbit totals, battery, next watering, rain delay, garden temperature) | 120 days, then pruned the same way |
+| `kv` | small App state: the last value of each series, the backfill day book, the weather call state, and the forecast book | the forecast book keeps the last 400 forecasts (older ones drop off as new ones are frozen); the rest is replaced in place |
+| `azmet_days` | each station's daily ET0 and rain | kept for good; a day AZMET revises is updated in place |
+| `azmet_revisions` | every old value a revision replaced | kept for good, append only |
+| `samples`, `hourly`, `events` | created empty by the store code Water AI shares with Energy AI, never used here | left as they are; from 0.2.2 not pruned either |
+
 ## Recovery
 
-Stop the App; it holds nothing that needs undoing. Its database can be deleted to start learning again. The last 40 days come back from the recorder, and the weather comes back from AZMET; anything older is gone. Going back to 0.1.1 is safe: its weather tables are simply unused.
+Stop the App; it holds nothing that needs undoing, and it changes nothing in the house while stopped. Do not delete its database: the AZMET revision log and anything older than Home Assistant's 40 days exist only there. If the database itself is damaged, the App says so (`STORE_CORRUPT_RESTORE_REQUIRED`) and stops; restore it from a Home Assistant backup or ask for a reviewed fix. Going back to 0.2.1 is safe: it reads the same tables and has no new status fields, and it runs under the Supervisor's default AppArmor profile again.

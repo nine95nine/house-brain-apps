@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3 — Tighter address check and steadier error handling (2026-12-23)
+
+- **What changed:** The Scout now sends its App list only to your own Maintenance Broker address on your own Cloudflare account; before, a worker with the same name on any account would have passed the check. Slow or broken answers from the Supervisor or the Broker now stop within 30 seconds with a short, named reason, the same way the Engineering Observer handles them. A new test makes sure the Scout's one Supervisor request stays a single read of the App list.
+- **Why it helps:** Its key can only ever go to your Broker, a stuck answer cannot hold the run open, and any later change that tried to make the Scout start, stop or change an App would fail the tests before it could ship.
+- **Anything to watch:** It still runs only when you approve "run the Scout once" in the Maintenance App, still holds the same `manager` permission (dropping it needs a check on the house first), and still reports the same list fields. If its Broker address option ever points somewhere else, the run stops with `broker_url_host_not_allowlisted` and sends nothing.
+
 ## 0.1.2 — Real Supervisor App-list shape (2026-09-29)
 
 - fix: Supervisor `GET /addons` rows have no `installed` field (the route lists installed Apps only;

@@ -1,6 +1,8 @@
 # House Brain House Health AI
 
-Version 0.1.1 (shadow; 0.1.1 adds `GET /answer`, A4). Boot is manual. Only `SHADOW` mode exists. Design:
+Version 0.1.2 (shadow; 0.1.1 adds `GET /answer`, A4; 0.1.2 builds the findings of the full review of installed
+0.1.1, `docs/validation/HOUSE_HEALTH_AI_0_1_1_INSTALLED_FULL_R3_DESIGN_REVIEW_2026-12-23.md`, build review
+`docs/validation/HOUSE_HEALTH_AI_0_1_2_DESIGN_REVIEW_2026-12-23.md`, MB-FABRIC-153). Boot is manual. Only `SHADOW` mode exists. Design:
 `docs/house-brain/HOUSE_HEALTH_AI_DESIGN_R1.md` (owner approval 2026-11-08 with decisions D1–D5).
 
 ## In plain words
@@ -25,7 +27,7 @@ of them is a separate decision for you, made only after House Health has matched
 
   These thresholds are provisional. Without enough data (80 % of the 30 days) it says **unknown**, never OK. Real-time humidity stays with Cooling's stale-air advisory and Humid Boost. It is house-level only: there are no per-room humidity sensors yet.
 - **Outages.** Every minute it classes the moment as **power**, **internet (ISP)**, **home network (LAN)**, none or unknown. It uses the same rules as the Network Outage Advisory 1.0 package, then your current facts: the **Orbi main router and the ISP modem are not on the UPS**; the Orbi satellite, ZEN16, Pi and network switch are. So in a power cut, Wi-Fi from the main router and the internet are expected to go down. If the modem still answers while the UPS is on battery, utility power is reaching the modem, so House Health will not call it a full power cut; it shows that as a named difference from the package.
-- **UPS.** It learns how the battery is ageing **only from real power cuts**, never from a pulled plug. A cut shorter than 2 minutes may be the UPS's own self-test and is not used. A cut that starts at 95 % charge or more, at low load, and drains at least 10 points gives an estimate of the full runtime. That is compared with the new battery: 160 minutes at 4 % load (battery replaced 2026-07-24). At 80 % or more of new it is **healthy**; below, **watch** (provisional). The live runtime estimate is checked against two floors you approved: **45 minutes is the alarm floor**, **60 minutes the planning floor**.
+- **UPS.** It learns how the battery is ageing **only from real power cuts**, never from a pulled plug. A cut shorter than 2 minutes may be the UPS's own self-test and is not used. A cut that starts at 95 % charge or more, at low load, and drains at least 10 points gives an estimate of the full runtime. That is compared with the new battery: 160 minutes at 4 % load (battery replaced 2026-07-24). At 80 % or more of new it is **healthy**; below, **watch** (provisional). From 0.1.2 every finished power cut is written to a ledger that is **kept for good** (`ups_events`), and the band reads the ledger, so what one rare power cut taught it is not forgotten 45 days later (0.1.1 forgot it). The live runtime estimate is checked against two floors you approved: **45 minutes is the alarm floor**, **60 minutes the planning floor**.
 - **Replacement calendar.** Each item is **good**, **soon**, **due** or **blocked**, and a blocked item names what is missing:
   - A/C filter and evap pad, from their life-remaining sensors;
   - UPS battery: replaced 2026-07-24 plus 1,095 days (about 2029-07-23); soon within 60 days; a weak measured runtime can only bring it earlier;
@@ -34,7 +36,7 @@ of them is a separate decision for you, made only after House Health has matched
   - Ecobee room-sensor batteries: blocked: no battery date recorded.
 
   It adds no low-battery alert: Maintenance owns low batteries and offline devices.
-- **Idle or stale.** For the room temperatures, humidity and dew point it tells a sensor that is still reporting but has not changed for unusually long (more than twice its longest normal quiet spell over the week, never less than 6 hours) from one that has stopped reporting. Why a sensor stopped is Systems AI's job.
+- **Idle or stale.** For the room temperatures, humidity and dew point it tells a sensor that is still reporting but has not changed for unusually long (more than twice its longest normal quiet spell over the week, never less than 6 hours) from one that has stopped reporting. From 0.1.2 "unchanged for" is measured from House Health's own stored readings, so a Home Assistant restart no longer makes a stuck sensor look fresh; Home Assistant's own change time is used only when its readings do not yet show the live value. Why a sensor stopped is Systems AI's job.
 - **Reserved, not built:** heat safety (it needs Cooling AI's time constant first), per-room mold, leak-device lifecycle, Orbi/MoCA quality, and the aquarium, ceiling fans and CO2. Each shows as reserved on the page and in the digest.
 - **Not here:** the always-on power creep (Energy AI), solar health (Energy AI), leak detection (Water AI), App health (Systems AI).
 
@@ -44,16 +46,18 @@ Counted, never acted on. A bar met only means a YAML retirement can be put to yo
 
 | Measure | Against | Bar |
 |---|---|---|
-| Room normal temperature per time of day | Learning 1.4 | median difference 0.2 °F or less over 14 days |
+| Room normal temperature per time of day | Learning 1.4 | **each** of the 30 cells (5 rooms × 6 times of day): median difference 0.2 °F or less **and** 95th percentile 0.5 °F or less, over 14 full days (a full day has at least 18 hourly samples for every room) |
 | Outage class | NOA 1.0 | same class in every real outage (at least 3), never a power cut called internet |
-| Due dates | Predictive Maintenance 2.3 | same status, or a named reason |
-| UPS runtime | the next real power cut | within ±15 % |
+| Due dates | Predictive Maintenance 2.3 | 0 unexplained, over at least 14 compared days (a day where the package's word is missing is not compared) |
+| UPS runtime | the next real power cut | within ±15 % on each of the last 3 scored power cuts (3 needed) |
+
+From 0.1.2 these are the per-cell bars of the 2026-11-15 retirement card (`docs/validation/AI_FAMILY_LEFTOVERS_DESIGN_REVIEW_2026-11-15.md`); 0.1.1 used one pooled median, one day of due dates and one power cut, which could say "met" on too little evidence. The page shows how many of the 30 cells meet the bar.
 
 It also checks, every minute, that its copy of the NOA 1.0 rules gives exactly what the live package shows.
 
 ## History
 
-Home Assistant keeps full detail for about 40 days. Once started, House Health reads those days for its 12 listed series, one series-day a minute, oldest first, never today: about 8 hours once, then 12 reads a night. It keeps up to 45 days in its own database, at most one numeric reading a minute; gaps are always kept and never filled in. A failed read is retried at most 3 times, 15 and then 30 minutes apart.
+Home Assistant keeps full detail for about 40 days. Once started, House Health reads those days for its 12 listed series, one series-day a minute, oldest first, never today: about 8 hours once, then 12 reads a night. It keeps up to 45 days in its own database, at most one numeric reading a minute; gaps are always kept and never filled in. From 0.1.2 that is also true when House Health itself was not collecting (the App or the Pi was stopped, or the kill switch held it): after more than 2 minutes without a collection, it writes a gap for every series at the last collection plus one minute, so an old reading never covers time it did not see. The nightly read of Home Assistant's history then puts back only readings Home Assistant actually recorded in that span; if Home Assistant was down too, the span stays a gap. The same read no longer stores a second copy of a change House Health already saw live (a recorder point with the same reading less than 90 seconds before a stored one is skipped). A failed read is retried at most 3 times, 15 and then 30 minutes apart.
 
 ## Outputs
 
@@ -63,6 +67,7 @@ Home Assistant keeps full detail for about 40 days. Once started, House Health r
   - `GET /digest`: one line of at most 255 characters.
   - `GET /proposals`: always empty in 0.1.
   - `GET /answer?topic=<topic>` (0.1.1, `house_brain_specialist_answer.v1`, design A4 R1, owner pop-up 2026-11-09 "Approve and merge"): Systems AI's questions, answered only from what the App already holds (no Home Assistant read, no network call, no store read). Topics: `self` (its own health detail: reasons, last cycle, inputs, store) and `power_network` (the outage class, an open outage episode, NOA 1.0's live class and the learned UPS view; never a room or a person; as of the last cycle). The query must be exactly `topic=<topic>`; anything else, or another App's topic, is a 200 `NOT_MY_TOPIC` answer. At most 5 facts of at most 160 characters, each with its evidence and age; `ANSWERED`, `NOTHING_SEEN`, `NOT_CHECKED` (with reasons) or `NOT_MY_TOPIC`. A kill-switch hold, no finished cycle, an unreadable Core API or an overdue loop is `NOT_CHECKED`, never "nothing seen"; a missing or unusable input is a fact and is also named as not checked. Nothing beyond what the page shows, and `authority: NO_EXECUTION_AUTHORITY`.
+- **On `/status` and the page (0.1.2):** the size of Home Assistant's states reply (`core_api_reply`: bytes, the 4 MB cap, and `near_cap` from half of it; the whole list is downloaded before it is cut down, so a much bigger house would leave the App unable to read, and it would fail closed), how many silences were marked as gaps, and the last failed cycle with its error class (`last_failure`). `/health` keeps its fixed contract and does not carry these numbers yet.
 - No Home Assistant entity, no push, no alert.
 - Any other method (POST, PUT, PATCH, DELETE, HEAD, OPTIONS) gets HTTP 405 `READ_ONLY_APP`.
 
@@ -75,7 +80,25 @@ Every cycle reads `sensor.house_brain_ai_kill_switch_effective`. FULL_STOP holds
 - About 1,452 local requests a day: states each minute (1,440), plus 12 history reads a night after the first catch-up (468 once, over about 8 hours). No external calls and no paid API. $0.
 - Python standard library only.
 - 256 MiB address cap. App-owned SQLite (mode 0600, at most 64 MB). If the database cannot be written, the cycle fails and is reported as a problem; the App keeps running.
+- From 0.1.2 any other unexpected error in one cycle is also a failed cycle (`CYCLE_FAILED`, the error's class on the status), and the next minute runs as usual.
+- From 0.1.2 the App declares a `watchdog` (`http://[HOST]:[PORT:8099]/health`): when the Supervisor's Watchdog switch for this App is on, the Supervisor restarts it if `/health` stops answering or answers 503 (an overdue loop). Whether it starts by itself after the Pi restarts (`boot: auto`) stays your choice; it is still `manual`.
+- From 0.1.2 the App runs under its own AppArmor profile (`apparmor.txt`): Python from its own folder, its own `/data`, Arizona time zone data, local TCP to the Supervisor and its ingress port; nothing else on the host.
+
+## What it keeps, and for how long (0.1.2)
+
+Everything is in the App's own SQLite (`/data/house_health_ai.sqlite`), never in Home Assistant's recorder.
+
+| Table or key | What | Kept |
+|---|---|---|
+| `pts` | change points of the 12 listed series | 45 days, then the oldest are pruned each hour (a learner's working copy; the recorder holds the source for about 40 days) |
+| `ups_events` | one row per finished natural power cut | kept for good, never pruned; a row is refreshed only while its raw readings are still kept |
+| `kv` `memory` | each room's drift state, the last mold index, the open outage episode | replaced in place |
+| `kv` `scorecard` | room samples and due-date comparisons; outage episodes; UPS prediction scores; NOA minute counts | room samples and due dates: the last 21 days; outage episodes: the last 200; UPS scores: the last 50; NOA counts: running totals and the last 5 differences |
+| `kv` `history:days`, `series:*` | the backfill day book, the last reading per series, the last collection time, the silence count | replaced in place; day records older than 45 days drop with their points |
+| `samples`, `hourly`, `events` | created empty by the store code House Health shares with the other Apps, never used here | left as they are; from 0.1.2 not pruned either |
+
+The outage episodes and UPS scores beyond those limits are not kept yet; keeping them for good is a follow-up.
 
 ## Recovery
 
-Stop the App; it holds nothing that needs undoing. Its database can be deleted to start learning again. The last 40 days come back from the recorder; anything older is gone.
+Stop the App; it holds nothing that needs undoing, and it changes nothing in the house while stopped. Do not delete its database: the UPS ledger, the outage episodes and the scorecard exist only there, not in Home Assistant's recorder. If the database itself is damaged, the App says so (`STORE_CORRUPT_RESTORE_REQUIRED`) and stops; restore it from a Home Assistant backup or ask for a reviewed fix. Going back to 0.1.1 is safe: it ignores the ledger table and reads silence gaps as ordinary gaps, but it forgets measured power cuts after 45 days again and runs under the Supervisor's default AppArmor profile.

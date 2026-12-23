@@ -65,6 +65,18 @@ def sample(state, binding, now):
     return result
 
 
+SOLAR_IDLE_ELEVATION = 6.0
+
+
+def _low_sun(sun):
+    """True when sun.sun reports an elevation (degrees) below SOLAR_IDLE_ELEVATION; unknown is not low."""
+    try:
+        elevation = float((sun.get("attributes") or {}).get("elevation"))
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(elevation) and elevation < SOLAR_IDLE_ELEVATION
+
+
 def mark_idle(values, states):
     """A detection device sitting at 0 W is idle, not stale (R14, first live run 2026-10-20); so is solar at night (0.1.5).
 
@@ -77,7 +89,10 @@ No value is filled in: IDLE samples are never stored or used as measurements.
     fresh = {v["family"] for v in values if v["role"] == "load" and v["quality"] == "GOOD"}
     # 0.1.5 (live 0.1.4 read DEGRADED: solar STALE_OR_FUTURE every evening): solar at 0 W is idle only while
     # Home Assistant's sun.sun says the sun is below the horizon; in daylight a silent solar reading stays a fault.
-    night = (states.get("sun.sun") or {}).get("state") == "below_horizon"
+    # 0.1.11 (A6, live 0.1.10 read DEGRADED at 7:28 am and 5:11 pm): the inverter goes quiet while the sun is still
+    # just above the horizon, so below SOLAR_IDLE_ELEVATION degrees counts as night for the 20 W idle rule too.
+    sun = states.get("sun.sun") or {}
+    night = sun.get("state") == "below_horizon" or _low_sun(sun)
     any_load = any(v["role"] == "load" and v["quality"] == "GOOD" for v in values)
     for v in values:
         solar_night = v["role"] == "solar" and night and any_load

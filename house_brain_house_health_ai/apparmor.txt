@@ -1,0 +1,42 @@
+#include <tunables/global>
+
+# House Brain House Health AI 0.1.2 (MB-FABRIC-153 A11): its own narrowed profile, on the Inventory Scout's and the
+# Observer's pattern. The App only runs Python from its own folder, keeps its own SQLite under /data, serves its
+# read-only page on its ingress port and calls the Supervisor's Core proxy over plain local HTTP (no outside call).
+profile house_brain_house_health_ai flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+  #include <abstractions/nameservice>
+
+  signal,
+  network inet stream,
+  network inet6 stream,
+
+  /usr/local/bin/python3 rix,
+  /usr/local/bin/python3.14 rix,
+  /opt/house-brain-house-health-ai/ r,
+  /opt/house-brain-house-health-ai/** r,
+  /usr/local/lib/python3.14/ r,
+  /usr/local/lib/python3.14/** mr,
+  /usr/local/lib/libpython3.14.so* mr,
+  /lib/** mr,
+  /usr/lib/** mr,
+  /etc/resolv.conf r,
+  /etc/hosts r,
+  /etc/nsswitch.conf r,
+  /etc/host.conf r,
+  # Arizona local time for the day and period boundaries (zoneinfo America/Phoenix).
+  /etc/localtime r,
+  /usr/share/zoneinfo/** r,
+
+  # Own persistent state only: options and its SQLite database (with its journal).
+  /data/ r,
+  /data/** rwk,
+
+  /proc/ r,
+  /proc/self/** r,
+  /sys/devices/system/cpu/** r,
+
+  # SQLite may place a temporary file here for a large sort.
+  /tmp/ rw,
+  /tmp/** rwk,
+}

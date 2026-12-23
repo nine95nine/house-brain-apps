@@ -43,7 +43,24 @@ def _data_health(status):
     issues = {k: v for k, v in quality.items() if k != 'status'} if isinstance(quality, dict) else {}
     idle = sorted(s.get('role', '?') for s in status.get('samples') or [] if s.get('quality') == 'IDLE')
     head = 'GOOD' if not issues else 'DEGRADED: ' + ', '.join(f'{k} {v}' for k, v in sorted(issues.items()))
+    # 0.1.11 (A6): name the last finished DEGRADED spell first (it is short and would otherwise be cut off).
+    done = [f for f in status.get('status_flips') or [] if isinstance(f, dict) and f.get('end') is not None]
+    if done:
+        last = done[-1]
+        head += (f"; last flip {_clock(last['start'])} for {max(1, round((last['end'] - last['start']) / 60))} min: "
+                 + (', '.join(last.get('causes') or []) or 'cause not recorded'))
     return head + (('; idle: ' + ', '.join(idle)) if idle else '')
+
+
+def _bills(view):
+    """0.1.11 (A2): the statement month a statement-based line rests on."""
+    through = (view or {}).get('statements_through')
+    return f' (bills through {through})' if through else ''
+
+
+def _stale(view):
+    return (f"withheld: newest bill {view.get('statements_through')} is {view.get('months_old')} billing months old; "
+            f"needs {view.get('refresh')}")
 
 
 def _clock(at):
@@ -65,11 +82,16 @@ def _plan(status):
 
 def _credit_plan(i):
     c = i.get('credit_plan') or {}
+    if c.get('status') == 'TRUE_UP_CLOSED':
+        return (f"true-up {c['true_up_month']} closed on {c['closed_on']}: that credit is settled, nothing left to use "
+                'before it')
+    if c.get('status') == 'STATEMENTS_STALE':
+        return _stale(c)
     if c.get('status') != 'ESTIMATED':
         return 'not available: ' + str(c.get('reason') or c.get('status') or 'no projection yet')
     return (f"true-up {c['true_up_month']} in {c['days_left']} days: about {_num(c['surplus_on_peak_kwh'])} kWh "
             f"on-peak credit would sell cheaply (worth up to {money(c['value_if_used_dollars'])} if used); about "
-            f"{_num(c['kwh_per_weekday'])} kWh per weekday fits 12:00-19:00; today: {c['today']}")
+            f"{_num(c['kwh_per_weekday'])} kWh per weekday fits 12:00-19:00; today: {c['today']}{_bills(c)}")
 
 
 def _advice(i, diag):
@@ -77,7 +99,9 @@ def _advice(i, diag):
     h = i.get('cooling_hint') or {}
     if h.get('status') == 'ESTIMATED':
         parts.append(f"cooling is cheaper {h['cheaper_to_cool']}"
-                     + (f" until {h['on_peak_covered_until']}" if h.get('on_peak_covered_until') else ''))
+                     + (f" until {h['on_peak_covered_until']}" if h.get('on_peak_covered_until') else '') + _bills(h))
+    elif h.get('status') == 'STATEMENTS_STALE':
+        parts.append(f"cooling hint withheld (bills through {h.get('statements_through')})")
     n = i.get('night_extra') or {}
     if n.get('status') == 'ESTIMATED' and n.get('extra_w'):
         parts.append(f"night load {_num(n['extra_w'])} W above Sense always-on (about "
@@ -120,17 +144,24 @@ def lines(status):
         'this_month': (f"about {money(p.get('projected_dollars'))} base charges (range "
                        f"{money((p.get('band_dollars') or {}).get('low'))}-{money((p.get('band_dollars') or {}).get('high'))}); "
                        'adjustors, taxes and fees not included'
+                       + (f"; banked credit from bills through {(i.get('statement_age') or {}).get('statements_through')}"
+                          + (' (old)' if (i.get('statement_age') or {}).get('stale') else '')
+                          if (i.get('statement_age') or {}).get('statements_through') else '')
                        if p.get('status') == 'PROJECTED' else 'waiting for a week of this month\'s hourly data'),
         'bank_runway': ('; '.join(f"{b.replace('_', '-')} " + (f"first billed {first[b]}" if first.get(b) else 'covers 12 months')
                                   for b in ('on_peak', 'off_peak'))
-                        + f"; true-up payout {money(r.get('true_up_payout_dollars'))}"
-                        if r.get('status') == 'PROJECTED' else 'waiting for retained statements'),
+                        + f"; true-up payout {money(r.get('true_up_payout_dollars'))}" + _bills(r)
+                        if r.get('status') == 'PROJECTED' else _stale(r) if r.get('status') == 'STATEMENTS_STALE'
+                        else 'waiting for retained statements'),
         'credit_headroom': (f"{_num(h.get('shiftable_on_peak_kwh'))} kWh on-peak credit paid out at the {h.get('true_up_month')} "
                             f"true-up; using it on-peak ({h.get('on_peak_window')}) instead is worth up to "
-                            f"{money(h.get('value_if_shifted_dollars'))}; information only"
-                            if h.get('status') == 'ESTIMATED' else 'not available: ' + str(h.get('reason') or h.get('status') or 'no projection yet')),
+                            f"{money(h.get('value_if_shifted_dollars'))}; information only" + _bills(h)
+                            if h.get('status') == 'ESTIMATED' else
+                            f"true-up {h.get('true_up_month')} closed on {h.get('closed_on')}; its credit is settled"
+                            if h.get('status') == 'TRUE_UP_CLOSED' else _stale(h) if h.get('status') == 'STATEMENTS_STALE'
+                            else 'not available: ' + str(h.get('reason') or h.get('status') or 'no projection yet')),
         'stay_put': (f"banking on the current plan worth at least {money(s.get('last_12_statements_value_dollars'))} "
-                     'over the last 12 statements; leaving it is permanent'
+                     'over the last 12 statements; leaving it is permanent' + _bills(i.get('statement_age'))
                      if s.get('status') == 'COMPUTED' else 'waiting for retained statements'),
         'heat_and_use': (f"{_num(w.get('kwh_per_cooling_degree_hour'))} kWh per cooling degree-hour above 75 F; "
                          f"error {_num(w.get('weather_mae_kwh'))} vs {_num(w.get('flat_mae_kwh'))} kWh/day flat"
@@ -138,6 +169,9 @@ def lines(status):
                          if w.get('status') == 'SCORED' else 'waiting for about 3 weeks of outdoor temperature with load'),
         'panels': (f"{_num(c.get('output_vs_best_week_percent'))}% vs best week, worth "
                    f"{money((c.get('monthly_value_dollars') or {}).get('low'))}-{money((c.get('monthly_value_dollars') or {}).get('high'))}/month"
+                   + ('; credit left at the true-up valued at the payout rate'
+                      if 'true-up payout' in (c.get('valued_at') or {}).values() else '')
+                   + '; hint, not measured: can also be shading or weather'
                    if c.get('status') == 'ESTIMATED' else 'waiting for 21 paired days'),
         'outage_planning': (f"about {_num((o.get('hours_per_10_kwh') or {}).get('conservative'))} to "
                             f"{_num((o.get('hours_per_10_kwh') or {}).get('typical'))} hours per 10 kWh overnight"

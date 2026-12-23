@@ -114,8 +114,26 @@ def cycle_receipts(detections, events_by_entity, tariff):
                      'banked credits are valued at the same retail rate', 'physical_actions': False}
 
 
-def cleaning_value(store, tariff, now):
-    """Daily actual/reference solar ratio; recent median against the best weekly median of 60 days."""
+def surplus_buckets(runway, now):
+    """0.1.11 (A4): buckets whose bank is projected to have credit left at the next true-up ahead. In such a
+    bucket one more solar kWh only adds to the leftover, which is paid out at the true-up rate, not retail."""
+    if (runway or {}).get('status') != 'PROJECTED':
+        return set()
+    current = _local(now).strftime('%Y-%m')
+    for row in runway['months']:
+        before = row.get('bank_before_true_up_kwh')
+        if row['billing_period'] >= current and before is not None:
+            if now >= _true_up_deadline(row['billing_period']):
+                return set()
+            return {b for b in ('on_peak', 'off_peak') if float(before.get(b) or 0.) > 0}
+    return set()
+
+
+def cleaning_value(store, tariff, now, surplus=frozenset(), payout_rate=None):
+    """Daily actual/reference solar ratio; recent median against the best weekly median of 60 days.
+
+    0.1.11 (A4): a bucket in ``surplus`` (projected credit left at the true-up) values lost solar at the true-up
+    payout rate, because that is all the extra kWh would earn; other buckets at the retail energy rate."""
     rows = store.db.execute(
         'SELECT a.target,a.actual,r.reference FROM forecast_audit a JOIN forecast_reference r '
         'ON r.role=a.role AND r.target=a.target AND r.issued<r.target WHERE a.role=? AND a.actual IS NOT NULL '
@@ -136,11 +154,15 @@ def cleaning_value(store, tariff, now):
     loss = max(0., 1 - recent / best) if best > 0 else 0.
     daily_kwh = statistics.mean(k for _, _, k in ratios[-7:])
     rates = tariff['charges']['energy_per_kwh'][season(_local(now).month)]
+    valued_at = {b: 'true-up payout' if b in surplus and payout_rate is not None else 'retail' for b in rates}
+    value = {b: payout_rate if valued_at[b] != 'retail' else rates[b] for b in rates}
     lost = loss * daily_kwh * 30
+    low, high = sorted((round(lost * value['off_peak'], 2), round(lost * value['on_peak'], 2)))
     return {'status': 'ESTIMATED', 'output_vs_best_week_percent': round(-loss * 100, 1),
-            'monthly_value_dollars': {'low': round(lost * rates['off_peak'], 2), 'high': round(lost * rates['on_peak'], 2)},
-            'basis': 'actual solar against the existing forecast, frozen before each hour; a drop can also be '
-                     'shading, weather the forecast missed or equipment; Solar Health Watch stays the authority',
+            'monthly_value_dollars': {'low': low, 'high': high}, 'valued_at': valued_at,
+            'basis': 'actual solar against the existing forecast, frozen before each hour; a hint, not measured: a '
+                     'drop can also be shading, weather the forecast missed or equipment; a bucket with credit left '
+                     'at the true-up is valued at the payout rate; Solar Health Watch stays the authority',
             'recommendation': None, 'physical_actions': False}
 
 
@@ -243,7 +265,8 @@ def bank_runway(bill_packet):
             months.append(row)
     except (KeyError, TypeError, ValueError):
         return {'status': 'NOT_AVAILABLE', 'reason': 'RETAINED_STATEMENTS_UNREADABLE'}
-    return {'status': 'PROJECTED', 'months': months, 'first_billed_month': first_shortfall,
+    return {'status': 'PROJECTED', 'statements_through': last['billing_period'][:7],
+            'months': months, 'first_billed_month': first_shortfall,
             'true_up_payout_dollars': round(settled, 2), 'true_up_payout_rate_per_kwh': payout,
             'basis': "assumes each coming month repeats that month's most recent statement; weather, solar and "
                      'use changes are not predicted', 'recommendation': None}
@@ -361,12 +384,15 @@ def credit_headroom(runway, tariff, now):
             break
     else:
         return {'status': 'NO_TRUE_UP_AHEAD', 'recommendation': None}
+    true_up_month = next(r['billing_period'] for r in runway['months'] if r.get('bank_before_true_up_kwh'))
+    if now >= _true_up_deadline(true_up_month):
+        return true_up_closed(true_up_month)
     # Shifting starts now, so every month until the payout must keep a non-negative bank: the minimum is safe.
     kwh = max(0., min(window)) if window else 0.
     payout = runway['true_up_payout_rate_per_kwh']
     off_peak = tariff['charges']['energy_per_kwh'][season(_local(now).month)]['off_peak']
     return {'status': 'ESTIMATED' if kwh > 0 else 'NONE', 'shiftable_on_peak_kwh': round(kwh),
-            'true_up_month': next(r['billing_period'] for r in runway['months'] if r.get('bank_before_true_up_kwh')),
+            'true_up_month': true_up_month,
             'value_if_shifted_dollars': round(kwh * max(0., off_peak - payout), 2),
             'on_peak_window': 'weekdays 12:00-19:00 (holidays excluded)',
             'basis': 'banked on-peak credit only offsets on-peak use and its leftover is paid out at the true-up '
@@ -381,15 +407,28 @@ def _true_up_deadline(true_up_month):
     return datetime(year, month, 2, tzinfo=TZ).timestamp()
 
 
+def true_up_closed(true_up_month):
+    """0.1.11 (A1): after the true-up statement closes its credit is settled; no kWh or dollars are offered as
+    something still to use. The next true-up appears once a newer statement packet reaches past it."""
+    closed = datetime.fromtimestamp(_true_up_deadline(true_up_month), TZ).strftime('%Y-%m-%d')
+    return {'status': 'TRUE_UP_CLOSED', 'true_up_month': true_up_month, 'closed_on': closed,
+            'basis': 'the true-up statement has closed, so the banked credit it settled cannot be used any more',
+            'recommendation': None, 'physical_actions': False}
+
+
 def credit_plan(headroom, now):
     """0.1.5 (owner pop-up 2026-10-25 "all the above"): true-up countdown and today's credit-burn window.
 
     Banked on-peak credit left at the true-up sells at the low payout rate, while off-peak use is billed, so until
     then flexible use is cheapest on weekday on-peak hours. Spread evenly over the weekdays left. Information only."""
+    if (headroom or {}).get('status') in ('TRUE_UP_CLOSED', 'STATEMENTS_STALE'):
+        return dict(headroom)
     if (headroom or {}).get('status') != 'ESTIMATED':
         return {'status': 'NOT_AVAILABLE', 'reason': (headroom or {}).get('reason') or (headroom or {}).get('status'),
                 'recommendation': None}
     deadline = _true_up_deadline(headroom['true_up_month'])
+    if now >= deadline:
+        return true_up_closed(headroom['true_up_month'])
     day = _local(now).date()
     weekdays = [day + timedelta(days=d) for d in range(max(0, int((deadline - now) // 86400)) + 1)]
     weekdays = [d for d in weekdays if d.weekday() < 5 and not holiday(d)
@@ -438,3 +477,40 @@ def night_extra(base, sense_always_on_w, tariff, now):
             'dollars_per_month_1_to_5am': round(kwh_month * rate, 2),
             'basis': 'quietest 1-5 am hour minus Sense always-on; whole-night use is higher', 'recommendation': None,
             'physical_actions': False}
+
+
+STALE_AFTER_MONTHS = 2      # 0.1.11 (A2): a projection whose newest bill is older than this reads STATEMENTS_STALE
+STATEMENT_VIEWS = ('bank_runway', 'credit_headroom', 'credit_plan', 'cooling_hint')
+REFRESH_PATH = 'a newer statement packet through the Maintenance App\'s Energy AI settings delivery'
+
+
+def statement_age(bill_packet, now):
+    """0.1.11 (A2): the newest retained statement month and how many billing months ago it was."""
+    bills = (bill_packet or {}).get('bills') if isinstance(bill_packet, dict) else None
+    try:
+        newest = max(str(b['billing_period'])[:7] for b in bills)
+        year, month = int(newest[:4]), int(newest[5:7])
+    except (KeyError, TypeError, ValueError):
+        return {'statements_through': None, 'months_old': None, 'stale': False}
+    local = _local(now)
+    months_old = (local.year * 12 + local.month) - (year * 12 + month)
+    return {'statements_through': newest, 'months_old': months_old, 'stale': months_old > STALE_AFTER_MONTHS}
+
+
+def mark_statement_age(view, age):
+    """Projections from statements older than two billing months say so instead of showing numbers; every
+    other view keeps its numbers and gains the statement month they rest on."""
+    out = dict(view)
+    for key in STATEMENT_VIEWS:
+        if key not in out or age.get('statements_through') is None:
+            continue
+        if age['stale'] and (out[key] or {}).get('status') not in ('NOT_AVAILABLE', None):
+            out[key] = {'status': 'STATEMENTS_STALE', 'statements_through': age['statements_through'],
+                        'months_old': age['months_old'], 'refresh': REFRESH_PATH,
+                        'basis': 'projection withheld: the newest retained bill is more than two billing months '
+                                 'old, so a month already past would be shown as a projection',
+                        'recommendation': None, 'physical_actions': False}
+        else:
+            out[key] = {**(out[key] or {}), 'statements_through': age['statements_through']}
+    out['statement_age'] = dict(age)
+    return out

@@ -1,7 +1,8 @@
 # Setup and recovery
 
-Unreleased source candidate; native qualification and installation approval are
-required. Source publication, app installation, restart and control commissioning
+Installed and running in SHADOW on the household Home Assistant (0.1.10 since
+2026-12-15; this source is 0.1.11, published and installed only on the owner's
+yes). Source publication, app installation, restart and control commissioning
 are separate gates. Boot is manual; only SHADOW and BUILD/REPLAY are supported.
 
 The package uses config.yaml, an immutable base-image digest and
@@ -121,6 +122,24 @@ outdoor-temperature entity. Hourly temperatures are kept with the other rollups,
 daily load estimate is fitted on older days and scored on later ones, and monthly cooling degree-hours
 are shown. The forecast in use and its promotion rules are unchanged.
 
+0.1.11 (full review of 0.1.10, Master Backlog MB-FABRIC-146):
+- after the true-up statement closes (the 2nd of the true-up month), the credit headroom and credit
+  plan read `TRUE_UP_CLOSED` with the date, and show no kWh or dollars as still usable;
+- every statement-based view (bank runway, credit headroom, credit plan, cooling hint) carries
+  `statements_through`, the newest bill month it rests on, and the status lines say "bills through
+  YYYY-MM". When that bill is more than two billing months old those four views read
+  `STATEMENTS_STALE` instead of numbers and name the refresh path (a newer statement packet through
+  the Maintenance App's `ENERGY_AI_SETTINGS` delivery). The month projection and the stay-put value
+  keep their numbers and say which bills they rest on;
+- the panel-cleaning hint values a bucket that will still have credit at the true-up at the true-up
+  payout rate, not retail, and its status line says "hint, not measured";
+- solar at or under 20 W counts as idle (not stale) while the sun is below 6 degrees elevation, not
+  only below the horizon;
+- the last 20 DEGRADED spells are kept with their start, end and causes; the status line
+  `data_status` names the last finished one, so a one-minute flip can be explained later;
+- the `last_status` row is written on a state change or once an hour instead of every minute; the
+  health block shows its size (`last_status_bytes`).
+
 Optional history backfill is at most 60 initial bounded entity/day requests.
 Optional publication writes only the app-owned status sensor, defaults off and
 adds at most 1,440 state writes/day. No equipment service route is exposed.
@@ -142,7 +161,8 @@ and retain the original privately. Confirm labels, pause, models and backfill
 state after restoration. Expired action requests never become permission.
 
 Development containment is 256 MiB address space, optional-work hold at 128 MiB
-peak RSS and a 128 MiB database cap. Journal/backups need additional space. These
+resident memory (0.1.11: the current figure from /proc, not the lifetime peak; the hold clears
+after 10 cycles in a row under 128 MiB) and a 128 MiB database cap. Journal/backups need additional space. These
 are not measured host budgets. Planning is at most four jobs, 96 slots and
 10,000 combinations or two seconds. The private settings are delivered by House Brain
 Maintenance (0.9.24 or later, request `ENERGY_AI_SETTINGS`) after the owner's Approve;

@@ -15,7 +15,8 @@ The Scout:
 - has `hassio_role: manager` only because that route requires it;
 - has no Home Assistant API, Docker API, auth API, host network, host namespace, device, USB,
   UART, GPIO, udev, audio, video or filesystem-map access;
-- validates the Maintenance Broker destination exactly;
+- validates the Maintenance Broker destination exactly, pinned to the owner's own Cloudflare account (0.1.3);
+- reads every response against a 30-second total deadline with bounded failure codes (0.1.3);
 - uses a dedicated inventory-only Broker capability, not the Observer's write key;
 - publishes only the bounded `house_brain_app_inventory_snapshot.v1` schema;
 - treats every Supervisor `GET /addons` row as installed (that route lists installed Apps only and has

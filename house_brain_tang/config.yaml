@@ -1,5 +1,5 @@
 name: House Brain Tang
-version: "0.1.0"
+version: "0.1.1"
 slug: house_brain_tang
 description: Debian's Tang key server for the MacBook's network-bound disk unlock (Clevis); keys stay out of
   backups; no Home Assistant or Supervisor access.
@@ -21,7 +21,7 @@ watchdog: tcp://[HOST]:[PORT:7500]
 ports:
   7500/tcp: 7500
 ports_description:
-  7500/tcp: Tang (home network only; never forward it on the router)
+  7500/tcp: Tang (answers on every Pi network; never forward it on the router)
 backup_exclude:
 - tang
 - "*/tang/*"

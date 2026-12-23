@@ -9,6 +9,12 @@ rain slot stays NOT_CONNECTED, exactly as in 0.1.
 
 A kill-switch hold stops collection, backfill and learning; it is shown as HELD, never as a problem
 unless the switch itself is missing, stale or unknown.
+
+0.2.2 (MB-FABRIC-152): the low-battery threshold follows the irrigation package's own rule (a helper at or below
+0, or unreadable, means 40 %) and the page names where it came from; the size of Home Assistant's states reply is
+on the status; a minute whose recorder read took more than SLOW_READ_S makes no weather call, and skipped and slow
+minutes are counted; an unexpected error in one cycle is a failed cycle (CYCLE_FAILED, with the error's class on
+the status), never the end of the App; the hourly prune no longer touches the store's unused legacy tables.
 """
 import resource
 import sqlite3
@@ -23,18 +29,22 @@ from .forecasts import Forecasts
 from .ro import summary as ro_summary
 from .series import Series, local_midnight
 from .store import Store
-from .transport import TransportError
-from .yard import ledger
+from .transport import MAX_BYTES, NEAR_CAP_BYTES, TransportError
+from .yard import ledger, threshold_rule
 
 FAST_S, LEARN_S, PRUNE_S = 60, 300, 3600
 RO_WINDOW_S = 14 * 86400
 YARD_WINDOW_S = 30 * 86400
 SCORE_DAYS = 60            # days walked by the watering ratio (28-day baseline + 7-day window + margin)
 STALE_S = 48 * 3600        # weather older than this is a problem (AZMET_WEATHER_STALE); one failed call is not
+SLOW_READ_S = 20           # a recorder read slower than this leaves the minute's weather call to a later minute
 
 
 class Runtime:
-    def __init__(self, data_dir, client, gate, max_mb=64, weather=None):
+    def __init__(self, data_dir, client, gate, max_mb=64, weather=None, clock=time.monotonic):
+        self.clock = clock
+        self.stalls = {'minutes_skipped': 0, 'slow_history_reads': 0, 'weather_calls_deferred': 0}
+        self.failure = None
         self.store = Store(Path(data_dir) / 'water_ai.sqlite', max_mb=max_mb)
         self.client, self.gate = client, gate
         self.series = Series(self.store)
@@ -56,17 +66,27 @@ class Runtime:
         # Once per clock minute: a loop that drifts (60.5 s cycles) never skips a minute's pressure.
         if now // FAST_S == self.last['fast'] // FAST_S:
             return
+        if self.last['fast'] and now // FAST_S > self.last['fast'] // FAST_S + 1:
+            # Clock minutes this process never ran (a slow cycle or a stalled read): their RO minutes are gaps.
+            self.stalls['minutes_skipped'] += int(now // FAST_S - self.last['fast'] // FAST_S - 1)
         self.last['fast'] = now
-        started = time.monotonic()
+        started = self.clock()
         self.cycle_at = int(now)
         ok = False
         try:
             ok = self.fast(now)
+        except Exception as error:      # noqa: BLE001 - one bad cycle is a failed cycle, never the end of the App
+            self.failure = {'at': int(now), 'error': type(error).__name__}
         finally:
-            self.cycle_seconds = time.monotonic() - started
+            self.cycle_seconds = self.clock() - started
+            try:
+                self.status = self.report(now)
+            except Exception as error:  # noqa: BLE001 - the last status stays, with the failure named in it
+                ok = False
+                self.failure = {'at': int(now), 'error': type(error).__name__}
+                self.status = {**self.status, 'last_failure': self.failure}
             if ok:
                 self.good_at = int(now)
-            self.status = self.report(now)
 
     def fast(self, now):
         try:
@@ -92,15 +112,23 @@ class Runtime:
         self.now_view = self.view(states)
         self.inputs['ro'] = self.now_view['ro']['ok']
         self.inputs['yard'] = any(z['live'] for z in self.now_view['zones'].values())
+        read_started = self.clock()
         try:
             self.backfill_last = self.series.backfill_step(self.read_history, now)
         except (OSError, ValueError):
             self.backfill_last = 'FAILED'
+        slow = self.clock() - read_started > SLOW_READ_S
+        if slow:
+            self.stalls['slow_history_reads'] += 1
         self.inputs['history'] = {'IDLE': 'IDLE', 'DONE': True, 'EMPTY': True}.get(self.backfill_last, False)
         if self.weather is not None:
-            outcome = self.weather.step(now)
-            if outcome is not None:
-                self.weather_last = outcome
+            if slow:
+                # The minute is already late: the station call (up to 20 s) waits for a later minute (A5).
+                self.stalls['weather_calls_deferred'] += 1
+            else:
+                outcome = self.weather.step(now)
+                if outcome is not None:
+                    self.weather_last = outcome
             self.inputs['azmet'] = self.weather_fresh(now)
         if now - self.last['learn'] >= LEARN_S:
             self.learn(now, self.now_view)
@@ -108,8 +136,9 @@ class Runtime:
             self.score_weather(now)
         if now - self.last['prune'] >= PRUNE_S:
             self.last['prune'] = now
+            # Only the App's own 120-day series are pruned. The store's legacy tables (samples, hourly, events, copied
+            # from Energy AI and never used here) are no longer touched (0.2.2, A3).
             self.series.prune(now)
-            self.store.prune(now)
         return True
 
     def read_history(self, entity, start, end):
@@ -120,7 +149,8 @@ class Runtime:
             return None
 
     def view(self, states):
-        """Right now, in plain values. The R7 probes are shown but not commissioned."""
+        """Right now, in plain values. The R7 probes are shown but not commissioned. The battery threshold is the
+        irrigation package's own effective value (threshold_rule), with its source."""
         val = lambda e: (states.get(e) or {}).get('state')
         psi = number(val(RO_IDS['psi']), -5, 150)
         ro = {'psi': psi, 'trend_psi_h': number(val(RO_IDS['trend'])), 'signal': token(val(RO_IDS['signal'])),
@@ -140,7 +170,9 @@ class Runtime:
         context = {k: (number(val(e)) if k in ('budget_used', 'lowest_battery', 'low_battery_threshold', 'garden_temp',
                                              'garden_rh', 'garden_vpd') else token(val(e))) for k, e in CONTEXT.items()}
         r7 = {k: token(val(e)) for k, e in R7_IDS.items()}
+        percent, source = threshold_rule(context['low_battery_threshold'])
         return {'ro': ro, 'zones': zones, 'context': context, 'offline_timers_live': offline_live,
+                'battery_threshold': {'percent': percent, 'source': source, 'helper': context['low_battery_threshold']},
                 'slots': {'leak': 'NOT_CONNECTED', 'et0_rain': 'AZMET' if self.weather is not None else 'NOT_CONNECTED', 'indoor_plants': 'NOT_CONNECTED',
                           'r7_probes': {'status': 'NOT_COMMISSIONED', 'live': r7,
                                         'note': 'A disconnected leak lead reads dry: off is not proof of DRY.'},
@@ -149,7 +181,8 @@ class Runtime:
     def learn(self, now, view):
         self.last['learn'] = now
         self.ro = ro_summary(self.series.psi(now - RO_WINDOW_S), now)
-        self.yard = ledger(self.series, view.get('context', {}).get('low_battery_threshold'), now, now - YARD_WINDOW_S)
+        self.yard = ledger(self.series, threshold_rule(view.get('context', {}).get('low_battery_threshold'))[0], now,
+                           now - YARD_WINDOW_S)
         self.forecasts.score(self.ro, self.yard, now)
         self.forecasts.freeze(self.ro, self.yard, now)
         if self.weather is not None:
@@ -198,7 +231,13 @@ class Runtime:
             weather = {**self.weather.report(now), 'last_outcome': self.weather_last,
                        'days': {d: wx[d] for d in sorted(wx)[-7:]},
                        'house_rain_gauge': 'NONE: rain is used only as a possible-rain check'}
+        size = getattr(self.client, 'states_bytes', None)
+        reply = {'states_bytes': size, 'cap_bytes': MAX_BYTES, 'near_cap_bytes': NEAR_CAP_BYTES,
+                 'near_cap': None if size is None else size >= NEAR_CAP_BYTES,
+                 'over_cap': None if size is None else size > MAX_BYTES}
         return {'state': 'HELD' if self.hold else 'SHADOW', 'hold_reason': self.hold, 'version': __version__,
+                'core_api_reply': reply, 'cycle': {**self.stalls, 'slow_read_s': SLOW_READ_S},
+                'last_failure': self.failure,
                 'weather': weather, 'watering_vs_weather': self.demand,
                 'now': self.now_view, 'ro': ro or None, 'yard': yard or None, 'forecasts': self.forecasts.report(),
                 'history': {**self.series.report(now), 'last_read': self.backfill_last},

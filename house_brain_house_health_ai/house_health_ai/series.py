@@ -7,7 +7,17 @@ constant is idle, not missing. A gap (`unknown`/`unavailable`) is stored as a ga
 
 The backfill reads one series-day a minute, oldest day first, never today, for the listed series only;
 a failed read is retried at most 3 times (15, then 30 minutes apart) and never filled in.
+
+0.1.2 (MB-FABRIC-153):
+- Silence stamps (A3). When nothing was collected for more than SILENCE_S (the App or the Pi was stopped, or the
+  kill switch held collection), the first collection after it writes one gap point per listed series at the last
+  collection + 60 s. A held reading therefore never covers time the App did not see; only readings Home
+  Assistant's recorder actually holds can fill that span, through the nightly backfill. A span the recorder also
+  missed stays a gap.
+- The backfill skips a recorder point when a stored point with the same reading lies within DUPLICATE_S after
+  it (A8): the live copy of the same change, seen a few seconds later, is kept once, not twice.
 """
+import bisect
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -21,6 +31,8 @@ MAX_TRIES = 3
 RETRY_S = 15 * 60
 MAX_POINTS_PER_DAY = 5000
 MAX_HISTORY_ROWS = 50000
+SILENCE_S = 120          # no collection for longer than this leaves a gap at the last collection + 60 s
+DUPLICATE_S = 90         # a recorder point this close before a stored point with the same reading is one change
 
 
 def local(at):
@@ -117,6 +129,24 @@ class Series:
         if rows:
             self.store.put('series:last', self.last)
 
+    def mark_silence(self, now):
+        """Write a gap point per listed series when the last collection is more than SILENCE_S ago (see the
+        module notes), then record this collection. Returns the gap's time, or None."""
+        last = self.store.get('series:collected_at')
+        stamped = None
+        if isinstance(last, (int, float)) and now - last > SILENCE_S:
+            stamped = float(last) + 60
+            with self.db:
+                self.db.executemany('INSERT OR IGNORE INTO pts VALUES (?,?,?,?)',
+                                    [(entity, stamped, None, 'na') for entity in sorted(HISTORY)])
+            # The next live reading is written again, even when it equals the one before the silence.
+            self.last = {entity: 'None|na' for entity in HISTORY}
+            self.store.put('series:last', self.last)
+            silences = self.store.get('series:silences', 0)
+            self.store.put('series:silences', silences + 1)
+        self.store.put('series:collected_at', float(now))
+        return stamped
+
     # -- backfill -----------------------------------------------------------------------------
     def _needs(self, entity, day, now):
         rec = self.days.get(entity, {}).get(day)
@@ -158,6 +188,7 @@ class Series:
         held = [p for p in got if p[0] <= start][-1:]
         inside = [(max(t, start), s) for t, s in held] + [p for p in got if start < p[0] < end]
         rows = thin([(entity, float(t)) + as_point(s) for t, s in inside])
+        rows = self._not_duplicates(entity, rows)
         truncated = len(rows) > MAX_POINTS_PER_DAY
         if truncated:
             # The kept points end with a gap, so the last kept reading is never held past what was kept.
@@ -169,6 +200,22 @@ class Series:
         rec.update(status=status, rows=len(rows), at=int(now), truncated=truncated)
         self.store.put('history:days', self.days)
         return status
+
+    def _not_duplicates(self, entity, rows):
+        """Drop a recorder point when a stored point with the same reading lies within DUPLICATE_S after it."""
+        if not rows:
+            return rows
+        stored = self.db.execute('SELECT t, v, s FROM pts WHERE entity=? AND t >= ? AND t <= ? ORDER BY t',
+                                 (entity, rows[0][1], rows[-1][1] + DUPLICATE_S)).fetchall()
+        if not stored:
+            return rows
+        times = [t for t, _, _ in stored]
+        out = []
+        for row in rows:
+            i, j = bisect.bisect_right(times, row[1]), bisect.bisect_right(times, row[1] + DUPLICATE_S)
+            if not any((v, w) == (row[2], row[3]) for _, v, w in stored[i:j]):
+                out.append(row)
+        return out
 
     # -- reading back ---------------------------------------------------------------------------
     def points(self, entity, since):
@@ -183,7 +230,8 @@ class Series:
         counts = {s: sum(r.get('status') == s for recs in self.days.values() for r in recs.values())
                   for s in ('DONE', 'EMPTY', 'FAILED')}
         return {'status': 'BACKFILLING' if waiting else 'KEEPING', 'entity_days_waiting': waiting, **counts,
-                'points': self.db.execute('SELECT COUNT(*) FROM pts').fetchone()[0]}
+                'points': self.db.execute('SELECT COUNT(*) FROM pts').fetchone()[0],
+                'silences_marked': self.store.get('series:silences', 0)}
 
     def prune(self, now):
         cut = now - KEEP_DAYS * 86400

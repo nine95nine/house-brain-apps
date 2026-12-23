@@ -3,9 +3,12 @@
 1. As root only: create /data/tang (mode 700) and give it to Debian's `_tang` user, then drop to that
    user permanently (no supplementary groups). Nothing after this step runs as root.
 2. Keys once: Tang's own `tangd-keygen` runs only when no active key exists (keys.py).
-3. Tang: `socat TCP-LISTEN:7500,reuseaddr,fork EXEC:"/usr/libexec/tangd /data/tang"`; Debian's binaries
-   only, no code of ours on the request path.
-4. /health on 8099 (web.py, health.py); the signing-key thumbprint(s) logged once, from tang-show-keys.
+3. Backup canary and key age (canary.py, 0.1.1): one harmless BACKUP_CANARY file next to the keys so a
+   backup can be checked for the key folder, and the oldest active key's age in days in the log.
+4. Tang: `socat -T15 TCP-LISTEN:7500,reuseaddr,fork,max-children=16 EXEC:"/usr/libexec/tangd /data/tang"`;
+   Debian's binaries only, no code of ours on the request path. At most 16 connections are served at once
+   (more wait in the listen queue) and a connection idle for 15 s is closed (0.1.1, MB-FABRIC-151 A2).
+5. /health on 8099 (web.py, health.py); the signing-key thumbprint(s) logged once, from tang-show-keys.
 
 SIGTERM stops socat and exits 0. If socat exits on its own the App exits non-zero. There is nothing to undo.
 """
@@ -18,12 +21,15 @@ from threading import Event, Thread
 import time
 
 from . import __version__
-from . import keys, probe
+from . import canary, keys, probe
 from .health import Health
 from .web import Server
 
 TANG_USER = '_tang'
-SOCAT_ARGV = ('/usr/bin/socat', 'TCP-LISTEN:7500,reuseaddr,fork', 'EXEC:/usr/libexec/tangd /data/tang')
+MAX_CHILDREN = 16  # concurrent tangd processes; a Clevis unlock needs one, for well under a second
+IDLE_TIMEOUT_S = 15  # socat -T: a connection with no traffic this long is closed
+SOCAT_ARGV = ('/usr/bin/socat', f'-T{IDLE_TIMEOUT_S}', f'TCP-LISTEN:7500,reuseaddr,fork,max-children={MAX_CHILDREN}',
+              'EXEC:/usr/libexec/tangd /data/tang')
 READY_WAIT_S = 30
 
 
@@ -73,6 +79,8 @@ def main():
         raise SystemExit(str(error))
     log('Tang keys created on first start by tangd-keygen' if made['generated']
         else f'Tang keys present ({made["count"]} active); none created')
+    log(f'backup canary {canary.CANARY_NAME}: {canary.write_canary()} (holds no key)')
+    log(canary.age_line(canary.oldest_key_age_days(now=time.time())))
     socat = subprocess.Popen(SOCAT_ARGV, stdin=subprocess.DEVNULL)
     stop = Event()
 

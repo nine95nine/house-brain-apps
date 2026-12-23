@@ -2,6 +2,12 @@
 
 Plain-words notes for each version of this App, newest first. Home Assistant shows them on the Update screen.
 
+## 0.1.11 — 2026-12-23
+
+**What changed:** Fixes from the full review of 0.1.10. After the yearly true-up bill closes, the credit lines say "true-up closed on <date>" instead of offering credit that is already settled. Every line built from your power bills says which bills it rests on ("bills through 2026-07"), and when those bills are more than two months old the bank and credit projections are withheld and say a newer bill packet is needed. The panel-cleaning dollar figure uses the low true-up payout price while you have spare credit, and says it is a hint, not a measurement. Solar going quiet just after sunrise or before sunset no longer shows as a fault. The App remembers its last short "DEGRADED" spells and names the last one on the status sensor. The memory safety hold now looks at memory in use now and lifts itself after 10 good minutes, instead of staying on until a restart. It writes its saved status once an hour or on a change instead of every minute.
+**Why it helps:** The advice stops showing old or already-settled numbers as if you could still act on them, short faults can be explained, and the App writes less to the Pi's storage.
+**Anything to watch:** Advice only, no control of any device. With the bills the App holds today (through July 2026), the bank runway, credit and cooling-cost lines will read "withheld" until a newer bill packet is delivered through the Maintenance App. After install, check the status sensor's `data_status` line and the page's health block (current memory and `last_status_bytes`). Rollback: update back to 0.1.10, which reads the same database.
+
 ## 0.1.10 — 2026-12-15
 
 **What changed:** No change to what the App does. This version only gives a new number to the build that now also carries these plain-words notes (the `Dockerfile` and `.dockerignore` copy `CHANGELOG.md` into the App). That change was made after 0.1.9 was published, so the store's 0.1.9 and the source's 0.1.9 were two different builds.

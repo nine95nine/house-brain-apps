@@ -17,6 +17,7 @@ from .learn import LEARN_KEYS, Boost, Forecasts, Grid, Minutes, Overnight, archi
 from .plan import ZONE, Scorecard, compare, local_day, plan, precool_value, target_of
 from .regret import Ledger
 from .commissioning import Commissioning
+from .archive import PruneGuard, Sealed
 from . import comfort
 from .store import Store
 from .transport import TransportError
@@ -55,19 +56,23 @@ class Runtime:
         self.client, self.gate = client, gate
         self.grid = Grid(self.store)
         self.minutes = Minutes()
-        self.scorecard = Scorecard(self.store)
-        self.ledger = Ledger(self.store)
+        # 0.3.1 (MB-FABRIC-145): scores are sealed before they leave (A5); no age-based delete after a clock jump (A8).
+        self.sealed = Sealed(self.store)
+        self.guard = PruneGuard(self.store)
+        self.scorecard = Scorecard(self.store, self.sealed, self.guard)
+        self.ledger = Ledger(self.store, self.sealed, self.guard)
         self.commissioning = None       # made on the first relearn, which knows the time
         self.comfort = None
-        self.forecasts = Forecasts(self.store)
-        self.overnight = Overnight(self.store)
-        self.boost = Boost(self.store)
+        self.forecasts = Forecasts(self.store, self.sealed)
+        self.overnight = Overnight(self.store, self.sealed)
+        self.boost = Boost(self.store, self.sealed)
         self.archive = self.store.get('archive:days', {})
         self.learned = self.store.get('learned', None)
         self.sha = manifest_sha256()
         self.last = {'fast': 0., 'learn': 0.}
         self.cycle_at = self.good_at = None
         self.cycle_seconds = None
+        self.cycle_error = None
         self.hold = None
         self.inputs = {}
         self.ai = self.store.get('ai:last', {'mode': None})['mode']
@@ -85,12 +90,24 @@ class Runtime:
         self.cycle_at = int(now)
         ok = False
         try:
+            self.guard.observe(now)
             ok = self.fast(now)
+            self.cycle_error = None
+        except Exception as exc:        # noqa: BLE001 - 0.3.1 (A6): one bad minute never ends the App
+            # The cycle is reported failed (health CYCLE_FAILED) with a fixed description and the next minute runs as
+            # usual. A damaged store still stops the App at start (Store refuses to open), as before.
+            self.cycle_error = {'at': int(now), 'kind': type(exc).__name__[:40],
+                                'what': 'one cycle stopped on an unexpected error; nothing was acted on'}
         finally:
             self.cycle_seconds = time.monotonic() - started
             if ok:
                 self.good_at = int(now)
-            self.status = self.report(now)
+            try:
+                self.status = self.report(now)
+            except Exception as exc:    # noqa: BLE001 - the page keeps the last report and says this cycle failed
+                self.cycle_error = {'at': int(now), 'kind': type(exc).__name__[:40],
+                                    'what': 'the status report could not be built this cycle; nothing was acted on'}
+                self.status = {**self.status, 'cycle_error': self.cycle_error}
 
     def fast(self, now):
         try:
@@ -209,9 +226,10 @@ class Runtime:
     # -- hourly ---------------------------------------------------------------------------------
     def relearn(self, now):
         self.last['learn'] = now
-        self.grid.prune(now)
-        keep = {local_day(now - n * 86400) for n in range(KEEP_DAYS)}
-        self.archive = {d: r for d, r in self.archive.items() if d in keep}
+        self.grid.prune(now, self.guard)
+        if self.guard.allowed():
+            keep = {local_day(now - n * 86400) for n in range(KEEP_DAYS)}
+            self.archive = {d: r for d, r in self.archive.items() if d in keep}
         rows = self.grid.rows(now - KEEP_DAYS * 86400, LEARN_KEYS)
         self.recent = [r for r in rows if r[0] >= now - 26 * 3600]
         learned = learn(rows, self.sha)
@@ -227,7 +245,8 @@ class Runtime:
         self.episodes = learned.pop('episodes')
         self.learned = learned
         self.store.put('learned', learned)
-        self.store.prune(now)
+        if self.guard.allowed():
+            self.store.prune(now)
 
     # -- status for the page ----------------------------------------------------------------------
     def report(self, now):
@@ -253,6 +272,8 @@ class Runtime:
                                      for s in sorted({r.get('status') for r in self.archive.values()} - {None})},
                             'grid_rows': self.grid.count()},
                 'episodes': {'count': len(getattr(self, 'episodes', []) or [])},
+                'score_archive': self.sealed.report(), 'prune_guard': self.guard.report(),
+                'cycle_error': self.cycle_error,
                 'resources': {'peak_rss_mb': round(peak, 1), 'db_bytes': db},
                 'physical_actions': False, 'control_authority': 'NONE', 'executed': False}
 

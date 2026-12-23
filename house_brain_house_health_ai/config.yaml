@@ -1,5 +1,5 @@
 name: House Brain House Health AI
-version: "0.1.1"
+version: "0.1.2"
 slug: house_brain_house_health_ai
 description: Read-only shadow learner for room baselines, mold risk, outage class, UPS ageing and the
   replacement calendar; no commands, no state writes.
@@ -15,8 +15,10 @@ hassio_api: false
 docker_api: false
 host_network: false
 full_access: false
+apparmor: true
 ingress: true
 ingress_port: 8099
+watchdog: http://[HOST]:[PORT:8099]/health
 panel_icon: mdi:home-heart
 options:
   mode: SHADOW

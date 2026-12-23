@@ -27,6 +27,33 @@ from . import insights
 from . import weather
 from . import ev
 
+RAM_BUDGET_MB=128
+HOLD_CLEAR_CYCLES=10          # 0.1.11 (A3): good cycles under budget before a resource hold clears
+LAST_STATUS_EVERY_S=3600      # 0.1.11 (A7): last_status row written on a state change or once an hour
+FLIP_LOG_KEY="status-flips"   # 0.1.11 (A6): the last DEGRADED episodes, so a flip can be named later
+MAX_FLIPS=20
+
+
+def current_rss_mb():
+    """Resident memory now (Linux /proc), not the lifetime peak; None when it cannot be read."""
+    try:
+        resident=int(Path("/proc/self/statm").read_text().split()[1])
+        return resident*os.sysconf("SC_PAGE_SIZE")/(1024*1024)
+    except (OSError,ValueError,IndexError):
+        return None
+
+
+def resource_hold(held, good_cycles, rss_mb, peak_mb):
+    """(held, good_cycles) after this cycle. A cycle over budget holds; a hold clears only after
+    HOLD_CLEAR_CYCLES cycles in a row under budget. Without a current reading the peak is judged."""
+    over=(rss_mb if rss_mb is not None else peak_mb)>RAM_BUDGET_MB
+    if over:
+        return True,0
+    if not held:
+        return False,0
+    good_cycles+=1
+    return (False,0) if good_cycles>=HOLD_CLEAR_CYCLES else (True,good_cycles)
+
 
 class Runtime:
     def __init__(self, config, data_dir, accepted, tariff, client=None, *, billing_policy=None, identity_register=None,
@@ -58,6 +85,12 @@ class Runtime:
         self.reviewed={}
         self.status={"state":"STARTING","physical_actions":False}
         self.paused=self.store.get("paused",False)
+        self.held=False
+        self.good_cycles=0
+        self.last_status_at=0
+        self.last_status_state=None
+        self.last_status_bytes=None
+        self.statement_age={}
 
     def rollback_model(self, role, now=None):
         return self.model_audit.rollback(role,time.time() if now is None else now)
@@ -135,7 +168,9 @@ class Runtime:
         hours={k:self.store.rollup(by_role[k].entity,hourly(v),now) for k,v in series.items()
                if k in {"load","solar"}}
         peak_ram_mb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024
-        budget_hold=peak_ram_mb>128
+        rss_mb=current_rss_mb()
+        self.held,self.good_cycles=resource_hold(self.held,self.good_cycles,rss_mb,peak_ram_mb)
+        budget_hold=self.held
         model_status={}
         forecasts={}
         forecast_audit={}
@@ -249,7 +284,6 @@ class Runtime:
             self.insights={"always_on":insights.always_on(self.store,now,diagnostics["baseload"],self.tariff),
                            "bill_projection":insights.bill_projection(imports,exports,self.tariff,opening,now),
                            "cycle_receipts":insights.cycle_receipts(detections,detection_events,self.tariff),
-                           "cleaning_value":insights.cleaning_value(self.store,self.tariff,now),
                            "outage_budget":insights.outage_budget(hours.get("load",[])),
                            "explain_bills":insights.explain_bills(self.retained_bill),
                            "forecast_calibration":{role:insights.forecast_calibration(self.store,role)
@@ -259,6 +293,14 @@ class Runtime:
             self.insights["credit_headroom"]=insights.credit_headroom(self.insights["bank_runway"],self.tariff,now)
             self.insights["credit_plan"]=insights.credit_plan(self.insights["credit_headroom"],now)
             self.insights["cooling_hint"]=insights.cooling_hint(self.insights["bank_runway"],self.tariff,now)
+            # 0.1.11 (A4): lost solar in a bucket that will have credit left at the true-up is worth the payout rate.
+            self.statement_age=insights.statement_age(self.retained_bill,now)
+            runway=self.insights["bank_runway"] if not self.statement_age["stale"] else {}
+            self.insights["cleaning_value"]=insights.cleaning_value(
+                self.store,self.tariff,now,insights.surplus_buckets(runway,now),
+                (runway or {}).get("true_up_payout_rate_per_kwh"))
+            # 0.1.11 (A2): projections say which bills they rest on, and stale ones say so instead of numbers.
+            self.insights=insights.mark_statement_age(self.insights,self.statement_age)
             temps=self.store.rollup("weather:outdoor-temperature",[],now)
             fitted=weather.weather_load(hours.get("load",[]),temps)
             self.insights["weather_load"]=fitted
@@ -342,7 +384,9 @@ class Runtime:
         self.store.put("opportunities",opportunities)
         scorecard=record_scorecard(self.store,now,plan,plan_digest,forecast_audit)
         diagnostics["insights"]["weekly_summary"]=insights.weekly_summary(scorecard,diagnostics["insights"],self.rate_plan)
-        self.status=dict(state="PAUSED" if self.paused else "DEGRADED" if issues else "SHADOW",
+        state="PAUSED" if self.paused else "DEGRADED" if issues else "SHADOW"
+        flips=self._flip_log(state,issues,now)
+        self.status=dict(state=state,
                          version=__version__,mode=self.mode,at=now,physical_actions=False,
                          data_quality=issues or {"status":"GOOD"},samples=values,
                          model_status=model_status,forecasts=forecasts,plan_status=plan,
@@ -353,14 +397,41 @@ class Runtime:
                          reviewed_context={"status":context["status"],"revision":context.get("revision"),
                                            "reason":context.get("reason")},
                          identity_bindings=self.store.get("identity_bindings",{}),
-                         health={"peak_ram_mb":peak_ram_mb,"cycle_seconds":time.monotonic()-start,
+                         status_flips=flips,
+                         health={"peak_ram_mb":peak_ram_mb,"current_rss_mb":rss_mb,
+                                 "resource_hold_good_cycles":self.good_cycles,
+                                 "cycle_seconds":time.monotonic()-start,
                                  "db_bytes":self.store.path.stat().st_size,"optional_training_suspended":budget_hold,
                                  "host_budget":"NOT_BENCHMARKED; development caps only",
                                  "paid_api_calls":0,"external_forecast_calls":0},
                          control_blockers=["NO_COMMISSIONED_EXECUTION_ADAPTER","INSTALLATION_NOT_ACCEPTED"])
         self.status["history_backfill"]=self.store.get("backfill",{"status":"NOT_STARTED"})
-        self.store.put("last_status",self.status)
+        if state!=self.last_status_state or now-self.last_status_at>=LAST_STATUS_EVERY_S:
+            # 0.1.11 (A7): no reader needs every minute; the row stays for a backup to show the last state.
+            self.store.put("last_status",self.status)
+            self.last_status_at,self.last_status_state=now,state
+            self.last_status_bytes=len(encode(self.status))
+        self.status["health"]["last_status_bytes"]=self.last_status_bytes
         return self.status
+
+    def _flip_log(self, state, issues, now):
+        """0.1.11 (A6): each DEGRADED episode with its start, end and the inputs that caused it, kept in this
+        App's store (the last MAX_FLIPS only), so the status sensor can name a short flip after it has passed."""
+        log=self.store.get(FLIP_LOG_KEY,[])
+        open_=bool(log) and log[-1].get("end") is None
+        if state=="DEGRADED":
+            causes=sorted(f"{role} {quality}" for role,quality in issues.items())
+            if not open_:
+                log=(log+[{"start":now,"end":None,"causes":causes[:8]}])[-MAX_FLIPS:]
+            elif set(causes)<=set(log[-1]["causes"]):
+                return log[-3:]
+            else:
+                log[-1]["causes"]=sorted(set(log[-1]["causes"])|set(causes))[:8]
+            self.store.put(FLIP_LOG_KEY,log)
+        elif open_:
+            log[-1]["end"]=now
+            self.store.put(FLIP_LOG_KEY,log)
+        return log[-3:]
 
     def hold(self, now, reason):
         """Kill-switch hold: no collection, model update, forecast or plan this cycle."""

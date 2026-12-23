@@ -9,6 +9,7 @@ never $0. A rule is REGRET only when the house both spent more and was not coole
 kept the house cooler it is a COMFORT_TRADE, so money is never ranked above comfort. Nothing here acts.
 """
 from .plan import DISAGREE, local_day
+from .archive import Sealed
 
 LEDGER_DAYS = 120
 MAX_KEYS_PER_DAY = 400          # bounded store growth; the excess folds into one OTHER row, still counted
@@ -43,10 +44,12 @@ def clean(reason):
 
 
 class Ledger:
-    def __init__(self, store):
+    def __init__(self, store, sealed=None, guard=None):
         # One small store row per local day (the store refuses a value over 2 MB, and a single 120-day value
         # could pass that); each minute rewrites only today's row.
         self.store = store
+        self.sealed = sealed if sealed is not None else Sealed(store)
+        self.guard = guard
         self.index = [d for d in store.get('regret:index', []) if isinstance(d, str)]
         self.days = {d: store.get('regret:day:' + d, {}) or {} for d in self.index}
         self.days = {d: v for d, v in self.days.items() if v}
@@ -87,11 +90,15 @@ class Ledger:
 
     def _prune(self, now):
         # Only days older than the window go; a clock that stepped back never removes newer days.
+        # 0.3.1 (A5, A8): a day is emptied only after its sealed copy was read back, and never after a clock jump.
+        if self.guard is not None and not self.guard.allowed():
+            return
         oldest = local_day(now - (LEDGER_DAYS - 1) * 86400)
-        for day in [d for d in self.days if d < oldest]:
-            self.days.pop(day)
-            self.store.put('regret:day:' + day, {})       # emptied, never left holding stale rows
-        self.index = [d for d in self.index if d >= oldest]
+        for day in sorted(d for d in self.days if d < oldest):
+            if self.sealed.seal('cooling-regret-day-v1', day, day, {'day': day, 'ledger': self.days[day]}):
+                self.days.pop(day)
+                self.store.put('regret:day:' + day, {})   # emptied only once the sealed copy exists
+        self.index = [d for d in self.index if d >= oldest or d in self.days]
 
     def report(self, now):
         out = {'schema_version': SCHEMA, 'evidence_class': 'SIMULATED', 'executed': False,

@@ -301,7 +301,8 @@ class Commissioning:
         self.anchors = store.get('commissioning:anchors', {}) or {}
         self.models = store.get('commissioning:models', {}) or {}
         self.bytes = sum(len(json.dumps(v, separators=(',', ':'))) for v in self.days.values())
-        self.full = False
+        # 0.3.1 (A7): derived from what is kept, so a restart at the budget still says the store is full.
+        self.full = self.bytes >= BUDGET_BYTES
 
     def starts(self, mode=None):
         out = [s for d in sorted(self.days) for s in self.days[d].get('starts', [])]

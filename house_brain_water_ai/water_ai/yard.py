@@ -9,7 +9,7 @@ gap too.
 import bisect
 import math
 import statistics
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from .entities import ZONES, zone_ids
 from .ro import ZONE
@@ -22,6 +22,14 @@ MIN_RUNS = 6
 MIN_BATTERY_DAYS = 7
 MAX_HORIZON_S = 365 * 86400   # a threshold date further out than this is shown as BEYOND_A_YEAR
 MOVING = ('opening', 'closing')   # a valve on its way: neither the start nor the end of a run
+# The irrigation package's own fallback (v2.2-R2, the build on the house): it reads the helper with `|float(0)` and
+# uses 40 % whenever the result is not above 0. Water AI applies the same rule (0.2.2, MB-FABRIC-152 A1), so its
+# battery dates and answers use the threshold the package's own battery alarm uses; a test reads the package file.
+THRESHOLD_FALLBACK = 40.
+# Gap lengths for the weekly valve gap ledger (0.2.2, A7), in minutes: up to 5, 15 (the bridge limit), 30 (the
+# day's bridge budget), 60, and longer.
+GAP_BANDS = ((5, 'up_to_5_min'), (15, 'up_to_15_min'), (30, 'up_to_30_min'), (60, 'up_to_60_min'),
+             (None, 'over_60_min'))
 
 
 def held(points, t):
@@ -114,6 +122,40 @@ def theil_sen(points):
     return slope, statistics.median(y - slope * x for x, y in pts)
 
 
+def threshold_rule(helper):
+    """(effective threshold %, where it came from) for the helper's numeric value (None when unreadable)."""
+    if helper is not None and helper > 0:
+        return helper, 'helper'
+    return THRESHOLD_FALLBACK, 'irrigation_default_helper_unreadable' if helper is None else 'irrigation_default_helper_at_or_below_0'
+
+
+def gap_ledger(valve_points, now, weeks=8):
+    """Valve gaps by length, per local week (Monday first), for the last `weeks` weeks: how long the times were
+    when Water AI could not read a valve (an `unknown`/`unavailable` stretch in its own stored change points). A gap
+    still open counts up to now; a gap that began before the first week shown is left out. Data for the
+    15/30-minute bridge limits (0.2.1 record F2); nothing here acts."""
+    edge = datetime.fromtimestamp(now, ZONE)
+    monday = (edge - timedelta(days=edge.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    starts = [(monday - timedelta(weeks=n)) for n in range(weeks - 1, -1, -1)]
+    out = {s.strftime('%Y-%m-%d'): {name: 0 for _, name in GAP_BANDS} for s in starts}
+    first = starts[0].timestamp()
+    opened = None
+    for t, _, word in list(valve_points) + [(now, None, 'end')]:
+        known = word in ('open', 'closed') + MOVING
+        if opened is not None and (known or word == 'end'):
+            if opened >= first:
+                minutes = (t - opened) / 60
+                week = datetime.fromtimestamp(opened, ZONE)
+                week = (week - timedelta(days=week.weekday())).strftime('%Y-%m-%d')
+                if week in out:
+                    band = next(name for limit, name in GAP_BANDS if limit is None or minutes <= limit)
+                    out[week][band] += 1
+            opened = None
+        elif opened is None and not known and word != 'end':
+            opened = t
+    return out
+
+
 def battery(points, threshold, now):
     """Daily-median battery trend; the date it reaches the owner's own threshold (v2.2's helper), with a band."""
     days = {}
@@ -180,8 +222,12 @@ def correlation(runs, temps):
     return {'status': 'ESTIMATED', 'r': round(r, 3), 'runs': len(pairs), 'note': 'Context only; not a water need.'}
 
 
+GAP_WEEKS = 8
+
+
 def ledger(series, threshold, now, since):
-    """Every active zone's runs, gallons, schedule, battery and flow, from the App's own series."""
+    """Every active zone's runs, gallons, schedule, battery and flow, from the App's own series; `threshold` is the
+    effective low-battery threshold (threshold_rule). From 0.2.2 also each valve's weekly gap ledger."""
     out = {}
     temps = series.points('sensor.garden_ble_temperature', since)
     for zone, stem, total in ZONES:
@@ -201,5 +247,7 @@ def ledger(series, threshold, now, since):
                      'schedule': {k: sum(1 for _, s in sched if s == k)
                                   for k in ('ON_TIME', 'MISSED', 'SKIPPED_RAIN_DELAY', 'UNSCHEDULED', 'NO_DATA')},
                      'battery': battery(series.points(ids['battery'][0], since), threshold, now),
-                     'flow': flow(done), 'weather': correlation(done, temps), 'runs': runs}
+                     'flow': flow(done), 'weather': correlation(done, temps), 'runs': runs,
+                     'valve_gaps': gap_ledger(series.points(ids['valve'][0], now - GAP_WEEKS * 7 * 86400), now,
+                                              GAP_WEEKS)}
     return out

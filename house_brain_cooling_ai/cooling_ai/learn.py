@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 
 from .entities import ARCHIVE_KEYS, MODES, actual_mode, fan_speed, number, pump, token, ALL_NUMBERS
 from .plan import ZONE, local_day, predict
+from .archive import Sealed, trim_list
 
 BUCKET_S = 300
 KEEP_DAYS = 120
@@ -33,6 +34,8 @@ BETTER = 0.95
 MAX_RATE = 15.             # °F/h; anything steeper is a sensor jump, not a thermal response
 EPSILON_MIN_DEPRESSION = 3.
 KEEP_FORECASTS = 600
+KEEP_OVERNIGHT = 60
+KEEP_BOOST_RUNS = 30
 NIGHT_COVERAGE = 0.9
 KEEP_EPISODES = 200
 EPISODE_SCHEMA = 'house_brain_cooling_thermal_episode.v1'
@@ -168,7 +171,10 @@ class Grid:
     def count(self):
         return {src: n for src, n in self.db.execute('SELECT src,COUNT(*) FROM grid GROUP BY src')}
 
-    def prune(self, now):
+    def prune(self, now, guard=None):
+        # The grid keeps its age limit (it is rebuilt from Systems AI's archive), but never after a clock jump (A8).
+        if guard is not None and not guard.allowed():
+            return
         with self.db:
             self.db.execute('DELETE FROM grid WHERE t<?', (now - KEEP_DAYS * 86400,))
 
@@ -363,8 +369,9 @@ def prices(rows):
 class Forecasts:
     """1-hour indoor temperature under the current mode, frozen hourly and scored beside "no change"."""
 
-    def __init__(self, store):
+    def __init__(self, store, sealed=None):
         self.store = store
+        self.sealed = sealed if sealed is not None else Sealed(store)
         self.book = store.get('forecasts:1h', [])
 
     def freeze(self, row, models, now):
@@ -379,7 +386,9 @@ class Forecasts:
         self.book.append({'hour': hour, 'made_at': now, 'due_at': now + 3600, 'mode': mode,
                           'model': row['t_in'] + rate[0], 'low': row['t_in'] + rate[0] - rate[1],
                           'high': row['t_in'] + rate[0] + rate[1], 'baseline': row['t_in'], 'actual': None})
-        self.book = self.book[-KEEP_FORECASTS:]
+        # 0.3.1 (A5): a forecast leaves the book only after its sealed copy was read back.
+        self.book = trim_list(self.sealed, 'cooling-forecast-1h-v1', self.book, KEEP_FORECASTS,
+                              lambda f: local_day(f['made_at']), lambda f: f"hour-{f['hour']}")
         self.store.put('forecasts:1h', self.book)
 
     def score(self, row, now):
@@ -401,7 +410,8 @@ class Forecasts:
             self.store.put('forecasts:1h', self.book)
 
     def report(self):
-        rows = [f for f in self.book if isinstance(f['actual'], (int, float))]
+        # Items waiting for the archive (A5) stay in the book but are not scored twice.
+        rows = [f for f in self.book[-KEEP_FORECASTS:] if isinstance(f['actual'], (int, float))]
         days = {local_day(f['made_at']) for f in rows}
         if not rows:
             return {'scored': 0, 'status': 'WAITING'}
@@ -419,8 +429,9 @@ class Overnight:
     through last night's outdoor temperatures (a persistence weather guess, no external forecast).
     Scored at 06:00 beside "no change", and only when the plant really stayed idle all night."""
 
-    def __init__(self, store):
+    def __init__(self, store, sealed=None):
         self.store = store
+        self.sealed = sealed if sealed is not None else Sealed(store)
         self.book = store.get('forecasts:overnight', [])
 
     def freeze(self, row, rows, models, now):
@@ -441,9 +452,11 @@ class Overnight:
         if steps < 80:          # under ~7 of the 8 hours of last night's outdoor readings: no forecast
             return
         band = idle['band'] * 8         # a steady rate error adds up over 8 hours; never narrower
-        self.book = (self.book + [{'day': day, 'made_at': now, 'due_at': now + 8 * 3600, 'model': t_sim,
-                                   'low': t_sim - band, 'high': t_sim + band, 'baseline': row['t_in'],
-                                   'actual': None}])[-60:]
+        self.book = trim_list(self.sealed, 'cooling-forecast-overnight-v1',
+                              self.book + [{'day': day, 'made_at': now, 'due_at': now + 8 * 3600, 'model': t_sim,
+                                            'low': t_sim - band, 'high': t_sim + band, 'baseline': row['t_in'],
+                                            'actual': None}], KEEP_OVERNIGHT,
+                              lambda f: f['day'], lambda f: f"night-{f['day']}")
         self.store.put('forecasts:overnight', self.book)
 
     def score(self, rows, now):
@@ -470,7 +483,7 @@ class Overnight:
             self.store.put('forecasts:overnight', self.book)
 
     def report(self):
-        rows = [f for f in self.book if isinstance(f['actual'], (int, float))]
+        rows = [f for f in self.book[-KEEP_OVERNIGHT:] if isinstance(f['actual'], (int, float))]
         if not rows:
             return {'scored': 0, 'status': 'WAITING', 'not_scored_plant_ran': sum(f['actual'] == 'PLANT_RAN'
                                                                                    for f in self.book)}
@@ -486,8 +499,9 @@ class Overnight:
 class Boost:
     """Humid Boost: the projected indoor RH at a session's start against the measured RH at its end."""
 
-    def __init__(self, store):
+    def __init__(self, store, sealed=None):
         self.store = store
+        self.sealed = sealed if sealed is not None else Sealed(store)
         self.state = store.get('boost', {'open': None, 'runs': []})
 
     def add(self, row, now):
@@ -496,16 +510,18 @@ class Boost:
             self.state['open'] = {'at': now, 'projected': row['boost_rh']}
         elif on == 'off' and self.state['open'] is not None:
             if row.get('rh_in') is not None:
-                self.state['runs'] = (self.state['runs'] + [{**self.state['open'], 'ended': now,
-                                                              'measured': row['rh_in'],
-                                                              'error': row['rh_in'] - self.state['open']['projected']}])[-30:]
+                self.state['runs'] = trim_list(
+                    self.sealed, 'cooling-boost-run-v1',
+                    self.state['runs'] + [{**self.state['open'], 'ended': now, 'measured': row['rh_in'],
+                                           'error': row['rh_in'] - self.state['open']['projected']}],
+                    KEEP_BOOST_RUNS, lambda r: local_day(r['at']), lambda r: f"run-{int(r['at'])}")
             self.state['open'] = None
         else:
             return
         self.store.put('boost', self.state)
 
     def report(self):
-        runs = self.state['runs']
+        runs = self.state['runs'][-KEEP_BOOST_RUNS:]
         return {'runs': len(runs), 'open': self.state['open'] is not None,
                 'mean_error_rh': round(statistics.mean(r['error'] for r in runs), 2) if runs else None,
                 'mean_abs_error_rh': round(statistics.mean(abs(r['error']) for r in runs), 2) if runs else None,
