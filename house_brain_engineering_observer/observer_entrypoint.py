@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Process coordinator for Engineering Observer + bounded read worker."""
+"""Process coordinator for the Engineering Observer (App package 0.2.6) + bounded read worker."""
 
 from __future__ import annotations
 

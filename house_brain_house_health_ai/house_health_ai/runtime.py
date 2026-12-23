@@ -43,6 +43,7 @@ NOT_HERE = {'always_on_creep': 'Energy AI owns it (decision D1)', 'low_battery_a
 class Runtime:
     def __init__(self, data_dir, client, gate, max_mb=64):
         self.store = Store(Path(data_dir) / 'house_health_ai.sqlite', max_mb=max_mb)
+        self.db_cap_bytes = int(max_mb * 1024 * 1024)
         self.client, self.gate = client, gate
         self.series = Series(self.store)
         self.score = Scorecard(self.store)
@@ -209,7 +210,7 @@ class Runtime:
                 'pm_parity': self.learned.get('pm_parity'), 'scorecard': self.score.report(now),
                 'reserved': RESERVED, 'not_here': NOT_HERE,
                 'history': {**self.series.report(now), 'last_read': self.backfill_last},
-                'resources': {'peak_rss_mb': round(peak, 1), 'db_bytes': db},
+                'resources': {'peak_rss_mb': round(peak, 1), 'db_bytes': db, 'db_cap_bytes': self.db_cap_bytes},
                 'physical_actions': False, 'control_authority': 'NONE', 'executed': False}
 
     def close(self):

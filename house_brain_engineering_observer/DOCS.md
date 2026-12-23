@@ -1,6 +1,19 @@
 # House Brain Engineering Observer
 
-## v0.2.2 scope
+App package version **0.2.6**.
+
+## Versions
+
+Two version numbers appear, on purpose:
+
+- the **package version** (0.2.6, in `config.yaml`, shown on Home Assistant's App page and logged
+  at start as `package=0.2.6`) moves with every release;
+- the **wire identity** `observer_version` `0.2.2` (in each snapshot and the read worker's user
+  agent `read-v0.2.2`) names the snapshot format the Maintenance Broker accepts. The live Broker
+  accepts only listed values, so it stays 0.2.2 until the Broker's schema changes; the installed
+  package version is reported separately by Home Assistant.
+
+## Scope
 
 The Observer preserves the bounded maintenance-snapshot publisher and provider-neutral Engineering
 Read Gateway worker while tightening the worker to Supervisor surfaces actually available to the
@@ -17,6 +30,11 @@ enumeration is owned by the separate one-shot Maintenance Inventory Scout.
 
 The Broker origin is derived only from a validated HTTPS snapshot URL. Redirect following is
 disabled for read-worker requests so the bearer capability cannot be redirected to another origin.
+
+Since 0.2.6 the host must be the owner's own Broker, `house-brain-maintenance-broker.nine95nine.workers.dev`
+(the same pinned address the AI Access App and the Inventory Scout use). A worker with the same name
+on any other Cloudflare account is refused, and the Observer stops with
+`broker_url_host_not_allowlisted` before sending anything.
 
 ## Active worker operations
 
@@ -48,7 +66,17 @@ source-custody inspection and does not provide Supervisor API enumeration author
 ## Reliability and failure behavior
 
 Read requests expire after 60 seconds and are rejected locally when stale. Broker result retention
-and queue depth remain bounded. Worker polling backs off while idle and resets after work.
+and queue depth remain bounded.
+
+Polling (0.2.6): after any read request the worker asks the Broker every second for five minutes;
+otherwise it backs off (1, 2, 4, 8, 16 s) to one poll every 30 seconds. 30 s is half the Broker's
+60-second request lifetime, so a request that arrives just after a poll is still answered in time.
+At rest that is about 2,880 polls plus 960 snapshots (at the default 90 s) a day, about 3,840 Cloudflare
+Worker requests, instead of about 11,760 with the old 8-second ceiling. Every Broker request is
+counted per UTC day: each `maintenance_publish=` log line ends with `broker_requests_today=<n>`, and
+the first request of a new day logs `broker_requests_day=<date> polls=… results=… publishes=… total=…`.
+The counts are in the log only: the Broker's snapshot schema accepts no new field, so they are not
+sent (a later Broker version may accept them).
 
 Missing, malformed, stale, out-of-range or unexpected evidence fails closed. Exception text is never
 returned over the remote read plane.

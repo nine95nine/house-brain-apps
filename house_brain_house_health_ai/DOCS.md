@@ -1,8 +1,8 @@
 # House Brain House Health AI
 
-Version 0.1.2 (shadow; 0.1.1 adds `GET /answer`, A4; 0.1.2 builds the findings of the full review of installed
+Version 0.1.3 (shadow; 0.1.1 adds `GET /answer`, A4; 0.1.2 builds the findings of the full review of installed
 0.1.1, `docs/validation/HOUSE_HEALTH_AI_0_1_1_INSTALLED_FULL_R3_DESIGN_REVIEW_2026-12-23.md`, build review
-`docs/validation/HOUSE_HEALTH_AI_0_1_2_DESIGN_REVIEW_2026-12-23.md`, MB-FABRIC-153). Boot is manual. Only `SHADOW` mode exists. Design:
+`docs/validation/HOUSE_HEALTH_AI_0_1_2_DESIGN_REVIEW_2026-12-23.md`, MB-FABRIC-153; 0.1.3 keeps every scorecard result for good, build review `docs/validation/HOUSE_HEALTH_AI_0_1_3_DESIGN_REVIEW_2026-12-23.md`, MB-FABRIC-181). Boot is manual. Only `SHADOW` mode exists. Design:
 `docs/house-brain/HOUSE_HEALTH_AI_DESIGN_R1.md` (owner approval 2026-11-08 with decisions D1–D5).
 
 ## In plain words
@@ -84,7 +84,7 @@ Every cycle reads `sensor.house_brain_ai_kill_switch_effective`. FULL_STOP holds
 - From 0.1.2 the App declares a `watchdog` (`http://[HOST]:[PORT:8099]/health`): when the Supervisor's Watchdog switch for this App is on, the Supervisor restarts it if `/health` stops answering or answers 503 (an overdue loop). Whether it starts by itself after the Pi restarts (`boot: auto`) stays your choice; it is still `manual`.
 - From 0.1.2 the App runs under its own AppArmor profile (`apparmor.txt`): Python from its own folder, its own `/data`, Arizona time zone data, local TCP to the Supervisor and its ingress port; nothing else on the host.
 
-## What it keeps, and for how long (0.1.2)
+## What it keeps, and for how long (0.1.3)
 
 Everything is in the App's own SQLite (`/data/house_health_ai.sqlite`), never in Home Assistant's recorder.
 
@@ -93,12 +93,15 @@ Everything is in the App's own SQLite (`/data/house_health_ai.sqlite`), never in
 | `pts` | change points of the 12 listed series | 45 days, then the oldest are pruned each hour (a learner's working copy; the recorder holds the source for about 40 days) |
 | `ups_events` | one row per finished natural power cut | kept for good, never pruned; a row is refreshed only while its raw readings are still kept |
 | `kv` `memory` | each room's drift state, the last mold index, the open outage episode | replaced in place |
-| `kv` `scorecard` | room samples and due-date comparisons; outage episodes; UPS prediction scores; NOA minute counts | room samples and due dates: the last 21 days; outage episodes: the last 200; UPS scores: the last 50; NOA counts: running totals and the last 5 differences |
+| `scorecard_kept` | from 0.1.3: every finished outage episode, every scored UPS prediction, and every room-sample and due-date day that leaves the 21-day book | kept for good, never updated or deleted; about 1 MB a year (one room day is about 3 KB) |
+| `kv` `scorecard` | room samples and due-date comparisons for the last 21 days; a short copy of the outage episodes (last 200) and UPS scores (last 50) that 0.1.2 reads after a rollback; NOA minute counts | a day, episode or score leaves this book only after it is written to `scorecard_kept` and read back unchanged; NOA counts: running totals and the last 5 differences |
 | `kv` `history:days`, `series:*` | the backfill day book, the last reading per series, the last collection time, the silence count | replaced in place; day records older than 45 days drop with their points |
 | `samples`, `hourly`, `events` | created empty by the store code House Health shares with the other Apps, never used here | left as they are; from 0.1.2 not pruned either |
 
-The outage episodes and UPS scores beyond those limits are not kept yet; keeping them for good is a follow-up.
+From 0.1.3 nothing in the scorecard is thrown away (the owner's never-delete rule, MB-FABRIC-181): the scorecard bars read the `scorecard_kept` table, and the page counts what it holds ("Kept for good: ..."). If a write to it fails (for example the database reached its 64 MB limit, shown on `/status` as `db_bytes` against `db_cap_bytes`), nothing is trimmed, the failure is shown on the page, and the short book grows instead until the database write itself fails, which the App reports as a failed cycle; nothing is deleted to make room. The 45-day change points (`pts`) are still the learners' working copy and are still pruned; keeping them too is its own later change.
+
+The App's installed version can be read in Home Assistant as `sensor.house_brain_app_house_health_ai_installed_version` (the App versions package). The read-only House Brain connection does not show that sensor yet: its privacy rule leaves out every id with the word "health", and only your review of a read-policy exemption changes that.
 
 ## Recovery
 
-Stop the App; it holds nothing that needs undoing, and it changes nothing in the house while stopped. Do not delete its database: the UPS ledger, the outage episodes and the scorecard exist only there, not in Home Assistant's recorder. If the database itself is damaged, the App says so (`STORE_CORRUPT_RESTORE_REQUIRED`) and stops; restore it from a Home Assistant backup or ask for a reviewed fix. Going back to 0.1.1 is safe: it ignores the ledger table and reads silence gaps as ordinary gaps, but it forgets measured power cuts after 45 days again and runs under the Supervisor's default AppArmor profile.
+Stop the App; it holds nothing that needs undoing, and it changes nothing in the house while stopped. Do not delete its database: the UPS ledger, the outage episodes and the scorecard exist only there, not in Home Assistant's recorder. If the database itself is damaged, the App says so (`STORE_CORRUPT_RESTORE_REQUIRED`) and stops; restore it from a Home Assistant backup or ask for a reviewed fix. Going back to 0.1.2 is safe: it ignores the `scorecard_kept` table and goes on from the short copies in the book (it trims them again at 200 and 50, but everything up to the rollback stays in the table, and 0.1.3 keeps whatever 0.1.2 added when it starts again). Going back to 0.1.1 is safe: it ignores the ledger table and reads silence gaps as ordinary gaps, but it forgets measured power cuts after 45 days again and runs under the Supervisor's default AppArmor profile.

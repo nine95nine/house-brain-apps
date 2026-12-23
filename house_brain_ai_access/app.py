@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+import functools
 import hashlib
 import json
 import math
@@ -35,6 +36,9 @@ from urllib import error as urlerror, request as urlrequest
 sys.dont_write_bytecode = True
 
 ROOT = Path('/opt/house-brain-ai-access')
+# 0.1.13-dev (MB-EXT-19): the App reports its own version on the kill-switch tile sensor (`version`), so an
+# install can be read back from the App itself. Must equal config.yaml `version` (tested).
+APP_VERSION = '0.1.13-dev'
 DATA = Path('/data')
 POLICY = Path('/run/house-brain-ai-access')
 HOME = Path('/tmp/house-brain-ai-access')
@@ -66,8 +70,8 @@ _heartbeat_latest: dict[str, Any] = {'reason': None, 'ok_at': None, 'since': Non
 # owner's HA selector, applies it to the local #56 store (Option A: the store stays authoritative; FULL_STOP
 # applies at once, READ_ONLY only up to the App option `kill_switch`, ARMED_NORMAL is refused) and publishes
 # the effective state to one HA sensor. The Supervisor token can reach the whole Core API, so the limit is
-# enforced here: exactly these two (method, path) pairs, checked before any I/O. No service call, no other
-# entity, no device control (CONTROL_AUTHORITY=NONE).
+# enforced here: exactly these (method, path) pairs (two in 0.1.3-dev, four since 0.1.6-dev), checked before
+# any I/O. No service call, no other entity, no device control (CONTROL_AUTHORITY=NONE).
 HA_BRIDGE_ORIGIN = 'http://supervisor'
 HA_SELECTOR_PATH = '/core/api/states/input_select.house_brain_ai_kill_switch'
 HA_EFFECTIVE_PATH = '/core/api/states/sensor.house_brain_ai_kill_switch_effective'
@@ -278,13 +282,37 @@ def publish_kill_switch_view(store: Any, view: Path) -> None:
     os.rename(staging, view)
 
 
+def tile_stop_latched(records: Any) -> bool:
+    """True when the verified chain has stayed FULL_STOP, without a break, since a tile FULL_STOP.
+
+    0.1.13-dev (MB-FABRIC-144 A1): an emergency stop is reset only at the control that issued it. Walking back
+    from the head over the trailing FULL_STOP records, a record written by the tile (``ha-kill-switch-tile``)
+    means the stop came from the tile, so only the tile may lift it. A later FULL_STOP written by anything else
+    (the App option, a repair) does not lift it; any looser record ends the run.
+    """
+    if type(records) is not list:
+        return False
+    for record in reversed(records):
+        if type(record) is not dict or record.get('state') != 'FULL_STOP':
+            return False
+        by = record.get('set_by')
+        if type(by) is dict and by.get('actor_ref') == HA_BRIDGE_ACTOR_REF:
+            return True
+    return False
+
+
 def apply_kill_switch(requested: str, *, store_dir: Path | None = None, view: Path | None = None,
-                      root: Path | None = None, now: str | None = None) -> str:
+                      root: Path | None = None, now: str | None = None, tile_latch: bool = False) -> str:
     """Owner App option -> audited store transition -> read-only view. Never raises.
 
     The view is withdrawn first, so any failure leaves the MCP child at FULL_STOP. The store is
     never reinitialized here: a store that does not verify stays unpublished until the owner
     repairs it (runbook), which keeps AI reads blocked.
+
+    0.1.13-dev (MB-FABRIC-144 A1): with ``tile_latch`` (the App runs the tile bridge), a tile FULL_STOP that
+    is still in force is never loosened by the App option at a start: the store stays FULL_STOP and no
+    record is written, until a bridge pass reads a looser value from the tile itself. Before, a restart
+    while Home Assistant was not answering reopened READ_ONLY and recorded it as an App-option change.
     """
     # Resolved at call time (like ROOT/DATA/POLICY/HOME in main), never frozen at import.
     store_dir = KS_STORE if store_dir is None else store_dir
@@ -303,15 +331,26 @@ def apply_kill_switch(requested: str, *, store_dir: Path | None = None, view: Pa
             emit('KILL_SWITCH_STORE_INITIALIZED_FULL_STOP')
         store.verify()
         current = store.read_view(stamp)
-        if current['effective_state'] != requested or current['fail_closed']:
+        target = requested
+        if tile_latch and requested != 'FULL_STOP' and tile_stop_latched(store._load_log()):
+            # The tile's stop holds. Nothing is written in the App option's name; a store that does not
+            # resolve stays withdrawn (fail closed) rather than being rewritten here.
+            target = 'FULL_STOP'
+            if current['fail_closed'] or current['effective_state'] != 'FULL_STOP':
+                raise ValueError('KILL_SWITCH_STATE_NOT_APPLIED')
+        elif current['effective_state'] != requested or current['fail_closed']:
             store.transition(state=requested, actor_class='OWNER_LOCAL_UI', actor_ref=KS_ACTOR_REF,
                              reason_code='OWNER_ROUTINE', now=stamp)
         effective = store.read_view(stamp)
-        if effective['fail_closed'] or effective['effective_state'] != requested:
+        if effective['fail_closed'] or effective['effective_state'] != target:
             raise ValueError('KILL_SWITCH_STATE_NOT_APPLIED')
         publish_kill_switch_view(store, view)
-        emit('KILL_SWITCH_APPLIED', state=requested, generation=effective['generation'])
-        return requested
+        if target != requested:
+            emit('KILL_SWITCH_APPLIED', state=target, generation=effective['generation'],
+                 held='tile stop kept until the tile is set back')
+        else:
+            emit('KILL_SWITCH_APPLIED', state=requested, generation=effective['generation'])
+        return target
     except Exception:
         try:
             _remove_path(view)
@@ -347,7 +386,7 @@ class _NoHeartbeatRedirect(urlrequest.HTTPRedirectHandler):
         return None
 
 
-HEARTBEAT_USER_AGENT = 'house-brain-ai-access/0.1.12-dev'
+HEARTBEAT_USER_AGENT = 'house-brain-ai-access/' + APP_VERSION
 
 # 0.1.5-dev connector heads-up. Perimeter 0.4.4 answers an accepted heartbeat with `X-HB-Connectors`
 # (house_brain_ai_connectors.v1): per provider the last good sign-in/refresh, its expiry (90 days idle) and the
@@ -674,7 +713,7 @@ def run_heartbeat_only(url: str, key: str, *, loop=heartbeat_loop) -> int:
 
 
 class HaBridgeAllowlistError(RuntimeError):
-    """Programming error: a (method, path) outside the two-pair allowlist. Raised before any I/O."""
+    """Programming error: a (method, path) outside the four-pair allowlist. Raised before any I/O."""
 
 
 class HaBridgeUnavailableError(Exception):
@@ -685,7 +724,7 @@ _KS_RANK = {'FULL_STOP': 0, 'READ_ONLY': 1, 'ARMED_NORMAL': 2}
 
 
 def ha_bridge_url(method: str, path: str) -> str:
-    """The only way to build a bridge URL: exactly two (method, path) pairs, nothing else."""
+    """The only way to build a bridge URL: exactly the four allowlisted (method, path) pairs, nothing else."""
     if (method, path) not in HA_BRIDGE_ALLOWED:
         raise HaBridgeAllowlistError('HA_BRIDGE_PATH_NOT_ALLOWLISTED')
     return HA_BRIDGE_ORIGIN + path
@@ -704,6 +743,83 @@ def supervisor_token(*, environ: Any = None, env_dir: Path | None = None) -> str
     if type(token) is not str or SUPERVISOR_TOKEN_PATTERN.fullmatch(token) is None:
         raise HaBridgeUnavailableError('HA_BRIDGE_TOKEN_MISSING')
     return token
+
+
+# 0.1.13-dev (MB-FABRIC-144 A2): `homeassistant_api` gives this App a token that reaches the whole Core API, and
+# the four-call limit lives only in this wrapper. The tunnel program (third-party) and the MCP child run as UID
+# 10001, so before any tunnel start the wrapper proves that UID 10001 cannot read the token file: first by its
+# mode bits (every folder on the way and the file), then by really trying to open it as UID 10001. Anything that
+# is not a clean "cannot read" refuses the start (fail closed). Upstream s6-linux-init writes this folder 0700
+# root-owned (env_dump4 with mode 0700), so the expected result is "cannot read"; this check makes it a fact on
+# the running image instead of an assumption. Plain-word refusal text (no new reason code).
+TOKEN_READABLE_REFUSAL = 'supervisor token readable by the tunnel user'
+TOKEN_PROBE = ("import sys\n"
+               "try:\n"
+               "    open(sys.argv[1], 'rb').close()\n"
+               "except (PermissionError, FileNotFoundError, NotADirectoryError):\n"
+               "    raise SystemExit(3)\n"
+               "raise SystemExit(0)\n")
+
+
+def uid_may_read(path: Path, uid: int, gid: int, *, lstat: Any = os.lstat) -> bool:
+    """Mode bits only: could ``uid``/``gid`` (no supplementary groups) open ``path`` for reading?
+
+    A missing folder or file on the way means no. A symbolic link, a file that is not regular, or a step that
+    cannot be checked counts as yes, because it cannot be proved otherwise."""
+    path = Path(path)
+    if not path.is_absolute():
+        return True
+    items = [Path(path.anchor)]
+    for part in path.parts[1:]:
+        items.append(items[-1] / part)
+    for item in items:
+        try:
+            info = lstat(item)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode):
+            return True
+        last = item == items[-1]
+        if last and not stat.S_ISREG(info.st_mode):
+            return True
+        if uid == 0:
+            continue
+        if info.st_uid == uid:
+            bits = (info.st_mode >> 6) & 7
+        elif info.st_gid == gid:
+            bits = (info.st_mode >> 3) & 7
+        else:
+            bits = info.st_mode & 7
+        if not bits & (4 if last else 1):
+            return False
+    return True
+
+
+def token_probe(path: Path, *, uid: int = UID, gid: int = GID, run: Any = subprocess.run) -> str:
+    """Try to open ``path`` as ``uid``/``gid``: 'unreadable', 'readable' or 'unproven'. Never raises."""
+    try:
+        proc = run([sys.executable or '/usr/local/bin/python3', '-I', '-S', '-B', '-c', TOKEN_PROBE, str(path)],
+                   user=uid, group=gid, extra_groups=[], env={'PATH': '/usr/local/bin:/usr/bin:/bin'}, cwd='/',
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=5, check=False)
+    except Exception:
+        return 'unproven'
+    return {3: 'unreadable', 0: 'readable'}.get(getattr(proc, 'returncode', None), 'unproven')
+
+
+def check_supervisor_token_private(*, env_dir: Path | None = None, may_read: Any = None, probe: Any = None) -> None:
+    """Refuse (AdmissionError) unless UID 10001 provably cannot read the Supervisor token file."""
+    path = (S6_CONTAINER_ENV if env_dir is None else env_dir) / 'SUPERVISOR_TOKEN'
+    may_read = uid_may_read if may_read is None else may_read  # resolved at call time, like the paths
+    probe = token_probe if probe is None else probe
+    try:
+        readable = may_read(path, UID, GID)
+    except Exception:
+        readable = True
+    if readable is not False or probe(path) != 'unreadable':
+        raise AdmissionError(TOKEN_READABLE_REFUSAL)
 
 
 def ha_bridge_http(method: str, path: str, body: Any = None, *, opener: Any = None,
@@ -789,8 +905,16 @@ def ha_bridge_target(requested: str, ceiling: str, current: str) -> tuple[str, s
     return strictest(current, ceiling), reason
 
 
-def ha_effective_payload(view: Any, reason: str, stamp: str, health: dict[str, Any] | None = None) -> dict[str, Any]:
-    """The exact body POSTed to sensor.house_brain_ai_kill_switch_effective (0.1.11-dev: plus ``health``)."""
+APP_MODES = ('claude_only', 'tunnel')
+
+
+def ha_effective_payload(view: Any, reason: str, stamp: str, health: dict[str, Any] | None = None,
+                         mode: str | None = None) -> dict[str, Any]:
+    """The exact body POSTed to sensor.house_brain_ai_kill_switch_effective (0.1.11-dev: plus ``health``).
+
+    0.1.13-dev: plus ``mode`` (``claude_only`` or ``tunnel``: which code paths this App runs; None when not
+    given; MB-FABRIC-144 A4) and ``version`` (this App's own version; MB-EXT-19). Both are constant for an App
+    lifetime, so they add no Home Assistant history rows, and neither changes the state."""
     ok = type(view) is dict and view.get('fail_closed') is False and view.get('effective_state') in _KS_RANK
     generation = view.get('generation') if type(view) is dict else None
     return {'state': view['effective_state'] if ok else 'FULL_STOP',
@@ -798,17 +922,24 @@ def ha_effective_payload(view: Any, reason: str, stamp: str, health: dict[str, A
                            'updated_at': stamp, 'friendly_name': HA_BRIDGE_FRIENDLY_NAME,
                            **(health if health is not None else
                               {'edge_heartbeat': HEARTBEAT_OFF, 'edge_heartbeat_ok_at': None,
-                               'edge_heartbeat_age_s': None})}}
+                               'edge_heartbeat_age_s': None}),
+                           'mode': mode if mode in APP_MODES else None, 'version': APP_VERSION}}
 
 
 def ha_bridge_cycle(ceiling: str, *, publish_view: bool = True, http: Any = None, store_dir: Path | None = None,
-                    view: Path | None = None, root: Path | None = None, now: float | None = None) -> dict[str, Any]:
+                    view: Path | None = None, root: Path | None = None, now: float | None = None,
+                    mode: str | None = None) -> dict[str, Any]:
     """One bridge pass: read the selector, apply it to the #56 store, publish the effective state.
 
     Store writes go only through KillSwitchStore.transition (hash chain, staged recovery, authority checks)
     as OWNER_LOCAL_UI. HA errors never loosen: the stored state is kept. A fail-closed store is never
     loosened here (restart or repair fixes it). A publish failure changes nothing on the AI side.
     Raises only HaBridgeAllowlistError (a programming error); everything else is a reason code.
+
+    0.1.13-dev (MB-FABRIC-144 A6): when the view is missing although nothing changed, the chain verifies and the
+    store, the App option ceiling and the tile all agree on the current state, the view is published again, so
+    tunnel reads recover without a restart. It is never republished while Home Assistant does not answer, while
+    the store fails closed, or in a repair start (``publish_view`` off); it only ever shows the store's state.
     """
     store_dir = KS_STORE if store_dir is None else store_dir
     view = KS_VIEW if view is None else view
@@ -853,8 +984,28 @@ def ha_bridge_cycle(ceiling: str, *, publish_view: bool = True, http: Any = None
                             pass
                         reason = 'HA_BRIDGE_TRANSITION_FAILED'
                         result['reason'] = reason
+            elif (requested == 'FULL_STOP' and before.get('fail_closed') is False
+                    and not tile_stop_latched(store._load_log())):
+                # MB-FABRIC-144 A1: the store is already FULL_STOP for another reason (genesis, the App option, a
+                # repair) and the tile now says FULL_STOP too. Record the tile's stop once, same state, so a later
+                # start keeps it until the tile lifts it. It can never loosen anything.
+                try:
+                    record = store.transition(state='FULL_STOP', actor_class='OWNER_LOCAL_UI',
+                                              actor_ref=HA_BRIDGE_ACTOR_REF, reason_code='OWNER_ROUTINE', now=stamp)
+                    result['transition'] = 'FULL_STOP'
+                    if publish_view and not os.path.lexists(view):
+                        publish_kill_switch_view(store, view)
+                    emit('HA_BRIDGE_APPLIED', state='FULL_STOP', generation=record['generation'])
+                except Exception:
+                    try:
+                        _remove_path(view)
+                    except OSError:
+                        pass
+                    result['reason'] = 'HA_BRIDGE_TRANSITION_FAILED'
+            elif publish_view and before.get('fail_closed') is False and not os.path.lexists(view):
+                result['view_republished'] = republish_missing_view(store, view, before, stamp)
         after = store.read_view(stamp)
-        payload = ha_effective_payload(after, result['reason'], stamp, heartbeat_health(clock))
+        payload = ha_effective_payload(after, result['reason'], stamp, heartbeat_health(clock), mode)
         result['effective'], result['generation'] = payload['state'], payload['attributes']['generation']
         try:
             result['publish_status'] = ha_bridge_call(http, 'POST', HA_EFFECTIVE_PATH, payload)[0]
@@ -883,6 +1034,31 @@ def ha_bridge_cycle(ceiling: str, *, publish_view: bool = True, http: Any = None
     except Exception:
         result['reason'] = 'HA_BRIDGE_CYCLE_FAILED'
     return result
+
+
+def republish_missing_view(store: Any, view: Path, before: dict[str, Any], stamp: str) -> bool:
+    """Publish the view again only if the whole chain verifies and still ends at the record ``before`` showed.
+
+    Any doubt leaves the view withdrawn (the MCP child keeps reading FULL_STOP). Never raises."""
+    try:
+        summary = store.verify()
+        again = store.read_view(stamp)
+        if (summary.get('state_file_matches_head') is not True
+                or summary.get('head_record_sha256') != before.get('record_sha256')
+                or again.get('fail_closed') is not False
+                or again.get('record_sha256') != before.get('record_sha256')
+                or again.get('effective_state') != before.get('effective_state')):
+            return False
+        publish_kill_switch_view(store, view)
+        emit('HA_BRIDGE_APPLIED', state=str(again['effective_state']), generation=again['generation'],
+             view='published again')
+        return True
+    except Exception:
+        try:
+            _remove_path(view)
+        except OSError:
+            pass
+        return False
 
 
 def _bridge_log_key(result: dict[str, Any]) -> tuple[Any, ...]:
@@ -1256,6 +1432,13 @@ def main() -> int:
         if not value['enabled']:
             raise AdmissionError('DISABLED')
         verify(ROOT)
+        # 0.1.13-dev: which code paths this lifetime runs, shown on the tile sensor (`mode`, MB-FABRIC-144 A4).
+        app_mode = 'claude_only' if value['claude_only'] else 'tunnel'
+        if app_mode == 'tunnel':
+            # MB-FABRIC-144 A2: before any tunnel start (bridge on or off: the token is in the container
+            # either way), UID 10001 must not be able to read the Supervisor token. Claude-only starts no
+            # UID 10001 process.
+            check_supervisor_token_private()
         with lifetime_claim(POLICY):
             consume_start(POLICY, time.monotonic())
             HOME.mkdir(mode=0o700, exist_ok=True)
@@ -1272,7 +1455,8 @@ def main() -> int:
             if value['kill_switch_repair']:
                 repair_kill_switch()
             else:
-                apply_kill_switch(value['kill_switch'])
+                # MB-FABRIC-144 A1: with the tile bridge on, a tile FULL_STOP is lifted only from the tile.
+                apply_kill_switch(value['kill_switch'], tile_latch=value['ha_bridge'])
             bridge_stop = threading.Event()
             try:
                 if value['ha_bridge']:
@@ -1280,7 +1464,8 @@ def main() -> int:
                     # publishes no view (as repair_kill_switch). First pass before the heartbeat or the child.
                     repair = value['kill_switch_repair']
                     start_ha_bridge(bridge_stop, 'FULL_STOP' if repair else value['kill_switch'],
-                                    publish_view=not repair)
+                                    publish_view=not repair,
+                                    cycle=functools.partial(ha_bridge_cycle, mode=app_mode))
                 if value['claude_only']:
                     emit('CLAUDE_ONLY_HEARTBEAT_STARTING')
                     code = run_heartbeat_only(value['perimeter_heartbeat_url'], value['perimeter_heartbeat_key'])

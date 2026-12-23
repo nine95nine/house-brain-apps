@@ -8,7 +8,6 @@ profile house_brain_engineering_observer flags=(attach_disconnected,mediate_dele
   network inet stream,
   network inet6 stream,
 
-  /run.sh rix,
   /usr/local/bin/python3 rix,
   /usr/local/bin/python3.14 rix,
   /opt/house-brain-engineering-observer/ r,

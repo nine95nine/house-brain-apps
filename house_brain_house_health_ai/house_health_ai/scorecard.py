@@ -10,8 +10,18 @@ eligible for its own owner pop-up; a failed bar keeps the YAML package live.
 0.1.2 (MB-FABRIC-153 A2) tightened the room, due-date and UPS bars to the per-cell retirement card of
 docs/validation/AI_FAMILY_LEFTOVERS_DESIGN_REVIEW_2026-11-15.md §7 D: a pooled median, one day of due dates or
 one scored power cut could read MET on too little evidence. The pooled median is still shown, never used as the bar.
+
+0.1.3 (MB-FABRIC-181, the data retention rule): every scorecard result is kept for good, archive first. Each finished
+outage episode and each scored UPS prediction is written to the `scorecard_kept` table (append only, one row per
+result, never updated or deleted) and read back; the bars read the table. The short lists in the `kv` `scorecard`
+book stay as a rollback copy for 0.1.2 (last 200 episodes, last 50 scores), and an entry leaves them only when its
+kept row has been read back unchanged. A room or due-date day leaves the 21-day book the same way: kept and read
+back first, or it stays in the book. A failed write trims nothing and is shown on /status.
 """
+import json
 import math
+import sqlite3
+import time
 from statistics import median
 
 from .entities import PERIODS, ROOMS
@@ -27,7 +37,9 @@ ROOM_DAY_SAMPLES = 18      # hourly samples a full day needs, for every room
 PM_DAYS = 14
 UPS_EVENTS = 3
 KEEP_DAYS = 21
-KEEP_EPISODES = 200
+KEEP_EPISODES = 200        # rollback copy for 0.1.2 in the kv book; the kept table holds every episode
+KEEP_SCORES = 50           # rollback copy for 0.1.2 in the kv book; the kept table holds every score
+KINDS = ('outage_episode', 'ups_score', 'room_day', 'due_dates_day')
 
 
 def period_of_hour(hour):
@@ -41,12 +53,90 @@ def percentile(values, q):
     return ordered[min(len(ordered) - 1, max(0, math.ceil(q * len(ordered)) - 1))]
 
 
+def _text(value):
+    return json.dumps(value, allow_nan=False, sort_keys=True, separators=(',', ':'))
+
+
+def _key(value):
+    """A time stamp as the table's key text (the same float always gives the same text)."""
+    return repr(float(value))
+
+
+class Kept:
+    """The `scorecard_kept` table (0.1.3, MB-FABRIC-181): scorecard results kept for good. Append only: a row is
+    written once (INSERT OR IGNORE) and never updated or deleted. `keep` is True only when the row read back is
+    exactly the value given, so a caller may let go of its own copy only then (archive first)."""
+
+    def __init__(self, db):
+        self.db = db
+        self.db.execute('CREATE TABLE IF NOT EXISTS scorecard_kept (kind TEXT NOT NULL, key TEXT NOT NULL, '
+                        'row TEXT NOT NULL, kept_at REAL NOT NULL, PRIMARY KEY(kind, key))')
+        self.db.commit()
+        self.failure = None
+
+    def keep(self, kind, key, value):
+        payload = _text(value)
+        try:
+            with self.db:
+                self.db.execute('INSERT OR IGNORE INTO scorecard_kept VALUES (?,?,?,?)',
+                                (kind, str(key), payload, time.time()))
+        except sqlite3.Error as error:
+            self.failure = {'kind': kind, 'error': type(error).__name__, 'at': int(time.time())}
+            return False
+        return self.has(kind, key, value)
+
+    def has(self, kind, key, value):
+        row = self.db.execute('SELECT row FROM scorecard_kept WHERE kind=? AND key=?', (kind, str(key))).fetchone()
+        return row is not None and row[0] == _text(value)
+
+    def rows(self, kind):
+        return [json.loads(r[0]) for r in self.db.execute('SELECT row FROM scorecard_kept WHERE kind=?', (kind,))]
+
+    def counts(self):
+        found = dict(self.db.execute('SELECT kind, COUNT(*) FROM scorecard_kept GROUP BY kind').fetchall())
+        return {kind: found.get(kind, 0) for kind in KINDS}
+
+
+def _rollback_copy(kept, kind, field, items, limit):
+    """The 0.1.2 list, cut to its limit only when every entry that leaves it is kept and reads back unchanged."""
+    drop = items[:-limit] if len(items) > limit else []
+    if all(kept.has(kind, _key(item[field]), item) for item in drop):
+        return items[-limit:]
+    return items
+
+
+def _merged(kept, kind, field, items):
+    """Every kept result, plus any the table could not take (a failed write), each once, oldest first."""
+    rows = {_key(r[field]): r for r in kept.rows(kind)}
+    for item in items:
+        rows.setdefault(_key(item[field]), item)
+    return sorted(rows.values(), key=lambda r: r[field])
+
+
 class Scorecard:
     def __init__(self, store):
         self.store = store
         self.book = store.get('scorecard', {'rooms': {}, 'episodes': [], 'pm': {}, 'ups': {'prediction': None,
                                                                                            'scored': []},
                                             'noa_port': {'same': 0, 'different': 0, 'last_different': []}})
+        self.kept = Kept(store.db)
+        # Archive first: what the book holds (0.1.2's lists, or entries a rollback added) is kept at every start.
+        for record in self.book['episodes']:
+            self.kept.keep('outage_episode', _key(record['start']), record)
+        for score in self.book['ups']['scored']:
+            self.kept.keep('ups_score', _key(score['event_start']), score)
+
+    def episodes(self):
+        return _merged(self.kept, 'outage_episode', 'start', self.book['episodes'])
+
+    def scored(self):
+        return _merged(self.kept, 'ups_score', 'event_start', self.book['ups']['scored'])
+
+    def _trim_days(self, section, kind):
+        """A day beyond KEEP_DAYS leaves the book only once it is kept and reads back unchanged."""
+        for old in sorted(self.book[section])[:-KEEP_DAYS]:
+            if self.kept.keep(kind, old, self.book[section][old]):
+                self.book[section].pop(old)
 
     def save(self):
         self.store.put('scorecard', self.book)
@@ -62,8 +152,7 @@ class Scorecard:
             if key in rows or view.get('baseline') is None or theirs is None:
                 continue
             rows[key] = round(abs(view['baseline'] - theirs), 3)
-        for old in sorted(self.book['rooms'])[:-KEEP_DAYS]:
-            self.book['rooms'].pop(old)
+        self._trim_days('rooms', 'room_day')
 
     def _full(self, day):
         """True when every room has at least ROOM_DAY_SAMPLES hourly samples on that day."""
@@ -113,13 +202,15 @@ class Scorecard:
             port['last_different'] = (port['last_different'] + [{'ours': ours, 'live': live[:40]}])[-5:]
 
     def episode(self, record):
-        self.book['episodes'] = (self.book['episodes'] + [record])[-KEEP_EPISODES:]
+        """A finished outage episode: kept for good first; the book keeps a short rollback copy."""
+        self.kept.keep('outage_episode', _key(record['start']), record)
+        self.book['episodes'] = _rollback_copy(self.kept, 'outage_episode', 'start',
+                                               self.book['episodes'] + [record], KEEP_EPISODES)
 
     # -- due dates ---------------------------------------------------------------------------------
     def pm(self, now, parity):
         self.book['pm'][local_day(now)] = parity
-        for old in sorted(self.book['pm'])[:-KEEP_DAYS]:
-            self.book['pm'].pop(old)
+        self._trim_days('pm', 'due_dates_day')
 
     def pm_report(self):
         days = list(self.book['pm'].values())
@@ -144,16 +235,18 @@ class Scorecard:
                         and e.get('projected_full_min') is not None and e.get('status') == 'MEASURED'), None)
             if nxt is not None:
                 error = abs(nxt['projected_full_min'] - pred['full_min']) / nxt['projected_full_min']
-                book['scored'] = (book['scored'] + [{'event_start': nxt['start'], 'predicted': pred['full_min'],
-                                                     'measured': nxt['projected_full_min'],
-                                                     'within': error <= PREDICTION_TOLERANCE}])[-50:]
+                score = {'event_start': nxt['start'], 'predicted': pred['full_min'],
+                         'measured': nxt['projected_full_min'], 'within': error <= PREDICTION_TOLERANCE}
+                self.kept.keep('ups_score', _key(score['event_start']), score)
+                book['scored'] = _rollback_copy(self.kept, 'ups_score', 'event_start', book['scored'] + [score],
+                                                KEEP_SCORES)
                 pred = None
         if pred is None and not view.get('on_battery_now'):
             pred = {'made_at': now, 'full_min': predicted}
         book['prediction'] = pred
 
     def ups_report(self):
-        scored = self.book['ups']['scored']
+        scored = self.scored()
         if not scored:
             return {'scored': 0, 'status': 'WAITING', 'prediction': self.book['ups']['prediction']}
         last = scored[-UPS_EVENTS:]
@@ -164,8 +257,9 @@ class Scorecard:
 
     def report(self, now):
         port = self.book['noa_port']
-        return {'rooms': self.rooms_report(now), 'outage': {**outage_scorecard(self.book['episodes']),
-                                                              'last': self.book['episodes'][-5:]},
+        episodes = self.episodes()
+        return {'rooms': self.rooms_report(now), 'outage': {**outage_scorecard(episodes), 'last': episodes[-5:]},
                 'noa_port_minutes': {'same': port['same'], 'different': port['different'],
                                      'last_different': port['last_different']},
-                'due_dates': self.pm_report(), 'ups': self.ups_report()}
+                'due_dates': self.pm_report(), 'ups': self.ups_report(),
+                'kept_for_good': {**self.kept.counts(), 'last_failure': self.kept.failure}}

@@ -2,12 +2,22 @@
 
 ## Current scope
 
-The target is the owner's existing aarch64 HAOS Pi. The App is an internal candidate,
-not an installation instruction. It has not been built or executed as a container,
-and it has not been tested as a complete ARM64 App, under Supervisor or on the Pi.
-The locked ARM64 native tunnel-client parent has now passed 16 scenarios under
-recovered QEMU with a host x86-64/Python 3.13.5 child. This closes native-parent
-execution only; it does not establish target Python/base/native-s6 parity.
+**What runs on the house today (0.1.13-dev text).** The App is installed on the owner's aarch64 HAOS Pi from the
+House Brain Apps store (0.1.12-dev since 2026-12-15). It runs in **Claude-only mode** (`claude_only` on) with the
+Home Assistant tile bridge on (`ha_bridge`): every 60 s it sends Cloudflare the signed kill-switch heartbeat, and every
+30 s it reads the kill-switch tile and writes its three status sensors. In this mode the ChatGPT tunnel program and the
+MCP child never start, so the tunnel paths below (the Broker reads, the UID 10001 processes) do not run on the house.
+The tile sensor's `mode` attribute (0.1.13-dev) shows which mode runs. The App cannot switch, set or move anything in
+the house.
+
+**What `-dev` means here.** `-dev` is this App's pre-release label. Home Assistant orders `0.1.13-dev` below a plain
+`0.1.13`, and the House Brain Maintenance App treats any pre-release as "never install by itself, never ask on the
+phone": an AI Access update waits on the Maintenance page until the owner installs it. For the App that holds the AI
+kill switch that is the protection the owner wants, so the label stays even though the App is in daily use.
+
+**The tunnel path (history, still not commissioned).** The locked ARM64 native tunnel-client parent passed 16 scenarios
+under recovered QEMU with a host x86-64/Python 3.13.5 child. That closes native-parent execution only; it does not
+establish target Python/base/native-s6 parity for the tunnel, which has never run on the Pi.
 
 ## Configuration and secrets
 
@@ -49,6 +59,15 @@ no action class that needs it.
   `OWNER_LOCAL_UI` transition (`actor_ref` `ha-app-options`, reason `OWNER_ROUTINE`).
   An unchanged option writes no record. A change takes effect at the next App start
   (or, with `ha_bridge` on, the tile can tighten or reopen it within 30 s; see below).
+- **A tile stop is lifted only from the tile (0.1.13-dev).** With `ha_bridge` on, if the
+  store has stayed `FULL_STOP` since the tile set `FULL_STOP`, a start does not apply a
+  looser option: the store stays `FULL_STOP`, no record is written in the option's
+  name, and the Log shows `KILL_SWITCH_APPLIED` with `state` `FULL_STOP` and `held`. The
+  next bridge pass that reads `READ_ONLY` from the tile reopens it (recorded as the
+  tile). A later `FULL_STOP` from the option or a repair does not lift the tile's stop.
+  If the store was already `FULL_STOP` for another reason when the tile says
+  `FULL_STOP`, the bridge records the tile's stop once (same state). A store that does
+  not resolve under a tile stop is left as it is (no view, `FULL_STOP`) for the repair.
 - The wrapper then publishes a root-owned read-only copy (0755 directory, 0644 files)
   at `/run/house-brain-ai-kill-switch`. The MCP child (UID 10001) can read it but not
   change it, and it never receives write access to the store.
@@ -124,6 +143,10 @@ The tile can always stop the AI. It can only allow the AI up to what the App set
 Its state is what really applies (`FULL_STOP` or `READ_ONLY`). Its attributes say why (`reason_code`),
 the record number (`generation`) and when (`updated_at`). Your tile's status sensor then shows that
 state instead of `NOT_CONNECTED`. No Home Assistant YAML change is needed.
+Since 0.1.13-dev it also carries `mode` (`claude_only` or `tunnel`: which parts of the App run) and
+`version` (this App's own version, so an install can be read back from the App itself). Neither ever
+changes the state. The read-only House Brain connection exports them only once its read policy lists
+them.
 
 **Is the heartbeat getting through? (0.1.11-dev)** The same sensor also shows the heartbeat to Cloudflare:
 `edge_heartbeat` (the newest result; `HEARTBEAT_ACCEPTED` is good), `edge_heartbeat_ok_at` (the last accepted
@@ -177,18 +200,23 @@ the store's normal rules (staged recovery, chain checks). An unchanged tile writ
 heartbeat reads that store, so a tile `FULL_STOP` reaches the Cloudflare checkpoint with the next
 heartbeat (within about 1 minute) and blocks within the 5-minute staleness bound at worst. The MCP
 child's read-only view is republished after each change, so the ChatGPT tunnel path stops too. The
-first check runs at App start, before the heartbeat and before the tunnel.
+first check runs at App start, before the heartbeat and before the tunnel. Since 0.1.13-dev a pass that
+finds the view missing, while the whole chain verifies and the store, the App setting and the tile all
+agree, publishes it again (the Log shows `HA_BRIDGE_APPLIED` with `view`); never while Home Assistant
+is silent, the store fails closed, or in a repair start.
 
 **What it may touch (enforced in code).** The bridge uses the Supervisor-provided token for exactly
-two calls, and nothing else:
+four calls (two since 0.1.3-dev, three since 0.1.5-dev, four since 0.1.6-dev), and nothing else:
 - `GET http://supervisor/core/api/states/input_select.house_brain_ai_kill_switch` (read the tile);
-- `POST http://supervisor/core/api/states/sensor.house_brain_ai_kill_switch_effective` (write the sensor).
+- `POST http://supervisor/core/api/states/sensor.house_brain_ai_kill_switch_effective` (write the sensor);
+- `POST http://supervisor/core/api/states/sensor.house_brain_ai_connectors` (the connector heads-up);
+- `POST http://supervisor/core/api/states/sensor.house_brain_ai_activity` (the weekly AI activity).
 
 Any other call is a programming error that stops before anything is sent. There is no service call,
 no other entity and no device control (`CONTROL_AUTHORITY=NONE`). A test fails on any other path, and a
 static test fails on any other `/api/` path in the App source. Requests use no proxy and no redirects,
-and time out after 5 s. The token is never logged. Cost: two local calls every 30 s, inside the house;
-no Cloudflare writes are added.
+and time out after 5 s. The token is never logged. Cost: up to four local calls every 30 s, inside the
+house; no Cloudflare writes are added.
 
 **Turning it off.** Set `ha_bridge` off and restart (or reinstall 0.1.2-dev). The tile status goes back
 to `NOT_CONNECTED`; the AI side keeps its stored state.
@@ -197,7 +225,13 @@ to `NOT_CONNECTED`; the AI side keeps its stored state.
 
 Outbound destinations are fixed in trusted code: OpenAI and the accepted Broker.
 Since 0.1.3-dev the App requests `homeassistant_api` (owner approval 2026-10-10), used only by the
-opt-in `ha_bridge` for the two calls above; with `ha_bridge` off no Home Assistant call is made.
+opt-in `ha_bridge` for the four calls above; with `ha_bridge` off no Home Assistant call is made.
+That token can reach the whole Core API, and the four-call limit lives in this wrapper. So since
+0.1.13-dev every tunnel start (with `ha_bridge` on or off) first proves that UID 10001 cannot read
+the token file `/run/s6/container_environment/SUPERVISOR_TOKEN`: by the permissions of every folder
+on the way and of the file, and by really trying to open it as UID 10001. Anything but a clean
+"cannot read" refuses the start (exit 78, Log `supervisor token readable by the tunnel user`).
+Claude-only mode starts no UID 10001 process and does not run this check.
 No Supervisor, Auth, Docker, USB/serial/hardware or host-namespace
 permissions, mapped HA directories, ingress or published ports are requested.
 AppArmor stays enabled. Vendor health uses a private Unix socket, not a TCP
@@ -287,6 +321,11 @@ backup/secret handling; representative endurance; release/authority synchronizat
 an owner runbook for repairing a kill-switch store that no longer verifies.
 Real account setup and the one bounded hosted acceptance require separate approval.
 
-Rollback now is reverting this branch candidate. Nothing has been installed in the
-household. A future approved rollback would stop/remove only this new App; the
-accepted Broker, Observer, Maintenance Phase A and physical systems remain untouched.
+These gates are for the tunnel path, which has never run on the house. The Claude-only
+heartbeat and tile bridge are installed and in daily use (0.1.12-dev since 2026-12-15).
+Rollback of an App update: the previous version's source on `main` is the rollback
+source (published again to the House Brain Apps store), or the App backup Home Assistant
+can take before an update. It touches only this App; the accepted Broker,
+Observer, Maintenance and physical systems remain untouched. The kill-switch store in
+`/data` is kept across versions; 0.1.13-dev writes no new kind of record, so an older
+version reads it unchanged.

@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.1.13-dev
+
+Fixes from the full review of the installed 0.1.12-dev (2026-12-23; Master Backlog MB-FABRIC-144 and MB-EXT-19; record
+`docs/validation/AI_ACCESS_0_1_13_DEV_DESIGN_REVIEW_2026-12-23.md`). Every change is stricter than or equal to 0.1.12-dev:
+nothing opens AI access that 0.1.12-dev kept closed.
+- **Your tile stop now survives a restart.** If you set the kill-switch tile to `FULL_STOP` and this App restarts while
+  Home Assistant is not answering yet (a reboot), 0.1.12-dev briefly reopened `READ_ONLY` from the App setting and
+  recorded it as if you had changed that setting. Now a tile stop is lifted only from the tile: the App stays at
+  `FULL_STOP`, writes nothing in the App setting's name, and opens again only when the tile itself says `READ_ONLY`.
+  If the store was already stopped for another reason when you set the tile to `FULL_STOP`, the tile's stop is recorded
+  once (same state), so it holds too. With `ha_bridge` off nothing reads the tile and the App setting decides, as before.
+- **The tile sensor says which mode runs and which version.** `sensor.house_brain_ai_kill_switch_effective` gains `mode`
+  (`claude_only` on your house, or `tunnel`) and `version` (this App's own version). Both never change the state. The
+  read-only House Brain connection shows them only after its read policy lists them (a separate follow-up).
+- **Before the ChatGPT tunnel can ever start,** the App proves that the tunnel's user cannot read the Home Assistant key
+  this App is given (by its file permissions and by really trying to open it as that user), and refuses to start the
+  tunnel otherwise. On your house the tunnel is off (Claude-only), so nothing changes there today.
+- **A missing kill-switch copy is put back.** If the read-only copy the tunnel's reader uses went missing while the
+  kill-switch record is healthy and the tile and the App setting agree with it, the next 30-second pass publishes it
+  again instead of waiting for a restart. It never does this while Home Assistant is silent or the record is damaged.
+- **Pages tell the truth.** README, DOCS and the App description describe the App as installed (four Home Assistant
+  calls, all to this App's own tile and sensors) and say what `-dev` means: a pre-release label that keeps the
+  Maintenance App from ever installing an AI Access update by itself; you install it from the Maintenance page.
+- **Version:** the User-Agent is `house-brain-ai-access/0.1.13-dev`.
+- **Unchanged:** the four Home Assistant calls, the App setting as the ceiling, `ARMED_NORMAL` refused, the heartbeat
+  (body, signature, cadence, URL rule), the runtime (byte-identical, same `MANIFEST_SHA`), every permission flag and
+  every default (`enabled: false`, `kill_switch: FULL_STOP`).
+- **Anything to watch:** after the install, the tile sensor should show `mode: claude_only` and `version: 0.1.13-dev`
+  in Home Assistant, and the kill switch should read as before (`READ_ONLY` on your house).
+
 ## 0.1.12-dev
 
 - Adds compatibility with the exact Broker 0.6.2 release candidate for the existing status, platform and backup reads. The previous qualified Broker versions stay accepted.

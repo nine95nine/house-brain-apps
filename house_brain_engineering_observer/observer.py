@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""House Brain Engineering Observer v0.2.2 (App package 0.2.4).
+"""House Brain Engineering Observer, App package 0.2.6 (publisher wire identity ``observer_version`` 0.2.2).
+
+The package version (``PACKAGE_VERSION``, config.yaml) moves with every release; the wire identity stays
+0.2.2 because the live Maintenance Broker accepts only listed values (DOCS.md "Versions").
 
 Read-only by architecture:
 - Supervisor API role: default/info only.
@@ -24,10 +27,13 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from observer_source import TARGET_ID, inspect_target
 from observer_supervisor import (
+    BROKER_HOST,  # noqa: F401 - re-exported: the one pinned host (tests, validators)
+    BROKER_REQUESTS,
     JSON_DECODE_ERRORS,
     TRANSPORT_ERRORS,
     addon_info_by_slugs,
     bool_or_none,
+    broker_host_is_pinned,
     control_char_audit,
     derive_backup_readiness,
     derive_jobs,
@@ -43,6 +49,8 @@ from observer_supervisor import (
 
 SCHEMA = "house_brain_maintenance_snapshot.v1"
 OBSERVER_VERSION = "0.2.2"
+# App package version (config.yaml); logged at start, never sent on the wire (MB-FABRIC-148 A3).
+PACKAGE_VERSION = "0.2.6"
 SOURCE_INSTANCE = "house-brain-primary"
 TARGET_SLUGS = ("local_house_brain_njspc_aquarite", "house_brain_njspc_aquarite")
 STATE_PATH = Path("/data/observer-state.json")
@@ -117,6 +125,9 @@ def validate_broker_url(broker_url: Any) -> str:
     if parsed.path != BROKER_PATH or not hostname:
         raise RuntimeError("broker_url_path_invalid")
     if not BROKER_HOST_RE.fullmatch(hostname):
+        raise RuntimeError("broker_url_host_not_allowlisted")
+    # 0.2.6 (MB-FABRIC-148 A1): the same worker name on another Cloudflare account is refused.
+    if not broker_host_is_pinned(hostname):
         raise RuntimeError("broker_url_host_not_allowlisted")
     if port not in (None, 443):
         raise RuntimeError("broker_url_port_not_allowlisted")
@@ -316,6 +327,7 @@ def publish(url: str, key: str, payload: dict[str, Any], *, opener=_BROKER_OPENE
             "User-Agent": f"house-brain-engineering-observer/{OBSERVER_VERSION}",
         },
     )
+    BROKER_REQUESTS.add("publish")  # 0.2.6 (MB-FABRIC-148 A2): every attempt is one Broker request
     try:
         with opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             if response.status not in (200, 202, 204):
@@ -324,6 +336,10 @@ def publish(url: str, key: str, payload: dict[str, Any], *, opener=_BROKER_OPENE
         raise RuntimeError(f"broker_http_{err.code}") from err
     except TRANSPORT_ERRORS as err:  # GAP-91-01/06: protocol errors contained, timeout split out
         raise RuntimeError(f"broker_{transport_error_code(err)}") from err
+
+
+def _requests_today() -> int:
+    return sum(BROKER_REQUESTS.today().values())
 
 
 def run_iteration(
@@ -344,11 +360,16 @@ def run_iteration(
         publish(broker_url, write_key, snapshot)
         print(
             f"maintenance_publish=accepted sequence={sequence} "
-            f"complete={str(snapshot['data_quality']['complete']).lower()}",
+            f"complete={str(snapshot['data_quality']['complete']).lower()} "
+            f"broker_requests_today={_requests_today()}",
             flush=True,
         )
     except RuntimeError as err:
-        print(f"maintenance_publish=failed sequence={sequence} reason={err}", flush=True)
+        print(
+            f"maintenance_publish=failed sequence={sequence} reason={err} "
+            f"broker_requests_today={_requests_today()}",
+            flush=True,
+        )
 
 
 def main(read_worker_alive: Callable[[], bool] | None = None) -> int:
@@ -363,7 +384,7 @@ def main(read_worker_alive: Callable[[], bool] | None = None) -> int:
         return 2
 
     print(
-        f"observer_started version={OBSERVER_VERSION} schema={SCHEMA} "
+        f"observer_started version={OBSERVER_VERSION} package={PACKAGE_VERSION} schema={SCHEMA} "
         "authority=read_only supervisor_role=default",
         flush=True,
     )

@@ -1,6 +1,8 @@
-# House Brain Engineering Observer v0.2.2
+# House Brain Engineering Observer
 
-Least-privilege local half of the House Brain Engineering Read Gateway.
+App package version 0.2.6. Least-privilege local half of the House Brain Engineering Read Gateway.
+The snapshots it sends still say `observer_version` `0.2.2`, the wire format the Maintenance Broker
+accepts; DOCS.md "Versions" explains the two numbers.
 
 ## Authority
 
@@ -14,6 +16,9 @@ This App observes engineering state only. It deliberately has:
 - no arbitrary shell-command interface;
 - no App start/stop/restart/update/install/uninstall calls;
 - no entity/service-call or physical authority.
+
+It sends only to the owner's own Maintenance Broker (`house-brain-maintenance-broker.nine95nine.workers.dev`,
+pinned since 0.2.6); a worker of the same name on another Cloudflare account is refused.
 
 `boot: auto` is intentional so the read-only Observer recovers after HAOS reboot. This changes
 availability, not control authority.

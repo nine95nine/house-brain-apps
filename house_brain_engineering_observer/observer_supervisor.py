@@ -1,4 +1,9 @@
-"Read-only Supervisor info client and sanitizers for Engineering Observer v0.2."
+"""Read-only Supervisor info client, sanitizers and shared Broker helpers for the Engineering Observer.
+
+App package 0.2.6 (the publisher wire identity stays ``OBSERVER_VERSION`` 0.2.2; DOCS.md "Versions").
+0.2.6 (MB-FABRIC-148) adds the two helpers the snapshot publisher and the read worker share: the one
+account-pinned Broker host ``BROKER_HOST`` (A1) and the per-day Broker request counter (A2).
+"""
 
 from __future__ import annotations
 
@@ -7,6 +12,7 @@ from contextvars import ContextVar
 import http.client
 import json
 import re
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
@@ -26,6 +32,66 @@ SECRET_RE = re.compile(r"^[!-~]{32,512}$")
 # C0 controls and DEL: the Maintenance Broker (F2 control) rejects a whole snapshot carrying any.
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _monotonic = time.monotonic
+# App 0.2.6 (MB-FABRIC-148 A1): the owner's own Maintenance Broker. The worker-name shape check
+# (``BROKER_HOST_RE`` in observer.py and read_worker.py) stays as the first fence; the host must also
+# equal this account-pinned literal, so a worker of the same name on another Cloudflare account is
+# refused. It is the same literal the AI Access App and the Inventory Scout pin and the store privacy
+# gate allows (owner decision 2026-10-02 "Allow this one address");
+# contracts/house_brain_maintenance_broker_host.v1.json names every copy and a shared test keeps them equal.
+BROKER_HOST = "house-brain-maintenance-broker.nine95nine.workers.dev"
+
+
+def broker_host_is_pinned(hostname: object) -> bool:
+    """True only for the owner's account-pinned Broker host (any letter case)."""
+    return isinstance(hostname, str) and hostname.lower() == BROKER_HOST
+
+
+class DailyBrokerRequestCounts:
+    """App 0.2.6 (MB-FABRIC-148 A2): Broker requests sent today (UTC), by kind.
+
+    Every Broker request is one Cloudflare Worker request and one Durable Object request on the
+    owner's free daily allowance (contracts/cloudflare_free_plan_budget.v1.json). The counts are
+    measured here, not estimated: each publish log line carries today's total, and the first request
+    of a new UTC day logs the finished day's counts once. Thread-safe (the snapshot loop and the read
+    worker share one instance); counts live in memory only and restart at zero with the process.
+    """
+
+    KINDS = ("poll", "result", "publish")
+    LABELS = {"poll": "polls", "result": "results", "publish": "publishes"}
+
+    def __init__(self, clock: Callable[[], datetime] | None = None) -> None:
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._lock = threading.Lock()
+        self._day: str | None = None
+        self._counts = dict.fromkeys(self.KINDS, 0)
+
+    def add(self, kind: str) -> None:
+        if kind not in self.KINDS:
+            raise ValueError("unknown_broker_request_kind")
+        day = self._clock().astimezone(timezone.utc).date().isoformat()
+        finished: tuple[str, dict[str, int]] | None = None
+        with self._lock:
+            if self._day != day:
+                if self._day is not None:
+                    finished = (self._day, dict(self._counts))
+                self._day = day
+                self._counts = dict.fromkeys(self.KINDS, 0)
+            self._counts[kind] += 1
+        if finished is not None:
+            print(f"broker_requests_day={finished[0]} {self.format_counts(finished[1])}", flush=True)
+
+    def today(self) -> dict[str, int]:
+        day = self._clock().astimezone(timezone.utc).date().isoformat()
+        with self._lock:
+            return dict(self._counts) if self._day == day else dict.fromkeys(self.KINDS, 0)
+
+    @classmethod
+    def format_counts(cls, counts: dict[str, int]) -> str:
+        parts = " ".join(f"{cls.LABELS[kind]}={counts.get(kind, 0)}" for kind in cls.KINDS)
+        return f"{parts} total={sum(counts.get(kind, 0) for kind in cls.KINDS)}"
+
+
+BROKER_REQUESTS = DailyBrokerRequestCounts()
 
 
 class ResponseDeadlineExceeded(Exception):

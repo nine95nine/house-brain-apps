@@ -1,7 +1,7 @@
 name: "House Brain AI Access"
-version: "0.1.12-dev"
+version: "0.1.13-dev"
 slug: "house_brain_ai_access"
-description: "Private outbound MCP tunnel for three bounded House Brain engineering reads. Internal candidate; not live-qualified."
+description: "House end of the AI kill switch (Cloudflare heartbeat, Home Assistant tile) with an optional private MCP tunnel. Pre-release (-dev): updates are never installed automatically."
 arch:
   - aarch64
 startup: application

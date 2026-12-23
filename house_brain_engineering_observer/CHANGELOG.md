@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.6 — Sends only to your own Broker and asks it less often (2026-12-23)
+
+**What changed, in plain words:**
+
+- **Your Broker only.** The Observer now sends its key and its readings only to your own Maintenance
+  Broker on your Cloudflare account (`house-brain-maintenance-broker.nine95nine.workers.dev`).
+  Before, any Cloudflare account could have published a worker with the same name and it would have
+  been accepted. If the `broker_url` setting ever names another account, the Observer refuses to
+  start and its log says `broker_url_host_not_allowlisted`; nothing is sent.
+- **Fewer Cloudflare requests.** When nobody is asking it anything, the Observer now checks the
+  Broker for questions every 30 seconds instead of every 8. After any question it checks every
+  second for 5 minutes, so answers stay quick. At rest that is about 3,800 requests a day instead of
+  about 11,800, well inside the free allowance.
+- **Requests are counted.** Each "published" log line now ends with `broker_requests_today=<n>`, and
+  once a day the log shows the finished day's counts (`broker_requests_day=…`).
+- **Tidy-ups.** The help pages and file headers now name this package version and explain why the
+  data it sends still says `0.2.2`; the security profile no longer names the removed `run.sh`.
+
+**Why it helps:** your Broker key cannot be sent to a look-alike Broker, and the Observer uses much
+less of the free Cloudflare allowance.
+
+**Anything to watch:** after updating, the log should show `observer_started … package=0.2.6`, then
+`maintenance_publish=accepted`. If it shows `broker_url_host_not_allowlisted` instead, the
+Broker address setting is not your own Broker; nothing was sent. Unchanged: the lowest Home Assistant
+permission (`hassio_role: default`), the two kinds of reads it answers, and everything it sends.
+
 ## 0.2.5 — Store-ready: unused run.sh removed (2026-10-13)
 
 - remove the unused `run.sh` compatibility launcher and its two Dockerfile references (the

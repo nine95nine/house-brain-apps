@@ -1,4 +1,4 @@
-"""Allowlisted local-App source-custody inspection for Engineering Observer v0.1."""
+"""Allowlisted local-App source-custody inspection for the Engineering Observer, App package 0.2.6."""
 
 from __future__ import annotations
 
