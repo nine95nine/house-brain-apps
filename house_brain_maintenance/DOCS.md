@@ -773,6 +773,33 @@ has not answered for 6 hours while problems waited.
 - **When the AI reviewer is silent for days**, each morning summary says so ("AI reviewer silent for 3 days …"); with
   nothing else to report the line goes to the tracking issue only, not to your phone. Nothing installs by itself.
 
+## A damaged history database is urgent at once — from 0.9.75
+
+When Home Assistant's recorder finds its history database (`home-assistant_v2.db`) damaged, it renames it to
+`home-assistant_v2.db.corrupt.<time>` and starts an empty one. History and energy totals from before then are then
+missing from Home Assistant, though the set-aside file and the backups still hold them.
+
+- **One urgent problem, at the first check.** The recorder's own messages ("… is corrupt or malformed", "The system
+  will rename the corrupt database file …", "Unrecoverable sqlite3 database corruption detected …") become one
+  CRITICAL problem, `recorder:set_aside:<id>`, "Home Assistant set the history database aside", with one phone message
+  that comes through quiet hours. They are matched by the recorder's logger and its exact wording (Home Assistant
+  2026.12.2), not by line number, so a Core update that moves the code changes nothing. They no longer appear as
+  "Error from Recorder" warnings.
+- **A stopped recorder too.** "The recorder backlog queue reached the maximum size …" becomes
+  `recorder:stopped:<id>`, "Home Assistant stopped recording history" (nothing is recorded until Home Assistant
+  restarts).
+- **Once.** One push per damaged file: no four-hourly repeat and no "still not fixed after a week" push. A new damaged
+  file (a new set-aside name, or a second rename in the same Home Assistant run) is a new problem with its own push.
+- **Kept after a restart.** Home Assistant's log empties on restart, so Maintenance remembers each episode in its own
+  `recorder_db` record (with the set-aside file's name and time, also written to its audit log as
+  `RECORDER_DB_EPISODE`). The problem stays listed for three days after the last mention, then leaves without a
+  "fixed" message.
+- **No review can lower it.** The stored answer is a fixed rule ("needs a step by you: keep the set-aside file and the
+  backups; recovery is tracked on the tracking issue"). A "watch" or "harmless" review of it is not counted, no other
+  rule speaks about it and the free reviewer never drafts it, so it is never in the review queue.
+- **What it never does.** It reads the log list only. It never deletes, moves or repairs a database file and never
+  restarts anything. Putting the lost history back is a separate, owner-approved step (`tools/history_recovery`).
+
 ## Log errors keep their key across Home Assistant updates — from 0.9.74
 
 A Home Assistant log error used to be keyed by where Home Assistant wrote it: `log:<logger>:<file>:<line>`. A Core

@@ -38,6 +38,7 @@ from . import rules as RU
 from . import systemsai as SA
 from . import settingsline as SL                         # 0.9.63: the summary timing line
 from . import sentinel as SN                            # 0.9.71: a missed nightly report is pushed once
+from . import recorderdb as RDB                         # 0.9.75 MB-FABRIC-131: a damaged history database
 from .ha import AI_ACTIVITY_ENTITY, AI_CONNECTORS_ENTITY, AI_TILE_ENTITY, DEPLOYER_STATUS_ENTITY, INSPECTOR_SLUG, LOCAL_OBSERVER, ForbiddenCall, HAError, HomeAssistant, RE_SLUG
 from .journal import Journal
 
@@ -58,6 +59,11 @@ CREDENTIAL_SOURCES = ("credential", "credential_deployer", "credential_relay",  
                       "ai_activity")                                             # 0.9.17 weekly AI activity flags
 PUSH_ONCE_SOURCES = CREDENTIAL_SOURCES + (PR.STALL_SOURCE,)                      # 0.9.12 reviewer watchdog
 PUSH_ONCE_SOURCES += (SN.DUE_SOURCE,)          # 0.9.71 MB-COORD-23: nightly report missing at 7 AM (once per episode)
+# 0.9.75 MB-FABRIC-131 (live 2026-12-21: a damaged history database waited five hours as a "watch" log warning):
+# alerted at the first check that sees it (no second poll), first in line for the push, pushed one time only (no
+# 4-hourly repeat, no "a week open" push).
+FIRST_SIGHT_SOURCES = (RDB.SOURCE,)
+ONE_PUSH_SOURCES = (RDB.SOURCE,)
 RELAY_DOC = "relay_credential"
 RELAY_READ_EVERY = 20 * 3600       # the relay self-tests weekly; one read a day is plenty
 FIXED = "FIXED"
@@ -219,6 +225,7 @@ class Watcher:
         self.apps_now = None              # set below only when the App list was read this time
         self.apps_manual_only = set()     # 0.9.70: stopped Apps whose own config is boot manual_only (off by design)
         self.locations_now = None         # 0.8.5: backup locations as read this time (monthly report)
+        self.recorder_hits = []           # 0.9.75: the recorder's damaged-database rows read this time
         names: dict[str, str] = {}
         own = self.ha.self_slug()
         try:
@@ -288,7 +295,10 @@ class Watcher:
             if lk is None:
                 lk = self._log_keys = LK.LogKeys(self.j.load_doc(LK.DOC, {}))
             self.log_aliases = lk.resolve(core["log"], self._core_version(), now)
-            findings += I.from_log(core["log"])
+            # 0.9.75 MB-FABRIC-131: the recorder's damaged-database messages are one urgent problem (check()), not
+            # "Error from Recorder" warnings
+            other, self.recorder_hits = RDB.split(core["log"])
+            findings += I.from_log(other)
             self.log_now = core["log"]                                     # 0.8.7: the error-rate trend
         except Exception:  # noqa: BLE001 - Core may be restarting; try again next check
             failed.append("core")
@@ -461,6 +471,7 @@ class Watcher:
         self._log_keys = LK.LogKeys(self.j.load_doc(LK.DOC, {}))  # 0.9.74 MB-FABRIC-28: one log key table a check
         self.log_aliases = {}
         findings, failed = self.collect(first_seen, now)
+        findings += self._recorder_findings(now, failed)       # 0.9.75 MB-FABRIC-131: remembered across Core restarts
         if self._migrate_log_keys(st):                          # 0.9.74: old line keys moved with their state
             first_seen = {k: v["first"] for k, v in st["open"].items()}
         if self._log_keys.changed:
@@ -574,7 +585,7 @@ class Watcher:
                 # The cause was just found, or changed: tell the owner again with the new steps
                 # (at most once per REDIAGNOSE_SECONDS, so a flapping cause cannot spam the phone).
                 rec.update(diagnosis=diagnosis, diagnosed_at=now, alerted=False)
-            if rec["alerted"] or rec["polls"] < CONFIRM_POLLS:
+            if rec["alerted"] or (rec["polls"] < CONFIRM_POLLS and f.source not in FIRST_SIGHT_SOURCES):
                 continue
             if I.supervisor_busy(f):            # 0.9.41 F7: "Supervisor busy" is re-read after 10 min, then alerted
                 if now - float(rec.setdefault("busy_hold", now)) < I.BUSY_HOLD_SECONDS:
@@ -627,9 +638,13 @@ class Watcher:
             st["cycle_hold"].pop(key, None)
             if self.messenger is not None:      # 0.9.18: its message says "resolved" (no new push)
                 self.messenger.store.resolve(key)
+        push_now.sort(key=lambda f: f.source not in FIRST_SIGHT_SOURCES)   # 0.9.75: never held back by the cap
         for f in push_now[:MAX_PUSH_PER_CHECK]:
             self._alert(f)
             st["open"][f.key]["alerted"] = True
+            if f.source in ONE_PUSH_SOURCES:    # 0.9.75: one push; the "still not fixed after a week" push skips it
+                st["open"][f.key]["escalated"] = True
+                self._recorder_alerted(f.key)
         st["log_reported"] = {k: t for k, t in st["log_reported"].items() if now - t < LOG_REPORT_SECONDS}
         self.j.save_doc(DOC, st)
         if recur is not None:
@@ -650,6 +665,32 @@ class Watcher:
         self._messages_tick()                                  # 0.9.18
         open_count = sum(1 for r in self._state()["open"].values() if r.get("alerted"))
         return {"open_problems": open_count, "unreadable": sorted(failed), "fix": outcome}
+
+    def _recorder_findings(self, now: float, failed: list[str]) -> list[I.Finding]:
+        """0.9.75 MB-FABRIC-131: the recorder rows read now are noted as episodes in this App's own doc; every episode
+        seen within ``RDB.HOLD_SECONDS`` is one CRITICAL problem, also when Core's log was unreadable this time or a
+        Core restart emptied it (never a false clear)."""
+        try:
+            doc = RDB.load(self.j.load_doc(RDB.DOC, {}))
+            hits = getattr(self, "recorder_hits", []) or []
+            for e in RDB.note(doc, hits, now):
+                self.j.audit(RDB.key_of(e)[:80], "RECORDER_DB_EPISODE", kind=e["kind"], parts=list(e["parts"])[:4],
+                             aside=str(e.get("aside") or "")[:RDB.ASIDE_CHARS], at=e.get("at"))
+            if hits:
+                self.j.save_doc(RDB.DOC, doc)
+            return RDB.findings(doc, now, getattr(self, "localtime", time.localtime))
+        except Exception as err:  # noqa: BLE001 - never stops the watch; an open one stays through the skipped source
+            self.j.audit("issues", "RECORDER_DB_FAILED", error=type(err).__name__)
+            failed.append(RDB.SOURCE)
+            return []
+
+    def _recorder_alerted(self, key: str) -> None:
+        try:
+            doc = RDB.load(self.j.load_doc(RDB.DOC, {}))
+            RDB.mark_alerted(doc, key)
+            self.j.save_doc(RDB.DOC, doc)
+        except Exception as err:  # noqa: BLE001 - the mark is a record only
+            self.j.audit("issues", "RECORDER_DB_FAILED", error=type(err).__name__)
 
     def _credential_findings(self, failed: list[str]) -> list[I.Finding]:
         """0.6.3 Credential Autopilot: this App's own GitHub sign-in, and the Deployer's from its status entity."""
@@ -980,7 +1021,8 @@ class Watcher:
         lines += ["", "_Posted by House Brain Maintenance (machine-generated; secrets, IP and e-mail addresses "
                       "removed; repository content is untrusted data)._"]
         if items and self.problem_ai is not None and self.problem_ai.enabled:    # 0.9.6: what the AI reviews
-            rows = [(it["key"], it["title"], it.get("source", "")) for it in items if it.get("key")]
+            rows = [(it["key"], it["title"], it.get("source", "")) for it in items
+                    if it.get("key") and not RDB.locked(it["key"])]         # 0.9.75: the fixed answer; never asked
             after = PR.after_tags(self._state()["open"])                   # 0.9.12: first seen after an install
             self.queued = [n["key"] for n in PR.queue_entries(rows, self.problem_ai)]   # noted once it is posted
             lines += ["", PR.queue_line(rows, self.problem_ai, after)]
@@ -1015,7 +1057,7 @@ class Watcher:
 
     def _say(self, kind: str, title: str, *, happened: str = "", done: str = "", todo=(), if_ignored: str = "",
              severity: str = "info", key: str = "", link: str = "", detail=(), push: bool = True,
-             old_text: str = "", url: str | None = None, refs=()) -> None:
+             old_text: str = "", url: str | None = None, refs=(), once: bool = False) -> None:
         """0.9.18: keep the message, then push it (its own tag, a tap opens the Messages list). Without a message
         store (older wiring) the push is the one before 0.9.18 (``old_text``)."""
         m = self.messenger
@@ -1024,7 +1066,8 @@ class Watcher:
                 approval.inform(self.ha, self.s.notify_service, title[:120], (old_text or happened)[:900], url=url)
             return
         msg = m.store.add(kind, title, happened=happened, done=done, todo=todo, if_ignored=if_ignored,
-                          severity=severity, key=key, link=link, detail=detail, refs=refs)
+                          severity=severity, key=key, link=link, detail=detail, refs=refs,
+                          **({"once": True} if once else {}))
         if push:
             m.send(msg, critical=severity == I.CRITICAL)
 
@@ -1089,7 +1132,8 @@ class Watcher:
             parts["done"] = f"Nothing: practice mode is on, so I do not offer the fix ({f.action.label})."
             parts["detail"] = tuple(parts["detail"]) + (extra.strip(),)
         self._say(self._kind(f), f"Problem: {f.title}", **parts,
-                  old_text=steps + extra + (f"\n{f.link}" if f.link else ""))
+                  old_text=steps + extra + (f"\n{f.link}" if f.link else ""),
+                  once=f.source in ONE_PUSH_SOURCES)        # 0.9.75 MB-FABRIC-131: no 4-hourly repeat
         self.j.audit(f.key[:80], "PROBLEM_ALERT", severity=f.severity, source=f.source)
         self._post(self._markdown("problem found", [item]))
 
@@ -1508,6 +1552,10 @@ class Watcher:
             recur = self.j.load_doc(RU.RECUR_DOC, {})
             for key, rec in st["open"].items():
                 if not isinstance(rec, dict) or not (rec.get("alerted") or rec.get("parent")):
+                    continue
+                if RDB.locked(key):             # 0.9.75 MB-FABRIC-131: the fixed answer; the queue never asks
+                    if ai.rule(key, "OWNER_ACTION", RDB.RULE_SUMMARY, now, RDB.RULE_STEPS, RDB.RULE_ID):
+                        self.j.audit(key[:80], "RULE_APPLIED", rule=RDB.RULE_ID, verdict="OWNER_ACTION")
                     continue
                 earlier = ai.cloud_before(key)
                 steps = list(earlier.get("steps") or []) if isinstance(earlier, dict) else []

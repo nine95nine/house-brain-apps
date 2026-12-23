@@ -200,8 +200,8 @@ def tier_for(key: str, rec: dict, repeats: int = 0) -> str | None:
         return None
     if rec.get("parent") or rec.get("reauth"):
         return None
-    if key.startswith(("net:", "offline:", "battery:", "reviewer:", "sup:")):
-        return None                                                     # the rules' (R1/R2/R6/R7), the Supervisor's, the watchdog
+    if key.startswith(("net:", "offline:", "battery:", "reviewer:", "sup:", "recorder:")):
+        return None     # the rules' (R1/R2/R6/R7), the Supervisor's, the watchdog; 0.9.75: the history database
     if low_risk(key, rec):
         return "everyday"
     if key.startswith(HARD_PREFIXES) or radio(key, rec):

@@ -49,6 +49,7 @@ import time
 
 from . import aireview as A, issues as I
 from . import ghauth as GA
+from . import recorderdb as RDB                       # 0.9.75 MB-FABRIC-131: reviews may not lower these
 from .ha import RE_SLUG
 
 DOC = "ai_problem_reviews"
@@ -106,6 +107,17 @@ def bot_login_of(auth) -> str:
         return ""
 
 
+# 0.9.75 (MB-FABRIC-131, live 2026-12-22: an AI review called the damaged history database "WATCH"): for a locked
+# problem (``recorderdb.LOCKED_PREFIXES``) only these verdicts count; WATCH and IGNORE are dropped wherever read.
+LOCKED_VERDICTS = ("FIX_NOW", "OWNER_ACTION")
+
+
+def may_say(key, verdict) -> bool:
+    """False for a verdict that would lower a locked problem (a review is text; this keeps the page and the queue
+    from showing a damaged history database as "wait and watch" or "harmless")."""
+    return not RDB.locked(key) or verdict in LOCKED_VERDICTS
+
+
 def parse(comment: dict, owner: str, bot: str = "") -> list[dict]:
     """One comment -> its problem reviews ``{item: key, verdict, summary, at, url}``; anything else ignored.
     0.9.33: the App's own bot login (``bot``, the GitHub App's ``<slug>[bot]``) is accepted only for a comment that
@@ -142,6 +154,8 @@ def parse(comment: dict, owner: str, bot: str = "") -> list[dict]:
             continue
         key, verdict = doc.get("key"), doc.get("verdict")
         if not (isinstance(key, str) and RE_KEY.fullmatch(key)) or verdict not in VERDICTS:
+            continue
+        if not may_say(key, verdict):           # 0.9.75 MB-FABRIC-131: a damaged history database is never "watch"
             continue
         out.append({"item": key, "verdict": verdict, "summary": A._plain(doc.get("summary") or "", 200),
                     "at": at, "url": url, **({"steps": steps[key]} if steps.get(key) else {}),
@@ -201,6 +215,8 @@ class ProblemReviews(A.AiReviews):
         r = super().get(item)
         if r is not None and float(r.get("at") or 0) < float((self.since or {}).get(item, 0) or 0):
             return None
+        if r is not None and not may_say(item, r.get("verdict")):          # 0.9.75: never lowered, even if stored
+            return None
         return r
 
     def _parse(self, comment: dict, owner: str) -> list[dict]:
@@ -230,10 +246,12 @@ class ProblemReviews(A.AiReviews):
         It never replaces a cloud or owner review, never a free-model review either; a rule replaces only an older
         rule of another row (R3 after R1) or one older than the problem's facts. WATCH, IGNORE and OWNER_ACTION (owner
         D2, 2026-10-31) are the only verdicts it may give. Returns whether anything was written."""
-        if verdict not in RULE_VERDICTS or not RE_KEY.fullmatch(item or ""):
+        if verdict not in RULE_VERDICTS or not RE_KEY.fullmatch(item or "") or not may_say(item, verdict):
             return False
         doc = self._doc()
         old = doc["reviews"].get(item)
+        if isinstance(old, dict) and not may_say(item, old.get("verdict")):
+            old = None                          # 0.9.75: a stored review that lowered a locked problem never stands
         since = float((self.since or {}).get(item, 0) or 0)
         if old is not None:
             if not old.get("free"):                                          # cloud or owner: theirs stands

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.75
+
+**What changed:** when Home Assistant finds its history database damaged and sets it aside, Maintenance now treats
+that as urgent the first time it sees it. You get one phone message "Problem: Home Assistant set the history database
+aside" right away (it comes through quiet hours). It says when it happened, that history and energy totals from
+before then are missing from Home Assistant, that the set-aside file and the backups from before then must not be
+deleted, and that recovery is tracked on the GitHub tracking issue. Before, the same two Home Assistant messages showed
+up as ordinary "Error from Recorder" warnings, and on December 21 an AI review called them "watch". If Home Assistant's
+history recorder ever stops recording because its queue is full, that is now an urgent message too ("Home Assistant
+stopped recording history").
+
+**Why it helps you:** you hear about lost history within minutes, not hours later, while the set-aside file and the
+backups that can bring it back are still there. No AI review can call it "wait and watch" or "harmless" any more.
+
+**Anything to watch:** nothing to set up. You get one message per damaged file: it is not repeated every four hours
+and not again after a week, and "Handled" on it only marks it. It stays in the problem list and the Messages list for
+three days after Home Assistant last mentions it (also after a Home Assistant restart empties its log), then leaves
+without saying "fixed", because the old history is not back until someone restores it. Maintenance never deletes or
+moves the set-aside file.
+
 ## 0.9.74
 
 **What changed:** a Home Assistant log error now keeps the same name in the Maintenance problem list when a Home

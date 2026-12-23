@@ -37,7 +37,7 @@ REPEATS = 3
 MAX_EPISODES = 20
 MAX_KEYS = 500
 QUICK_CLEAR_SECONDS = 3600            # R4/R8: "cleared by the next poll" / "a single drop": gone within an hour
-NEVER_PREFIXES = ("backup:", "app:", "reviewer:", "sup:")
+NEVER_PREFIXES = ("backup:", "app:", "reviewer:", "sup:", "recorder:")   # 0.9.75: the history database
 RULE_VERDICTS = ("WATCH", "IGNORE", "OWNER_ACTION")
 MAX_EARLIER_STEPS = 3
 

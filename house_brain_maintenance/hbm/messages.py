@@ -12,7 +12,8 @@ on the push", "Quiet hours", "Repeat unhandled critical", "Sunday line: open mes
   is marked handled; at most ``BELL_MAX`` at a time.
 * "Handled" (the push button or the page button) only marks the message. It never switches anything.
 * Quiet hours hold warning pushes until the morning (one "while you slept" push); CRITICAL always comes through.
-* An unhandled CRITICAL problem is pushed again after ``REPEAT_HOURS``, at most ``MAX_REPEATS`` times.
+* An unhandled CRITICAL problem is pushed again after ``REPEAT_HOURS``, at most ``MAX_REPEATS`` times; 0.9.75: never
+  one marked ``once`` (the damaged history database, MB-FABRIC-131: one push, then the page and the bell).
 
 Only the poll loop writes the message file; the page and the push listener queue their "handled" requests.
 """
@@ -113,8 +114,9 @@ class Messages:
 
     # -- writes (poll loop) ---------------------------------------------------------------------------------
     def add(self, kind: str, title: str, *, happened: str = "", done: str = "", todo=(), if_ignored: str = "",
-            severity: str = "info", key: str = "", link: str = "", detail=(), refs=()) -> dict:
-        """Keep one message. A problem (``key``) that is still open is updated, never kept twice."""
+            severity: str = "info", key: str = "", link: str = "", detail=(), refs=(), once: bool = False) -> dict:
+        """Keep one message. A problem (``key``) that is still open is updated, never kept twice. 0.9.75: ``once`` marks
+        a CRITICAL problem that is pushed one time only (``repeat_critical`` skips it; MB-FABRIC-131)."""
         now = self.clock()
         doc = self._doc()
         if key and severity == "critical" and doc["known"].pop(key, None) is not None:
@@ -137,7 +139,8 @@ class Messages:
                "detail": [_clean(d, 300) for d in detail][:3],
                "link": link if _https(link) else "",
                "refs": [r for r in refs if isinstance(r, str) and RE_REF.fullmatch(r)][:MAX_REFS],
-               "state": OPEN if key else INFO, "pushes": 0, "pushed_at": 0, "held": False}
+               "state": OPEN if key else INFO, "pushes": 0, "pushed_at": 0, "held": False,
+               **({"once": True} if once else {})}
         doc["items"].append(msg)
         self._save(doc)
         return dict(msg)
@@ -374,6 +377,8 @@ class Messenger:
         now, sent = self.clock(), 0
         for m in self.store.open_items():
             if m.get("severity") != "critical" or not m.get("pushes") or int(m.get("repeats") or 0) >= MAX_REPEATS:
+                continue
+            if m.get("once"):                   # 0.9.75 MB-FABRIC-131: one push, then the page and the bell
                 continue
             if now - float(m.get("pushed_at") or 0) >= REPEAT_HOURS * 3600:
                 sent += self._push(m, repeat=int(m.get("repeats") or 0) + 1)
