@@ -20,8 +20,10 @@ Rows (spec R1 B1):
 - R9  a re-login (0.9.49, the re-login playbook): the entry needs a new login             -> OWNER_ACTION with the
       integration's closed steps (``hbm/reauth.py``), judged first and whatever its severity (a login is the owner's)
 
-The recur doc (``problem_recur``) keeps each key's episode start times over WINDOW_DAYS, at most MAX_EPISODES per key
-and MAX_KEYS keys. It starts empty, so R3 begins to fire after a week.
+The recur doc (``problem_recur``) keeps each key's episode start times over KEEP_DAYS, at most MAX_EPISODES per key
+and MAX_KEYS keys; R3 counts only the last WINDOW_DAYS. It starts empty, so R3 begins to fire after a week. 0.9.76
+(MB-FABRIC-42): KEEP_DAYS is one day longer than the window, so the after-update tag can look a full 7 days before an
+install that was up to 24 hours before the problem.
 """
 from __future__ import annotations
 
@@ -33,6 +35,7 @@ from . import reauth as RA
 SOURCE = "rule"
 RECUR_DOC = "problem_recur"
 WINDOW_DAYS = 7
+KEEP_DAYS = WINDOW_DAYS + 1          # 0.9.76 MB-FABRIC-42: kept a day longer than R3 counts
 REPEATS = 3
 MAX_EPISODES = 20
 MAX_KEYS = 500
@@ -79,12 +82,12 @@ def recur_doc(raw) -> dict:
 def note_episode(doc: dict, key: str, start: float, now: float) -> dict:
     """A problem first seen now (a new episode of ``key``): remember its start; prune the window and the bounds."""
     doc = recur_doc(doc)
-    times = [t for t in doc["episodes"].get(key, []) if now - t <= WINDOW_DAYS * 86400]
+    times = [t for t in doc["episodes"].get(key, []) if now - t <= KEEP_DAYS * 86400]
     if not times or abs(times[-1] - float(start)) > 1.0:
         times.append(float(start))
     doc["episodes"][key] = sorted(times)[-MAX_EPISODES:]
     for k in list(doc["episodes"]):
-        doc["episodes"][k] = [t for t in doc["episodes"][k] if now - t <= WINDOW_DAYS * 86400]
+        doc["episodes"][k] = [t for t in doc["episodes"][k] if now - t <= KEEP_DAYS * 86400]
         if not doc["episodes"][k]:
             del doc["episodes"][k]
     if len(doc["episodes"]) > MAX_KEYS:

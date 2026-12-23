@@ -326,7 +326,8 @@ def render_recovery(incidents: list[dict], nonce: str, action: str, labels: dict
 
 
 MESSAGES_SHOWN = 60
-STATE_TEXT = {"open": "open", "handled": "handled by you", "resolved": "resolved", "info": "for your information"}
+STATE_TEXT = {"open": "open", "handled": "handled by you", "resolved": "resolved", "info": "for your information",
+              "gone": "no longer reported (not confirmed fixed)"}       # 0.9.76 MB-FABRIC-156: left without a fix
 
 
 RE_MSG_ID = re.compile(r"[a-f0-9]{12}")

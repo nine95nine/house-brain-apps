@@ -773,6 +773,25 @@ has not answered for 6 hours while problems waited.
 - **When the AI reviewer is silent for days**, each morning summary says so ("AI reviewer silent for 3 days …"); with
   nothing else to report the line goes to the tracking issue only, not to your phone. Nothing installs by itself.
 
+## "No longer reported" is not "fixed"; earlier problems are not blamed on an update — from 0.9.76
+
+- **No longer reported (not confirmed fixed).** Some problems leave the list without anything fixing them: the damaged
+  history database after its three-day hold, the nightly history gap after a night without one, a Home Assistant log
+  error after a restart empties the log, a credential step replaced by the next one. Their message in the Messages list
+  now reads "no longer reported (not confirmed fixed)" instead of "resolved", also where a summary names them. A problem
+  that really cleared (the Supervisor is healthy again, the App runs again) still reads "resolved". Which one applies
+  is the problem's own setting (`announce_clear`); nothing about which problems are raised or pushed changed.
+- **In the bell.** An open problem's bell note goes away when it leaves the list, as before. An urgent (CRITICAL) one
+  that left without a fix keeps its note for three more days, retitled "No longer reported (not confirmed fixed): …"
+  with a first line that says what it may still mean, so an emergency never just disappears from the bell. Then the
+  note is dismissed. Open problems always come first; the bell still shows at most 20 notes.
+- **An update is not blamed for an older problem, for every kind.** 0.9.74 did this for log errors only. Now an App,
+  repair or integration-entry problem that already had an episode in the 7 days before an install is not tagged
+  `"after_update"` with that install, and the after-update report does not count it against that update. The 7 days
+  count back from the install (the episode list is kept 8 days for this; the "3 times in 7 days" rule still counts 7).
+- **What it never does.** It changes no problem, push, fix or install decision; it only changes words on the page and
+  in the bell, and which update a problem is said to follow.
+
 ## A damaged history database is urgent at once — from 0.9.75
 
 When Home Assistant's recorder finds its history database (`home-assistant_v2.db`) damaged, it renames it to

@@ -80,6 +80,7 @@ MAX_STALL_NAMED = 5
 MAX_QUEUED_KEPT = 200
 INSTALLS_DOC = "recent_installs"   # 0.9.12 after-update tag: {"installs": [{"at", "item", "apps", "domains"}]}
 AFTER_UPDATE_HOURS = 24
+EARLIER_DAYS = 7                   # 0.9.76 MB-FABRIC-42: an episode this long before an install: not caused by it
 MAX_INSTALLS = 20
 RE_DOMAIN = re.compile(r"^[a-z0-9_]{1,64}$")
 RE_AFTER = re.compile(r'"after_update":"[^"\\]*"')
@@ -527,17 +528,18 @@ def problem_domain(key: str, facts: dict) -> str:
 def after_update(installs: list, key: str, facts: dict, first: float, earlier=()) -> str | None:
     """The newest install at most AFTER_UPDATE_HOURS before ``first`` that the problem is about: the App itself or an
     App that needs it (``app:<slug>``), or an integration it provides. 0.9.74 (MB-FABRIC-28): ``earlier`` are the
-    start times of the problem's earlier episodes (the recurrence window); an install after one of them is not what
-    started the problem, so it is not named."""
+    start times of the problem's earlier episodes (the recurrence doc); an install after one of them is not what
+    started the problem, so it is not named. 0.9.76 (MB-FABRIC-42): for every kind of problem (App, repair,
+    integration entry, log error), counting an episode in the ``EARLIER_DAYS`` before that install."""
     slug = str((facts or {}).get("slug") or (key[4:] if key.startswith("app:") else ""))   # 0.9.47: hashed app keys
     domain = problem_domain(key, facts)
-    before = [float(t) for t in earlier or () if isinstance(t, (int, float))]
+    before = [float(t) for t in earlier or () if isinstance(t, (int, float)) and not isinstance(t, bool)]
     best: tuple[float, str] | None = None
     for r in installs:
         at = float(r.get("at") or 0) if isinstance(r, dict) else -1.0
         if not 0 <= first - at < AFTER_UPDATE_HOURS * 3600:
             continue
-        if any(t < at for t in before):
+        if any(at - EARLIER_DAYS * 86400 <= t < at for t in before):
             continue
         if (slug and slug in r.get("apps", ())) or (domain and domain in r.get("domains", ())):
             if best is None or at >= best[0]:

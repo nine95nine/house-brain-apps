@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.76
+
+**What changed:** when a problem leaves the Maintenance list without anything fixing it (for example the damaged
+history database three days after Home Assistant last mentioned it, or a log error that a Home Assistant restart wiped
+from the log), its message now reads "no longer reported (not confirmed fixed)" instead of "resolved". An urgent one
+also stays in the Home Assistant bell for three more days with that title, instead of vanishing as if it were fixed. A
+problem that really cleared still reads "resolved". Also, an App, repair or integration problem that was already there
+in the week before an update is no longer counted as caused by that update (this was done for log errors in 0.9.74).
+
+**Why it helps you:** "resolved" now only means fixed, so you are never told the history database is fine while its
+old history is still missing. Update reports blame an update only for problems that started after it.
+
+**Anything to watch:** nothing to set up. Old messages keep the word they had. You may see a bell note titled "No
+longer reported (not confirmed fixed)" for a few days after an urgent problem; read it, then dismiss it or let it go
+by itself.
+
 ## 0.9.75
 
 **What changed:** when Home Assistant finds its history database damaged and sets it aside, Maintenance now treats

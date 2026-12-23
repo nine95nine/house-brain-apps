@@ -14,6 +14,10 @@ on the push", "Quiet hours", "Repeat unhandled critical", "Sunday line: open mes
 * Quiet hours hold warning pushes until the morning (one "while you slept" push); CRITICAL always comes through.
 * An unhandled CRITICAL problem is pushed again after ``REPEAT_HOURS``, at most ``MAX_REPEATS`` times; 0.9.75: never
   one marked ``once`` (the damaged history database, MB-FABRIC-131: one push, then the page and the bell).
+* 0.9.76 (MB-FABRIC-156): a problem that leaves the list without being fixed (its finding says ``announce_clear``
+  False: the damaged history database after its hold, the nightly history gap, a log error gone after a restart) is
+  marked ``gone``, never ``resolved``: the page reads "no longer reported (not confirmed fixed)". A CRITICAL one keeps
+  its bell note for ``GONE_BELL_DAYS``, retitled the same way, instead of vanishing as if fixed.
 
 Only the poll loop writes the message file; the page and the push listener queue their "handled" requests.
 """
@@ -38,6 +42,11 @@ RE_ID = re.compile(r"[a-f0-9]{12}")
 RE_HANDLED_ACTION = re.compile(r"HBM_MSG_HANDLED_([a-f0-9]{12})")
 BELL_PREFIX = "hbm_msg_"
 OPEN, HANDLED, RESOLVED, INFO = "open", "handled", "resolved", "info"
+GONE = "gone"                       # 0.9.76 MB-FABRIC-156: left the list, not confirmed fixed (never "resolved")
+GONE_BELL_DAYS = 3                  # ... a CRITICAL one stays in the bell this long, saying so
+GONE_TITLE = "No longer reported (not confirmed fixed): "
+GONE_TEXT = ("This problem is no longer reported, but nothing confirmed it was fixed: what the message says may "
+             "still be true. Read it before you act on it.")
 GROUPS = {"problem": "maintenance-problems", "ai": "maintenance-ai", "summary": "maintenance-summary",
           "result": "maintenance-results", "update": "maintenance-updates"}
 SEVERITIES = ("critical", "warning", "info")
@@ -92,8 +101,10 @@ class Messages:
         items = doc.get("items") if isinstance(doc.get("items"), list) else []
         bell = doc.get("bell") if isinstance(doc.get("bell"), list) else []
         known = doc.get("known") if isinstance(doc.get("known"), dict) else {}
+        gone = doc.get("bell_gone") if isinstance(doc.get("bell_gone"), list) else []
         return {"items": [m for m in items if isinstance(m, dict) and RE_ID.fullmatch(str(m.get("id", "")))],
                 "bell": [b for b in bell if isinstance(b, str) and RE_ID.fullmatch(b)],
+                "bell_gone": [b for b in gone if isinstance(b, str) and RE_ID.fullmatch(b)],   # 0.9.76: notes retitled
                 "known": {k: float(v) for k, v in known.items()                  # 0.9.64: problem key -> until
                           if isinstance(k, str) and isinstance(v, (int, float))}}
 
@@ -172,12 +183,14 @@ class Messages:
             self._save(doc)
         return n
 
-    def resolve(self, key: str) -> list[dict]:
-        """The problem ``key`` cleared: its open message is marked resolved (no new push)."""
+    def resolve(self, key: str, fixed: bool = True) -> list[dict]:
+        """The problem ``key`` cleared: its open message is marked resolved (no new push). 0.9.76 MB-FABRIC-156:
+        ``fixed`` False (the finding's ``announce_clear`` was False: it left the list without a fix) marks it ``gone``
+        ("no longer reported, not confirmed fixed"), never "resolved"."""
         doc, now, out = self._doc(), self.clock(), []
         for m in doc["items"]:
             if m.get("key") == key and m.get("state") == OPEN:
-                m.update(state=RESOLVED, resolved_at=now, held=False)
+                m.update(state=RESOLVED if fixed else GONE, resolved_at=now, held=False)
                 out.append(dict(m))
         if doc["known"].pop(key, None) is not None:      # 0.9.64: cleared: "Known, leave it" ends with it
             out = out or [{"key": key}]
@@ -275,6 +288,12 @@ class Messages:
 
     def held(self) -> list[dict]:
         return [m for m in self.items() if m.get("held")]
+
+
+def gone_in_bell(m: dict, now: float) -> bool:
+    """0.9.76 MB-FABRIC-156: a CRITICAL problem that left without a fix stays in the bell for GONE_BELL_DAYS."""
+    return (m.get("state") == GONE and m.get("severity") == "critical"
+            and now - float(m.get("resolved_at") or 0) < GONE_BELL_DAYS * 86400)
 
 
 def known_eligible(m: dict) -> bool:
@@ -385,11 +404,15 @@ class Messenger:
         return sent
 
     def sync_bell(self) -> None:
-        """Open problems (newest BELL_MAX) are Home Assistant notifications; the rest are dismissed."""
+        """Open problems (newest BELL_MAX) are Home Assistant notifications; the rest are dismissed. 0.9.76
+        MB-FABRIC-156: a CRITICAL problem that left without a fix (``gone``) keeps its note for ``GONE_BELL_DAYS``,
+        retitled "No longer reported (not confirmed fixed)", after the open ones and within BELL_MAX."""
         doc = self.store._doc()
+        now = self.clock()
         want = [m for m in reversed(doc["items"]) if m.get("state") == OPEN][:BELL_MAX]
+        want += [m for m in reversed(doc["items"]) if gone_in_bell(m, now)][:BELL_MAX - len(want)]
         want_ids = {m["id"] for m in want}
-        shown = list(doc["bell"])
+        shown, retitled = list(doc["bell"]), list(doc["bell_gone"])
         changed = False
         for msg_id in [b for b in shown if b not in want_ids]:
             try:
@@ -399,21 +422,30 @@ class Messenger:
             shown.remove(msg_id)
             changed = True
         for m in want:
-            if m["id"] in shown:
+            gone = m.get("state") == GONE
+            if m["id"] in shown and (not gone or m["id"] in retitled):
                 continue
             text = [push_message(m) or m["title"]]
             if m.get("detail"):
                 text.append(" ".join(m["detail"]))
             text.append("Your full message list is on the House Brain Maintenance page.")
+            title = m["title"]
+            if gone:                            # the same note id: Home Assistant replaces its text in place
+                text.insert(0, GONE_TEXT)
+                title = GONE_TITLE + title
             try:
-                self.ha.persistent_note(BELL_PREFIX + m["id"], m["title"], "\n\n".join(text))
+                self.ha.persistent_note(BELL_PREFIX + m["id"], title[:200], "\n\n".join(text))
             except Exception:  # noqa: BLE001 - tried again on the next check
                 continue
-            shown.append(m["id"])
+            if m["id"] not in shown:
+                shown.append(m["id"])
+            if gone:
+                retitled.append(m["id"])
             changed = True
-        if changed:
+        retitled = [b for b in retitled if b in shown]
+        if changed or retitled != doc["bell_gone"]:
             doc = self.store._doc()
-            doc["bell"] = shown
+            doc["bell"], doc["bell_gone"] = shown, retitled
             self.store._save(doc)
 
 

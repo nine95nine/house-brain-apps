@@ -550,9 +550,9 @@ class Watcher:
                     RA.note_episode(reauth_doc, str(f.facts.get("domain") or ""), float(rec["first"]), now)
                 if installs is None:
                     installs = (self.j.load_doc(PR.INSTALLS_DOC, {}) or {}).get("installs") or []
-                # 0.9.74 MB-FABRIC-28: a log error that already had an episode before the install is not "after" it
-                earlier = [t for t in recur["episodes"].get(f.key, []) if t < float(rec["first"]) - 1.0] \
-                    if f.key.startswith(LK.KEY_PREFIX) else []
+                # 0.9.74 MB-FABRIC-28: a log error that already had an episode before the install is not "after" it;
+                # 0.9.76 MB-FABRIC-42: the same for every kind (App, repair, integration entry)
+                earlier = [t for t in recur["episodes"].get(f.key, []) if t < float(rec["first"]) - 1.0]
                 tag = PR.after_update(installs, f.key, f.facts, float(rec["first"]), earlier)
                 if tag:
                     rec["after_update"] = tag
@@ -636,8 +636,9 @@ class Watcher:
             st["asked"].pop(key, None)
             st["missed_rings"].pop(key, None)                              # 0.9.67: a new episode rings again
             st["cycle_hold"].pop(key, None)
-            if self.messenger is not None:      # 0.9.18: its message says "resolved" (no new push)
-                self.messenger.store.resolve(key)
+            if self.messenger is not None:      # 0.9.18: its message says "resolved" (no new push); 0.9.76
+                # MB-FABRIC-156: "no longer reported (not confirmed fixed)" when it left without a fix
+                self.messenger.store.resolve(key, fixed=bool(rec.get("clear", True)))
         push_now.sort(key=lambda f: f.source not in FIRST_SIGHT_SOURCES)   # 0.9.75: never held back by the cap
         for f in push_now[:MAX_PUSH_PER_CHECK]:
             self._alert(f)
