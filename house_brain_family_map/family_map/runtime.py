@@ -4,6 +4,7 @@ from datetime import datetime
 import threading
 import time
 
+from . import VERSION
 from .notices import HOT, LOCK, RUNNERS, SLOW, Appliances, hatch, notices
 
 KEEP = 3 * 3600
@@ -79,7 +80,7 @@ class Runtime:
             weather = self.states.get('weather.forecast_home') or {}
             value = lambda e: (self.states.get(e) or {}).get('state')
             eggs = hatch(family.get('eggs'), datetime.fromtimestamp(t).date())
-            return {'t': t, 'live': live, 'age': round(t - self.good) if self.good else None,
+            return {'t': t, 'version': VERSION, 'live': live, 'age': round(t - self.good) if self.good else None,
                     'events': [e for e in sorted(self.events) if e[0] >= t - KEEP or e[1]], 'rooms': dict(self.rooms),
                     'away': away, 'notices': [n for n in items if n['level'] == 3 or n['id'] not in self.dismissed],
                     'inside': value('sensor.average_indoor_temperature'), 'outside': (weather.get('attributes') or {}).get('temperature'),

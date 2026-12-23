@@ -99,9 +99,38 @@
       im.src = 'api/cam/' + i + '?t=' + Date.now();
     })();
   }
+  // ---- fridge mode: fills the screen, dims at night, mends itself after an outage or an update
+  const doc = document.documentElement, FS = function () { return document.fullscreenElement || document.webkitFullscreenElement; };
+  let touched = Date.now(), version = null, down = 0;
+  function full() {
+    const ask = doc.requestFullscreen || doc.webkitRequestFullscreen, tell = function () { sheet(top('Full screen') + '<p>This browser will not fill the screen from here. On the fridge, swipe the page up and the bars slide away.</p>'); };
+    if (FS()) { (document.exitFullscreen || document.webkitExitFullscreen).call(document); return; }
+    if (!ask) { tell(); return; }
+    try { const p = ask.call(doc); if (p && p['catch']) p['catch'](tell); } catch (e) { tell(); }
+  }
+  const fsText = function () { $('fsb').textContent = FS() ? 'Leave full screen' : 'Full screen'; };
+  document.addEventListener('fullscreenchange', fsText); document.addEventListener('webkitfullscreenchange', fsText);
+  function fridgeApps() { if (FS()) full(); sheet(top('Fridge apps') + '<p>Press the fridge’s own <b>Home</b> button.</p><p class="dim">Samsung does not let any web page open the fridge’s apps, so this is the way out. The Family Map stays open behind them.</p>'); }
+  const wake = function () { touched = Date.now(); $('dim').className = ''; };
+  function rest(d) {
+    d = d || new Date(); const h = d.getHours(), night = h >= 22 || h < 6, busy = now && now.live && now.notices.some(function (n) { return n.level > 1; });
+    if (night && !busy && !cam && Date.now() - touched > 120000) {
+      $('dt').textContent = (h % 12 || 12) + ':' + ('0' + d.getMinutes()).slice(-2); $('dw').textContent = now && now.eggs ? now.eggs.text : 'Touch to wake';
+      $('dim').firstElementChild.style.transform = 'translate(' + (d.getMinutes() % 7 - 3) * 12 + 'px,' + (d.getMinutes() % 11 - 5) * 26 + 'px)'; $('dim').className = 'show';
+    } else $('dim').className = '';
+  }
+  ['touchstart', 'mousedown', 'keydown'].forEach(function (n) { document.addEventListener(n, function () { touched = Date.now(); }, true); });
+  // after a restart Home Assistant wants a fresh page. Reload only when it answers again, at most every two minutes
+  function mend() {
+    if (failed < 15) { down = 0; return; } if (Date.now() - down < 120000) return; down = Date.now();
+    fetch('/manifest.json', { cache: 'no-store' }).then(function (r) { if (r.ok) fresh(); }).catch(function () {});
+  }
+  function fresh() { try { window.top.location.reload(); } catch (e) { location.reload(); } }
+  function newer() { if (!now || !now.version) return; if (!version) version = now.version; else if (version !== now.version && !$('sheet').className) fresh(); }
+  setInterval(function () { rest(); mend(); newer(); }, 5000);
   document.addEventListener('click', function (ev) {
     let e = ev.target; while (e && e.tagName !== 'BUTTON') e = e.parentNode; if (!e || !e.dataset) return; const d = e.dataset;
-    if (d.shut) shut(); else if (d.who) person(d.who); else if (d.guests) guests(); else if (e.id === 'setb') { if (family) settings(); } else if (d.cam) view(+d.cam); else if (d.edit) edit(d.edit);
+    if (e.id === 'dim') wake(); else if (e.id === 'fsb') full(); else if (e.id === 'fab') fridgeApps(); else if (d.shut) shut(); else if (d.who) person(d.who); else if (d.guests) guests(); else if (e.id === 'setb') { if (family) settings(); } else if (d.cam) view(+d.cam); else if (d.edit) edit(d.edit);
     else if (d.ok) post('api/dismiss', { id: d.ok }).then(tick);
     else if (d.right) { told.push({ who: d.right, room: res[d.right].room, t: now.t }); post('api/vote', { right: true }).then(tick); shut(); }
     else if (d.wrong) { post('api/vote', { right: false }); $('wr').innerHTML = '<p>Where then?</p>' + Object.keys(house.rooms).map(function (r) { return '<button class="pill" data-at="' + d.wrong + '|' + r + '">' + esc(room(r)) + '</button>'; }).join(''); e.disabled = true; }

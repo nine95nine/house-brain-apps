@@ -1,5 +1,5 @@
 name: House Brain Family Map
-version: "0.1.0"
+version: "0.1.1"
 slug: house_brain_family_map
 description: Family screen for the fridge. Shows best guesses of who is where on a private house map,
   useful notices, hatch days and cameras on tap. It only reads; it controls nothing.

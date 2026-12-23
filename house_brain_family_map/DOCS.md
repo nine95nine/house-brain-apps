@@ -12,4 +12,6 @@ A read-only family screen.
 
 **Who can open it:** anyone who can sign in to this Home Assistant. The App answers only through Home Assistant's own sign-in.
 
+**On the fridge:** open the page once, tap **Full screen**, and leave it open. It runs from Home Assistant on your home network, so it keeps working when the internet is down. It needs your Wi-Fi and Home Assistant to be on.
+
 **Limits:** this is a convenience, not a safety device.
