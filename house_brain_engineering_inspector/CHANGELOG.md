@@ -4,6 +4,12 @@ Plain-words notes for each version of this App, newest first. Home Assistant sho
 
 The Engineering Inspector is a read-only helper. It reads the house's sensor values, removes private details, and sends a short summary so the AI helpers can see how the house is doing. It reads and reports; it does not control or switch anything.
 
+## 0.2.37 — 2026-12-24
+
+**What changed:** Uses read rules version 1.18.0. The AI helpers can now read which smoke or carbon monoxide detector is not reporting, how many cooling messages went out today by kind, which MacBook checks are failing or warning, how many mail accounts the bill updater read, when the backup mail alert last went to the phone, the Deployer's folder key, and the AI Access mode and version.
+**Why it helps:** When something is off at home, the AIs can see which part it is without asking the owner for screenshots.
+**Anything to watch:** Only names of parts, counts, short codes and times are shared. A list with anything unexpected in it is replaced by "not_shown". It only reads and reports; it does not switch anything.
+
 ## 0.2.36 — 2026-12-15
 
 **What changed:** Reads Home Assistant's own iAquaLink (Jandy) diagnostics every 15 minutes, and every 5 minutes while the spa is in use. It shares only the raw panel values, such as the spa temperature, spa pump and pool temperature readings, with the AI helpers. This version also carries 0.2.34 unchanged. There is no 0.2.35 from this change; that number is held by another draft.

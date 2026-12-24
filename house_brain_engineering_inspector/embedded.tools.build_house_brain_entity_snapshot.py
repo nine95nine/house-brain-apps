@@ -44,6 +44,12 @@ ALIAS_FORM_RE: Final = re.compile(r"\A[a-z0-9]+(?:_[a-z0-9]+)*\Z")
 ALIAS_WORD_RE: Final = re.compile(r"\A[a-z]{3,40}\Z")
 TS_RE: Final = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})\Z")
 MODES: Final = ("dry_run", "export")
+# Policy 1.18.0 (MB-INFO-24): a list attribute the policy names may be shown as one line of code names, never as a list.
+LIST_ITEM_RE: Final = re.compile(r"\A[a-z][a-z0-9_]{0,39}\Z")
+MAX_LIST_ITEMS: Final = 24
+MAX_LIST_ATTRIBUTES: Final = 8
+LIST_EMPTY: Final = "none"
+LIST_NOT_SHOWN: Final = "not_shown"
 # Reserved for the future #56 health bridge (owner decision 2026-10-02): never exported, whatever the content.
 HEALTH_BRIDGE_PREFIXES: Final = ("sensor.hb_health_", "binary_sensor.hb_health_")
 
@@ -66,6 +72,12 @@ def load_policy(policy: dict[str, Any] | None = None) -> dict[str, Any]:
     _require(type(p.get("attribute_allowlist")) is dict and all(
         ENTITY_ID_RE.fullmatch(k) and type(v) is list and all(type(a) is str for a in v)
         for k, v in p["attribute_allowlist"].items()), "POLICY_ATTRIBUTE_ALLOWLIST_INVALID")
+    code_lists = p.get("code_list_attributes", {})
+    _require(type(code_lists) is dict and sum(len(v) if type(v) is list else MAX_LIST_ATTRIBUTES + 1
+                                              for v in code_lists.values()) <= MAX_LIST_ATTRIBUTES and all(
+        type(v) is list and v and all(type(a) is str for a in v)
+        and set(v) <= set(p["attribute_allowlist"].get(k, []))
+        for k, v in code_lists.items()), "POLICY_ATTRIBUTE_ALLOWLIST_INVALID")
     b = p.get("bounds")
     _require(type(b) is dict and all(type(b.get(k)) is int and b[k] > 0 for k in
              ("max_entities", "max_snapshot_bytes", "max_state_chars", "max_attribute_chars",
@@ -157,6 +169,20 @@ def _scalar(value: Any, max_chars: int) -> tuple[bool, Any]:
     return False, None
 
 
+def _code_list(value: Any, max_chars: int) -> Any:
+    """A list the policy names (code_list_attributes): its code names on one line, "none" when it is empty.
+
+    One item that is not a plain code name, too many items or too long a line hides the whole list behind
+    "not_shown", so the reader sees that something was held back and the entity's own state still arrives.
+    A value that is not a list (None before the first post) goes on to the scalar rule unchanged."""
+    if type(value) is not list:
+        return value
+    if len(value) > MAX_LIST_ITEMS or not all(type(x) is str and LIST_ITEM_RE.fullmatch(x) for x in value):
+        return LIST_NOT_SHOWN
+    line = ", ".join(value) or LIST_EMPTY
+    return line if len(line) <= max_chars else LIST_NOT_SHOWN
+
+
 def _exclude(counts: dict[str, int], reason: str) -> None:
     counts[reason] = counts.get(reason, 0) + 1
 
@@ -234,6 +260,7 @@ def build(states: Any, registry: Any, *, now: str, mode: str = "dry_run",
     exempt = frozenset(p["token_exemptions"])
     registry_exempt = frozenset(p.get("registry_exempt_entities", []))
     extension = frozenset(p.get("extension_entities", []))   # their domains are never blocked (load_policy)
+    code_lists = p.get("code_list_attributes", {})
     aliaser = _Aliaser(p.get("owner_name_aliases", []))
     original_ids = frozenset(row.get("entity_id") for row in states if type(row) is dict)
     by_original: dict[str, dict[str, Any]] = {}
@@ -285,7 +312,10 @@ def build(states: Any, registry: Any, *, now: str, mode: str = "dry_run",
                 continue
             if _name_category(name, categories) is not None:
                 continue  # an allowlisted attribute can never carry a restricted-category name
-            ok, value = _scalar(attributes[name], bounds["max_attribute_chars"])
+            raw = attributes[name]
+            if name in code_lists.get(entity_id, ()):
+                raw = _code_list(raw, bounds["max_attribute_chars"])
+            ok, value = _scalar(raw, bounds["max_attribute_chars"])
             if not ok:
                 bad_attribute = True
                 break

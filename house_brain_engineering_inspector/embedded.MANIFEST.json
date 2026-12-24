@@ -11,7 +11,7 @@
     {
       "flat": "embedded.contracts.house_brain_entity_read_policy.v1.json",
       "path": "contracts/house_brain_entity_read_policy.v1.json",
-      "sha256": "b2237ef7bb6126a903741bb227a773d44db3250f01a32146ead682b71335e27a"
+      "sha256": "0366d1caf1776c67dbdb0dfd461131a06919d28dfd94178fd525ce9ac679f0a3"
     },
     {
       "flat": "embedded.contracts.house_brain_privacy_data_classes.v1.json",
@@ -21,7 +21,7 @@
     {
       "flat": "embedded.tools.build_house_brain_entity_snapshot.py",
       "path": "tools/build_house_brain_entity_snapshot.py",
-      "sha256": "c87577a76ffa3d607666bc9238546f2d19ba21026d0426a973d5a4b6a7bf0e30"
+      "sha256": "fe731ec2b8b2fb13ff73d962a3fe0696211359315cce9c572e1aac3e4daa6358"
     },
     {
       "flat": "embedded.tools.evaluate_network_dependency_posture.py",
