@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.75 — 2026-12-24: updates for the MacBook server with one Approve tap
+
+**What changed.** The Deployer can now ask you about an update for three services on your Sessions MacBook: research,
+the maintenance investigator and the Pi watch. You see what changes and tap Approve, the same way as for Home
+Assistant. The MacBook then checks every file, installs it, watches the service for 90 seconds, and puts the old
+version back by itself if it does not run well. You get one message with the result.
+
+**Why it helps you.** No more opening the SSH app, pasting a command and typing your MacBook password for these
+updates.
+
+**Anything to watch.** Nothing happens until the MacBook has been set up once, which is a separate step with your yes.
+Installing this update changes nothing on the MacBook. The Deployer's page shows one new line, "MacBook key words".
+Everything else on the MacBook still needs your password.
+If you remove the Deployer and install it fresh, the MacBook has to be set up once more.
+
+<details><summary>Technical details</summary>
+
+New closed request kind `house_brain_mac_install_request.v1` (`hbd/mac_install.py`, shared rules in `hbd/mac_note.py`):
+service (one of three), commit, installed commit and review record; no path, content or command. The files are read from
+`main`; after Approve one Ed25519-signed note names each file by SHA-256, for one machine, one use and 30 minutes. It is
+shown on `sensor.house_brain_deployer_status` as attribute `mac_install` (public key, its words, note, signature). The
+private key is made on the Pi, stays in `/data/mac_install` (mode 600) and is never shown. The Deployer never contacts
+the MacBook. A service file may change only in restart, timing, limit and description lines. No new option, port or
+permission. Records `docs/validation/MACBOOK_PASSWORD_FREE_INSTALL_DESIGN_REVIEW_2026-12-23.md` and
+`docs/validation/MACBOOK_PHONE_INSTALL_BUILD_DESIGN_REVIEW_2026-12-24.md` (MB-COORD-141). Built on 0.3.74.
+
+</details>
+
 ## 0.3.74 — 2026-12-23: may install your new Messages page
 
 **What changed.** The Deployer can now create one new page in Home Assistant: **Messages**. It lists the phone messages

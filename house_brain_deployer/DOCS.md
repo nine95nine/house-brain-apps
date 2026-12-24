@@ -204,6 +204,11 @@ the list with the repository record (`tools/package_hand_edit_sweep.py`) to find
 - **Messages page** (0.3.74): live text (a template) on a new page is refused, with one exception: the reviewed Messages
   page, matched letter for letter by its fingerprint. Your approval names it: "Shows live text, read only". It only
   shows the phone messages already sent.
+- **MacBook update** (`house_brain_mac_install_request.v1`, 0.3.75): after your Approve, the Deployer signs a note that
+  names the exact files for one of three services on the Sessions MacBook. The MacBook's own installer checks and
+  installs them, or refuses, and tells you. It works only after the MacBook was set up once
+  (`ops/macbook/mac-install/README.md`). The note counts once and for 30 minutes. Only one update waits at a time. If the
+  App is removed and installed fresh, it makes a new key and the MacBook must be set up again.
 - **Snapshot** (`house_brain_dashboard_snapshot_request.v1`, 0.3.54): read-only. After your Approve it reads every
   dashboard and the entity list and posts a copy of all dashboards on the request's issue, as `DSNAP1` comment parts
   followed by the usual result. Values that look secret (tokens in addresses, keys named like `api_key`) are replaced by

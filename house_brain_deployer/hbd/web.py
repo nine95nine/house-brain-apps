@@ -68,6 +68,7 @@ class ApprovalBoard:
         self._undo_req: str | None = None
         # 0.3.24 (#985): which history is in use, and an owner-only "Go back" (sets the moved history aside)
         self._history_line = ""
+        self._mac_words = ""         # 0.3.75: the four words of the MacBook signing key (public)
         self._back_nonce = ""
         self._back_owner = ""
         self._back_by: str | None = None
@@ -286,6 +287,14 @@ class ApprovalBoard:
         with self._lock:
             return list(self._queued)
 
+    def set_mac_words(self, words: str) -> None:
+        with self._lock:
+            self._mac_words = words[:60]
+
+    def mac_words(self) -> str:
+        with self._lock:
+            return self._mac_words
+
     def set_history(self, line: str, owner_user_id: str, offer_back: bool) -> None:
         with self._lock:
             self._history_line = line[:300]
@@ -370,7 +379,7 @@ def expires_in(left: int) -> str:
 
 def _extras(board: "ApprovalBoard") -> dict:
     """0.3.40: the page parts every render shows (missed approvals and the requests coming up)."""
-    return {"again_offer": board.again_state(), "queued": board.queued_state()}
+    return {"again_offer": board.again_state(), "queued": board.queued_state(), "mac_words": board.mac_words()}
 
 
 BUSY_BANNER = ('<p class="w"><b>Install in progress.</b> Updating, restarting or reconfiguring the House Brain '
@@ -382,7 +391,7 @@ def render(pending: Pending | None, last: str, action: str, note: str = "",
            undo_offer: tuple[str, list[dict]] = ("", []), busy: bool = False,
            release_status: tuple[tuple[str, str], ...] = (), history: tuple[str, str] = ("", ""),
            again_offer: tuple[str, list[dict]] = ("", []), queued: list[str] | tuple = (),
-           startup: tuple[str, str] = ("", ""), stale: str = "") -> str:
+           startup: tuple[str, str] = ("", ""), stale: str = "", mac_words: str = "") -> str:
     banner = BUSY_BANNER if busy else ""
     if startup[0]:    # 0.3.49: STARTING / HELD. Plain words first; nothing here can approve anything.
         label = {"STARTING": "Starting", "HELD": "Held"}.get(startup[0], startup[0].title())
@@ -463,6 +472,8 @@ def render(pending: Pending | None, last: str, action: str, note: str = "",
                      '<button class="r" name="choice" value="back">Go back to the previous history</button></form>'
                      '<p class="m">Sets the moved history aside (kept, never deleted). It takes effect when the '
                      'Deployer next restarts; your previous history was never changed.</p>')
+        if mac_words:
+            body += f'<p class="m">MacBook key words: {html.escape(mac_words)}</p>'
         if result:
             body += f'<p class="m">Last result: {html.escape(result)}</p>'
         if last:

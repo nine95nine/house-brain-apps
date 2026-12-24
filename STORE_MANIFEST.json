@@ -23,12 +23,12 @@
       "version": "0.1.3"
     },
     "house_brain_deployer": {
-      "files": 82,
-      "review_record": "docs/validation/MORNING_MESSAGE_FITS_THE_PHONE_DESIGN_REVIEW_2026-12-23.md",
-      "review_record_blob": "f737d3900486ec57f9b4c27cd149ac1ded1a264c",
-      "source_commit": "879a34393ffa8a25697be631edd74946ae31afc5",
-      "source_manifest_sha256": "e3328452d65006bb397772beca6a15e2bdae933929164360521689a66791485d",
-      "version": "0.3.74"
+      "files": 84,
+      "review_record": "docs/validation/MACBOOK_PHONE_INSTALL_BUILD_DESIGN_REVIEW_2026-12-24.md",
+      "review_record_blob": "fc1a201c4fee1778166d0b7982326c6a963ee234",
+      "source_commit": "afbbe4e460ec5d9df79549369a2a5d330af684a6",
+      "source_manifest_sha256": "6ec0821752f521e4f40eb15eb0b36bbf2d6721c6dad769bd7d9f31a57658a47a",
+      "version": "0.3.75"
     },
     "house_brain_energy_ai": {
       "files": 43,
@@ -110,11 +110,9 @@
     }
   },
   "released_apps": [
-    "house_brain_ai_access",
-    "house_brain_engineering_observer",
-    "house_brain_house_health_ai"
+    "house_brain_deployer"
   ],
   "schema_version": "house_brain_apps_store_manifest.v1",
-  "source_commit": "bbc117db78322bf4103aece5e28683ebe37a3c8a",
+  "source_commit": "afbbe4e460ec5d9df79549369a2a5d330af684a6",
   "source_repository": "private engineering repository"
 }

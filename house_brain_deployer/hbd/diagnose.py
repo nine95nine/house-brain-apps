@@ -270,6 +270,13 @@ def reask_refused(code: str, request_id: str, reask_of: str, detail: str = "") -
     return Reason(code, HOLD, f"Re-ask refused ({code}).", "Ask the AI to file a new request.", request_id)
 
 
+def mac_install_waiting(request_id: str, current: str, until: float) -> Reason:
+    """0.3.75: one signed MacBook approval at a time; the next one is asked when the first is used up."""
+    return Reason("MAC_INSTALL_WAITING", HOLD,
+                  f"Another MacBook update ({current}) was approved a moment ago; this one is asked after "
+                  f"{local_time(until)}.", "Nothing. It is asked by itself.", request_id)
+
+
 def unreadable(request_id: str, err: BaseException) -> Reason:
     return Reason("MANIFEST_UNREADABLE", HOLD, f"Could not download this request's manifest ({_detail(err)}).",
                   "Nothing if it clears on the next check.", request_id)

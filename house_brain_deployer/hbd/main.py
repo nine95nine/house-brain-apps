@@ -37,6 +37,7 @@ from . import (
     http_cleanup,
     integration_install,
     legacy_migrate,
+    mac_install,
     net,
     release_status,
     selfreport,
@@ -545,6 +546,9 @@ class Service:
         if integration_install.is_request(original_raw):   # 0.3.58: an add-on install is filed again, never re-asked
             self._reask_refused(request_id, digest, rq.reask_of, "REASK_INTEGRATION", "", issue)
             return False
+        if mac_install.is_request(original_raw):   # 0.3.75: a missed MacBook approval can be asked again
+            return self._mac_install(request_id, original_raw, digest, self.key(request_id), reask_of=rq.reask_of,
+                                     issue=issue)
         if is_lookup(original_raw):
             self._reask_refused(request_id, digest, rq.reask_of, "REASK_LOOKUP", "", issue)
             return False
@@ -724,6 +728,52 @@ class Service:
             return
         result = dell_ai_update.run(self.ensure_engine(), req, self.o.dry_run)
         self.finish(request_id, req.digest, req.tracking_issue, result, key=key)
+
+    def _mac_install(self, request_id: str, raw: bytes, digest: str, key: str, reask_of: str = "",
+                     issue: int | None = None) -> bool:
+        """0.3.75 (MB-COORD-141): one Approve for an update of a service on the Sessions MacBook. The Deployer only
+        signs a note; it never contacts the MacBook. Returns True when the poll must end."""
+        def done(req_digest: str, to: int | None, result: Result) -> None:
+            if reask_of:
+                self._finish_reask(request_id, req_digest, to, result, reask_of)
+            else:
+                self.finish(request_id, req_digest, to, result, key=key)
+        try:
+            req = mac_install.parse(raw)
+        except ManifestError as err:
+            done(digest, issue, Result(REFUSED, [f"mac_install: {err.code}"]))
+            return True
+        if req.request_id != (reask_of or request_id):
+            done(digest, req.tracking_issue, Result(REFUSED, ["request_id does not match its directory"]))
+            return True
+        if not mac_install.mac_note.RE_REQUEST_ID.fullmatch(request_id):
+            done(digest, req.tracking_issue, Result(REFUSED, ["mac_install: PATTERN"]))
+            return True
+        store = mac_install.Store(self._data_dir())
+        if store.last_request() == request_id:   # signed, then this App stopped before it could write that down
+            done(req.digest, issue or req.tracking_issue, mac_install.already_signed(
+                req, still_counts=store.waiting(time.time()) is not None))
+            return True
+        current = store.waiting(time.time())
+        if current is not None:
+            self.diag.add(diagnose.mac_install_waiting(request_id, str(current.get("request_id")),
+                                                       float(current["expires_at"])))
+            return False   # not recorded: asked on a later poll; other requests go on meanwhile
+        limited = self._limit_reason(request_id)
+        if limited:
+            self.j.audit(request_id, "RATE_LIMITED")
+            self.diag.add(limited)
+            self._announce_hold(limited, req.tracking_issue)
+            self._offer_lift()
+            return True
+        if reask_of:
+            req = dataclasses.replace(req, request_id=request_id, digest=digest,
+                                      tracking_issue=issue or req.tracking_issue)
+            if not self.o.dry_run:
+                self.j.link_reask(reask_of, request_id)
+            self.j.audit(request_id, "REASK", reask_of=reask_of, requested_by=req.requested_by)
+        done(req.digest, req.tracking_issue, mac_install.run(self.ensure_engine(), req, self.o.dry_run, store))
+        return True
 
     def _dashboard(self, request_id: str, raw: bytes, digest: str, key: str) -> None:
         """0.3.43: the read-only dashboard scan, or the owner-approved dashboard rename / undo; 0.3.54: the read-only
@@ -1323,6 +1373,8 @@ class Service:
             "previous_run": self.forensics.previous.get("verdict") if self.forensics is not None else None,
             # 0.3.73 (MB-FABRIC-119 F5): the owner's adoption key this start used ("" when none), on every health post
             "adopted_folder": working_journal_adopted(),
+            # 0.3.75 (MB-COORD-141): the public key, its four words and the signed note waiting for the MacBook
+            "mac_install": mac_install.Store(self._data_dir()).shown(time.time(), self.o.notify_service),
         }
 
     def _close_poll(self) -> None:
@@ -1337,6 +1389,7 @@ class Service:
             return
         self.status(self.diag.state(), h)
         if self.board is not None:
+            self.board.set_mac_words(str(h["mac_install"].get("words") or ""))
             self.board.set_health(h["last_check"], self.diag.lines(), h["last_result"])
             if not self.j.load_txn():
                 self._offer_undo()
@@ -1466,6 +1519,7 @@ class Service:
             integration = integration_install.is_request(raw)   # 0.3.58: the weather add-on install (a change)
             dell = dell_ai_setup.is_request(raw)    # 0.3.65: the Dell AI agent set-up (a change, owner-approved)
             dell_update = dell_ai_update.is_request(raw)   # 0.3.66: the Dell instructions swap (a change)
+            mac = mac_install.is_request(raw)       # 0.3.75: an update of a service on the Sessions MacBook (a change)
             if selected and legacy != legacy_migrate.UNSELECT:
                 # A selection waits for the next start; new results would not be in the moved history.
                 self.diag.add(diagnose.Reason("LEGACY_SELECTED_WAITING", diagnose.HOLD,
@@ -1477,7 +1531,7 @@ class Service:
             lookup = lookup or dash is not None or d5
             # lookups are read-only in both modes; the Companion set-up changes Home Assistant, so it is keyed per mode
             key = request_id if lookup and companion != "setup" else self.key(request_id)
-            if dash in ("rename", "undo") or d5 or integration or dell or dell_update:
+            if dash in ("rename", "undo") or d5 or integration or dell or dell_update or mac:
                 key = self.key(request_id)   # dashboard writes preserve dry-run ID separation
             seen = ledger.get(key)
             if seen:
@@ -1502,6 +1556,10 @@ class Service:
             if dell_update:
                 self._dell_update(request_id, raw, digest, key)
                 return  # at most one request per poll
+            if mac:
+                if self._mac_install(request_id, raw, digest, key):
+                    return  # at most one request per poll
+                continue
             if lookup:
                 if enroll:
                     self._writer_enroll(request_id, raw, digest)

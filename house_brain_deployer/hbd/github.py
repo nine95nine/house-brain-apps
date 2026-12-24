@@ -89,6 +89,11 @@ class GitHub:
             if isinstance(item, dict) and item.get("type") == "dir" and isinstance(item.get("name"), str)
         )
 
+    def list_folder(self, path: str, ref: str) -> list[dict]:
+        """0.3.75: the entries of one repository folder at a commit (name and type are used)."""
+        data = self._get(f"contents/{urllib.parse.quote(path, safe='/')}", ref=ref)
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
     def read_file(self, path: str, ref: str) -> bytes:
         quoted = urllib.parse.quote(path, safe="/")
         return self._get(f"contents/{quoted}", raw=True, ref=ref)
