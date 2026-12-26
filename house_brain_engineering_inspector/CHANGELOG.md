@@ -4,6 +4,12 @@ Plain-words notes for each version of this App, newest first. Home Assistant sho
 
 The Engineering Inspector is a read-only helper. It reads the house's sensor values, removes private details, and sends a short summary so the AI helpers can see how the house is doing. It reads and reports; it does not control or switch anything.
 
+## 0.2.38 — 2026-12-24
+
+**What changed:** The last pool panel reading from a spa session is now kept on the Pi, so an update or restart no longer loses it. The AI helpers can also read: the House Health AI version, Home Assistant's own version number, the last 24 hours of the "smoke or CO detector is not reporting" sensor, and Ring's one-word link status ("ok" or "error") for the living room and master bedroom detectors. Pool panel names and Bluetooth names now go through the same privacy filter as every sensor. Two finished one-time checks (family sensors, cooling release 18) and their setting are gone, a damaged settings file is reported as exactly that, and only one send runs at a time.
+**Why it helps:** The spa temperature question can be answered from a real spa hour, even after a restart. The AIs can say since when a detector has been silent, and read the installed versions without asking you.
+**Anything to watch:** After the first weekend spa hour, the pool panel reading should show a "last spa session" that stays after a restart. Each spa session keeps one small file (a few KB) in this App's own folder; nothing is deleted. In a full snapshot the pool panel part takes its few KB before the 24-hour history does, so history can be shortened to fit (true since 0.2.36, not said there). It still only reads and reports; it does not switch anything.
+
 ## 0.2.37 — 2026-12-24
 
 **What changed:** Uses read rules version 1.18.0. The AI helpers can now read which smoke or carbon monoxide detector is not reporting, how many cooling messages went out today by kind, which MacBook checks are failing or warning, how many mail accounts the bill updater read, when the backup mail alert last went to the phone, the Deployer's folder key, and the AI Access mode and version.

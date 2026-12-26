@@ -1,13 +1,13 @@
 name: "House Brain Engineering Inspector"
-version: "0.2.37"
+version: "0.2.38"
 slug: "house_brain_engineering_inspector"
 description: >-
-  Owner-private, read-only Home Assistant engineering inspection App.
-  Reads bounded Home Assistant state/registry metadata and package-file metadata
-  only. It has no service-call, Docker, host, device, shell-command, write, or
-  physical authority. Optional (off by default): the privacy-filtered sensor
-  snapshot sender for the House Brain AI read plane (dry run first).
-  R1 family registry ID/unique-ID collision checks emit counts only in existing App logs.
+  Read-only eyes for the owner's AI helpers. Off by default: it then only counts
+  entities and package files once. In export mode it sends one privacy-filtered
+  snapshot to the owner's private House Brain mailbox every 5 minutes: sensor
+  values, up to 24 hours of changes for a short list, Bluetooth and storage health,
+  the Jandy pool panel readings and Home Assistant's version number. It cannot
+  switch, change or restart anything in Home Assistant.
 arch:
   - aarch64
 homeassistant: "2026.8.3"
@@ -48,7 +48,7 @@ options:
   family_light_pilot_origin: ""
   family_light_pilot_write_key: ""
 schema:
-  entity_snapshot_mode: list(off|dry_run|export|r18_preflight)
+  entity_snapshot_mode: list(off|dry_run|export)
   broker_entity_url: str?
   entity_write_key: password?
   family_light_pilot: bool

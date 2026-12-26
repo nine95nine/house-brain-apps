@@ -11,6 +11,11 @@ ledger (A1); the first collection after more than 2 minutes without one marks th
 versus stale is measured from the App's own change points (A4); an unexpected error in one cycle is CYCLE_FAILED
 with its class on the status, never the end of the App (A5); the size of the states reply is on the status (A7);
 the hourly prune no longer touches the store's unused legacy tables (A9, part).
+
+0.1.4 (MB-FABRIC-193): a day of change points older than 45 days is kept for good before it leaves the working table
+(kept_days.py); while that is not possible, the App's database is reported as a problem and nothing is pruned. A
+clock that was ahead and is put right no longer stops learning and the hourly work until the wrong time comes round,
+and what was stamped on it is set aside, never read as real later (MB-FABRIC-217, series.py).
 """
 import resource
 import sqlite3
@@ -29,6 +34,7 @@ from .ups_ledger import UpsLedger
 
 FAST_S, LEARN_S, PRUNE_S = 60, 300, 3600
 UPS_WINDOW_S = 45 * 86400
+DB_CAP_MB = 128          # 0.1.4: was 64; 80 MB of it at most is the kept days (kept_days.MAX_BYTES)
 RESERVED = {
     'heat_safety': 'RESERVED: needs Cooling AI time constant over an internal read-only route (decision D5)',
     'per_room_mold': 'RESERVED: needs per-room humidity sensors',
@@ -40,8 +46,13 @@ NOT_HERE = {'always_on_creep': 'Energy AI owns it (decision D1)', 'low_battery_a
             'solar_health': 'Energy AI', 'leak_detection': 'Water AI', 'app_health': 'Systems AI'}
 
 
+def elapsed(now, last, every):
+    """True once `every` seconds have passed since `last`, or when `last` is ahead of now (the clock was put back)."""
+    return not 0 <= now - last < every
+
+
 class Runtime:
-    def __init__(self, data_dir, client, gate, max_mb=64):
+    def __init__(self, data_dir, client, gate, max_mb=DB_CAP_MB):
         self.store = Store(Path(data_dir) / 'house_health_ai.sqlite', max_mb=max_mb)
         self.db_cap_bytes = int(max_mb * 1024 * 1024)
         self.client, self.gate = client, gate
@@ -102,8 +113,10 @@ class Runtime:
             return False
 
     def collect(self, states, now):
-        self.inputs['store'] = True
+        self.inputs['store'] = not self.series.kept.stuck
         self.series.mark_silence(now)
+        if self.series.put_back:
+            self.clock_put_back(now)
         self.series.add_live(states, now)
         self.now_view = self.view(states, now)
         try:
@@ -111,14 +124,29 @@ class Runtime:
         except (OSError, ValueError):
             self.backfill_last = 'FAILED'
         self.inputs['history'] = {'IDLE': 'IDLE', 'DONE': True, 'EMPTY': True}.get(self.backfill_last, False)
-        if now - self.last['learn'] >= LEARN_S:
+        if elapsed(now, self.last['learn'], LEARN_S):
             self.learn(now, states)
-        if now - self.last['prune'] >= PRUNE_S:
+        if elapsed(now, self.last['prune'], PRUNE_S):
             self.last['prune'] = now
-            # Only the App's own 45-day change points are pruned. The store's legacy tables (samples, hourly, events,
-            # copied from Energy AI and never used here) are no longer touched (0.1.2, A9 part).
+            # Only the App's own change points older than 45 days leave their table, each day kept for good first. The
+            # store's legacy tables (samples, hourly, events, copied from Energy AI and never used here) are no longer
+            # touched (0.1.2, A9 part).
             self.series.prune(now)
+            self.inputs['store'] = not self.series.kept.stuck
         return True
+
+    def clock_put_back(self, now):
+        """What the App remembers with a time later than now was noted on the wrong clock and counts from now: a drift
+        waiting to be confirmed, an open outage and the frozen UPS prediction would else wait for that time to come."""
+        self.score.clock_put_back()
+        for drift in self.memory['drift'].values():
+            for held in (drift, drift.get('pending') or {}):
+                held.update({k: now for k in ('since', 'at') if isinstance(held.get(k), (int, float)) and held[k] > now})
+        episode = self.memory.get('episode') or {}
+        episode.update({k: now for k in ('start', 'last_active') if episode.get(k, now) > now})
+        prediction = self.score.book['ups']['prediction'] or {}
+        if prediction.get('made_at', now) > now:
+            prediction['made_at'] = now
 
     def read_history(self, entity, start, end):
         """One recorder read for the series backfill; None when it failed (never filled in)."""

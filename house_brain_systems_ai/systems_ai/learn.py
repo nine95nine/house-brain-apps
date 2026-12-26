@@ -85,6 +85,21 @@ def freeze(store, metric, points, now):
     store.put('forecasts:' + metric, book[-KEEP_FORECASTS:])
 
 
+def put_right(store, metric, fix):
+    """0.3.43: forecasts frozen on a clock that ran ahead are kept aside, never scored; a due time that has not really
+    passed is open again."""
+    book = store.get('forecasts:' + metric, [])
+    gone = [f for f in book if fix.wrong(f['made_at'])]
+    if gone:
+        with store.db:
+            fix.aside('forecasts:' + metric, gone)
+    keep = [f for f in book if not fix.wrong(f['made_at'])]
+    for f in keep:
+        if f['actual'] == 'MISSING' and fix.now - f['due_at'] <= 2 * 86400:
+            f['actual'] = None
+    store.put('forecasts:' + metric, keep)
+
+
 def score(store, metric, points, now):
     """Score due forecasts against the nearest actual within one hour; never rewrite a scored row."""
     book = store.get('forecasts:' + metric, [])

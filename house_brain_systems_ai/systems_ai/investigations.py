@@ -35,12 +35,16 @@ matching playbook and above public research. Only an ANSWERED answer explains a 
 answer or an invalid answer never does and never reads as "nothing wrong". A SPECIALIST line never gives the recommended
 request and never satisfies the ledger: proposals and suggestions are unchanged. The ledger reads a SPECIALIST line by its
 stable fact id (route, status, evidence ids without times), so an hourly re-ask with only newer ages is not progress.
+
+0.3.43 (MB-FABRIC-150 A5): an investigation that leaves the list (90 days, or beyond the newest 100) is first copied
+into the append-only history and read back; when that fails nothing leaves the list and the owner is told.
 """
 import hashlib
 import json
 
 from .link import question_revision
-from . import link, playbooks, specialists
+from . import link, onm_link, playbooks, specialists, research_evidence
+from .archive import History
 
 OPEN_AFTER_WARNING_S = 3600
 EXPIRE_S = 7 * 86400
@@ -96,10 +100,15 @@ class Investigations:
     def __init__(self, store, stall_reviews=STALL_DEFAULT):
         self.store = store
         self.stall_reviews = stall_threshold(stall_reviews)
+        self.research_apps, self.research_observed_at = {}, None
+        self.history = History(store, 'investigations')
+        self.not_opened = False                   # no room for a new one while old ones cannot be archived
         self.state = store.get(self.STATE_KEY, {'items': {}})
         if self.state.get('rule', 1) < 2:
             # 0.3.1, once: drop what the 0.3.0 rule opened for cases already cleared; they never investigated
             # anything live. Live items stay.
+            old = [v for v in self.state['items'].values() if v.get('closed_at') is not None]
+            self.state['superseded'] = self.state.get('superseded', []) + old                  # 0.3.43: archived
             self.state['items'] = {k: v for k, v in self.state['items'].items() if v.get('closed_at') is None}
             self.state['rule'] = 2
 
@@ -111,6 +120,8 @@ class Investigations:
         if held:
             return {**self.report(now), 'held': True}
         by_id = {i['id']: i for i in incidents}
+        self.not_opened = False
+        room = self.history.room(self.state)
         for case in cases.values():
             iid = 'inv-' + case['id']
             item = items.get(iid)
@@ -122,10 +133,15 @@ class Investigations:
             previous = None
             if item is not None and item.get('outcome') == PAUSED_OUTCOME and case['status'] in ACTIVE:
                 # No longer all accepted: a fresh item starts now; the set-aside one is kept inside it (one level).
+                if item.get('previous') is not None:
+                    self.state['superseded'] = self.state.get('superseded', []) + [item]       # 0.3.43: archived whole
                 previous = {k: item.get(k) for k in ('opened_at', 'closed_at', 'status', 'outcome', 'answer')}
                 item = None
             if item is None:
                 if previous is None and not should_open(case, now):
+                    continue
+                if previous is None and not room:
+                    self.not_opened = True
                     continue
                 item = items[iid] = {
                     'id': iid, 'case': case['id'], 'opened_at': now, 'expires_at': now + EXPIRE_S,
@@ -140,7 +156,10 @@ class Investigations:
                 item.update(status='CLOSED', closed_at=now, outcome=case['status'])
                 continue
             item['answer'] = answer(case, by_id.get(case['id']), cases, matched, item.get('research'),
-                                    item.get('specialist'), now)
+                                    item.get('specialist'), now,
+                                    research_scope=research_evidence.observed_scope(case.get('problems'),
+                                      self.research_apps, self.research_observed_at, now),
+                                    research_apps=self.research_apps)
             item['status'] = 'NEEDS_ENGINEER' if item['answer']['abstained'] else 'ANSWERED'
             if self._ledger(item, case, now):
                 item['status'] = 'STALLED'
@@ -171,8 +190,19 @@ class Investigations:
         case = cases.get(item['case'])
         if case is None or case['status'] not in LIVE:
             return None
-        if revision is not None and revision != question_revision(item, case):
+        target = research_evidence.observed_scope(case.get('problems'), self.research_apps,
+                                                 self.research_observed_at, now)
+        if revision is not None and revision != question_revision(item, case, target):
             return None
+        if 'research_evidence' in result:
+            try:
+                full = research_evidence.validate(result['research_evidence'])
+                if (revision is None or full['scope'] != target or full['made_at'] > now + 30
+                        or not now < full['expires_at'] <= item['expires_at']):
+                    return None
+                result = {**result, 'research_evidence': research_evidence.compact(full)}
+            except (ValueError, TypeError, KeyError):
+                return None
         updated = {**item, 'research': {**result, 'at': now}}
         return {**self.state, 'items': {**self.state['items'], result['task']: updated}}
 
@@ -215,18 +245,45 @@ class Investigations:
         led['stalled_at'] = (led['stalled_at'] or now) if stalled else None
         return stalled
 
+    def put_right(self, fix):
+        """0.3.43: what was noted on a wrong clock (archive.Fix); one that only looked expired goes on."""
+        for item in list(self.state['items'].values()) + self.state.get('superseded', []):
+            led = item.get('ledger') or {}
+            similar = [r for a in (item, item.get('previous') or {}) for r in (a.get('answer') or {}).get('similar', [])]
+            for row in [item.get('previous'), item.get('research')] + led.get('entries', []) + similar:
+                fix.row(row, 'at', 'opened_at', 'closed_at')
+            for row in [item.get('specialist')] + list((item.get('specialist') or {}).get('answers', {}).values()):
+                fix.row(row, 'asked_at', 'at')
+            if led:
+                led['next_review_at'] = fix.due(led['next_review_at'], REVIEW_S)
+                fix.row(led, 'stalled_at')
+            item['expires_at'] = fix.due(item['expires_at'], EXPIRE_S)
+            fix.row(item, 'opened_at', 'closed_at')
+        if fix.back:
+            for item in self.state['items'].values():
+                if item['status'] == 'EXPIRED' and fix.now < item['expires_at']:
+                    item.update(status='WORKING', closed_at=None, outcome=None)
+        self.store.put(self.STATE_KEY, self.state)
+
     def _prune(self, now):
         items = self.state['items']
         for item in items.values():
             if item['closed_at'] is not None and (item.get('ledger') or {}).get('known'):
                 item['ledger']['known'] = []           # a closed investigation learns nothing more
+        kept = dict(items)
         for iid in [i['id'] for i in items.values() if i['closed_at'] is not None
                     and now - i['closed_at'] > KEEP_DAYS * 86400]:
-            items.pop(iid)
-        if len(items) > KEEP:
-            done = sorted((i for i in items.values() if i['closed_at'] is not None), key=lambda i: i['opened_at'])
-            for i in done[:len(items) - KEEP]:
-                items.pop(i['id'])
+            kept.pop(iid)
+        if len(kept) > KEEP:
+            done = sorted((i for i in kept.values() if i['closed_at'] is not None), key=lambda i: i['opened_at'])
+            for i in done[:len(kept) - KEEP]:
+                kept.pop(i['id'])
+        gone = [i for iid, i in items.items() if iid not in kept] + self.state.get('superseded', [])
+        if gone and self.history.seal(self.STATE_KEY, {**self.state, 'items': kept, 'superseded': []},
+                                      [(i['id'], i['closed_at'] or i['opened_at'], i) for i in gone], now):
+            for iid in [i for i in items if i not in kept]:
+                items.pop(iid)
+            self.state['superseded'] = []
 
     def report(self, now):
         rows = sorted(self.state['items'].values(), key=lambda i: (i['closed_at'] is not None, -i['opened_at']))
@@ -234,12 +291,14 @@ class Investigations:
                  for i in rows[:SHOW]]
         return {'counts': {s: sum(i['status'] == s for i in rows) for s in STATUSES}, 'items': shown,
                 'kept': len(rows), 'held': False, 'tier_now': 'T0',
+                'archive': self.history.report(), 'not_opened': self.not_opened,
                 'stall_reviews': self.stall_reviews, 'review_every_s': REVIEW_S,
                 'note': 'Investigations explain and recommend; they never act. Any fix is your tap in Maintenance '
                         'or the Deployer.'}
 
 
-def answer(case, incident, cases, matched=None, research=None, specialist=None, now=None):
+def answer(case, incident, cases, matched=None, research=None, specialist=None, now=None, *, research_scope=None,
+           research_apps=None):
     """T0: evidence, case memory and ranked hypotheses. Deterministic; every claim cites evidence ids.
     0.3.3: a matching playbook (a solved real case) ranks first and gives the recommended request.
     0.3.13: SPECIALIST lines (specialists.lines) come next, above research; they never give a request."""
@@ -267,6 +326,12 @@ def answer(case, incident, cases, matched=None, research=None, specialist=None, 
         hyps.append({'kind': 'RESEARCH', 'text': f"Public research found {sources} source(s) on {sites} site(s)"
                      f"{note}{dup} (untrusted): {top['title'][:120]} — {top['url']}",
                      'evidence': [f"research:{research['task']}@{int(research['at'])}"]})
+        trace = research.get('research_evidence')
+        if isinstance(trace, dict) and trace.get('schema') == research_evidence.SUMMARY:
+            hyps[-1]['fact'] = 'research_evidence:' + trace['digest']
+            hyps[-1]['evidence'] = ['research:' + trace['digest']]
+            hyps[-1]['evidence'] += ['research_sha256:' + r['content_sha256'] for r in trace['sources']
+                                     if r.get('content_sha256')]
     fixed = [s for s in similar if s['status'] == 'FIXED_VERIFIED']
     if fixed:
         s = fixed[0]
@@ -298,10 +363,11 @@ def answer(case, incident, cases, matched=None, research=None, specialist=None, 
     recommended = case['suggested'][0] if case.get('suggested') else None
     hyps = hyps[:MAX_HYPOTHESES]
     explaining = [h for h in hyps if h.get('explains', True)]     # a not-checked/nothing-seen line explains nothing
-    return {'tier': 'T0', 'evidence': evidence[:20], 'similar': similar, 'hypotheses': hyps,
+    result = {'tier': 'T0', 'evidence': evidence[:20], 'similar': similar, 'hypotheses': hyps,
             'recommended': recommended, 'playbooks': list(dict.fromkeys(m['playbook'] for m in known)),
             'confidence': explaining[0]['kind'] if explaining else 'NEEDS_ENGINEER',
             'abstained': not explaining}
+    return onm_link.research_view(result, (research or {}).get('research_evidence'), research_scope, now, research_apps)
 
 
 # -- 0.3.4 progress ledger helpers (W26-C6) ----------------------------------------------------------------------

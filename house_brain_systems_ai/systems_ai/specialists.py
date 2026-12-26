@@ -133,6 +133,12 @@ class Asker:
     def used(self, app, now):
         return self.budget.get(local_day(now), {}).get(app, 0)
 
+    def put_right(self, fix):
+        """0.3.43: days counted on a clock that ran ahead (archive.Fix)."""
+        if fix.back:
+            fix.days('specialists:budget', self.budget)
+            self.store.put('specialists:budget', self.budget)
+
     def step(self, investigations, cases, targets, client, now, held=False):
         """investigations: the Investigations object; cases: {id: case}; targets: {app name: {'state', 'hostname',
         'port'}} from the last slow cycle; client.answer(hostname, port, topic) -> bytes or None. Returns how many

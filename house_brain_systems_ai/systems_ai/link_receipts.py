@@ -84,6 +84,8 @@ class Receipts:
         admitted = time.time() if now is None else float(now)
         if self.require_secure and not secure:
             raise link.LinkError('TRANSPORT_UPGRADE_REQUIRED')
+        if 'research_evidence' in validated and not secure:
+            raise link.LinkError('TRANSPORT_UPGRADE_REQUIRED')
         payload = encode({'revision': revision, 'payload': validated} if secure else validated)
         identity = _digest(route, payload)
         with closing(sqlite3.connect(self.db_uri, uri=True, timeout=1)) as db, db:
@@ -212,6 +214,10 @@ class Receipts:
             'archived_messages': db.execute('SELECT COUNT(*) FROM day_records WHERE namespace=?',
                                             (ARCHIVE_NAMESPACE,)).fetchone()[0],
             'archived_bytes': self._archived_bytes(db),
+            'active_records': db.execute('SELECT COUNT(*) FROM link_receipts').fetchone()[0],
+            'active_record_limit': MAX_RECORDS,
+            'active_bytes': db.execute('SELECT COALESCE(SUM(size), 0) FROM link_receipts').fetchone()[0],
+            'active_byte_limit': MAX_BYTES,
             'archive_byte_limit': MAX_ARCHIVE_BYTES,
             'database_pages': db.execute('PRAGMA page_count').fetchone()[0],
             'database_free_pages': db.execute('PRAGMA freelist_count').fetchone()[0],

@@ -17,6 +17,9 @@ profile house-brain-engineering-inspector flags=(attach_disconnected,mediate_del
   /opt/house-brain-engineering-inspector/embedded.* r,
   /data/ r,
   /data/options.json r,
+  # 0.2.38 (MB-FABRIC-147 A1): the one folder this App writes, its own spa-session captures. The options stay read only.
+  /data/spa_sessions/ rw,
+  /data/spa_sessions/* rw,
   /usr/local/lib/python3.14/ r,
   /usr/local/lib/python3.14/** mr,
   /usr/local/lib/libpython3.14.so* mr,

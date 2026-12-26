@@ -2,6 +2,12 @@
 
 Plain-words notes for each version of this App, newest first. Home Assistant shows them on the Update screen.
 
+## 0.2.3 — 2026-12-26
+
+**What changed:** Water AI now starts by itself when the Pi starts, and Home Assistant can restart it if it hangs. You said yes to both on December 24. The start needs nothing from you, unless you moved the Start on boot switch before: then your setting stays. The restart needs one switch only you can turn on: on your iPhone, open Home Assistant, tap Settings, Apps, House Brain Water AI, and turn on Watchdog; check there that Start on boot is on too. Also fixed: if the Pi's clock ran ahead and was put right, Water AI stopped learning until the wrong time came round again; now it carries on at once.
+**Why it helps:** After a power cut Water AI is back without you doing anything, so the tank and yard records have no long hole, and a frozen App does not stay frozen.
+**Anything to watch:** Nothing new is read or sent, and it still changes nothing. It is only restarted when it has done nothing for more than 3 minutes, or does not answer, twice in a row; never for being slow, paused by the kill switch, or waiting for Home Assistant to start. If you stop it on purpose, turn Start on boot off too, or it comes back with the next Pi start. Going back to 0.2.2 is safe.
+
 ## 0.2.2 — 2026-12-23
 
 **What changed:** Fixes from a full review of the installed 0.2.1. The timer battery dates now aim at the same low-battery threshold your irrigation package uses: your helper reads 0 % today, which the package treats as "use 40 %", so Water AI now uses 40 % too (before, it aimed at an empty battery), and the page says where the number came from. Each timer now has a weekly count of the times Water AI could not read its valve, by how long, so the short-gap limits added in 0.2.1 can be checked against real gaps. The page and status show how big Home Assistant's list of states is (Water AI downloads the whole list each minute and refuses one over 4 MB), and say so once it passes half of that. A slow history read no longer makes the same minute wait for a weather call too. An unexpected error in one minute is now reported as a failed minute and the App carries on, instead of stopping. The App runs under its own locked-down AppArmor profile. The notes say how long each kind of data is kept, and no longer suggest deleting the database.

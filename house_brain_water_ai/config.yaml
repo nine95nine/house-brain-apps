@@ -1,5 +1,5 @@
 name: House Brain Water AI
-version: "0.2.2"
+version: "0.2.3"
 slug: house_brain_water_ai
 description: Read-only learner for the RO tank (in psi), ledger for the yard hose timers and its weather comparison;
   B-hyve keeps control; no commands, no state writes.
@@ -7,7 +7,7 @@ arch:
 - aarch64
 homeassistant: 2026.10.0
 startup: application
-boot: manual
+boot: auto
 stage: experimental
 init: false
 homeassistant_api: true
@@ -18,6 +18,7 @@ full_access: false
 apparmor: true
 ingress: true
 ingress_port: 8099
+watchdog: http://[HOST]:[PORT:8099]/health
 panel_icon: mdi:water-sync
 options:
   mode: SHADOW

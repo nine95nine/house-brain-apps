@@ -16,12 +16,28 @@ a failed read is retried at most 3 times (15, then 30 minutes apart) and never f
   missed stays a gap.
 - The backfill skips a recorder point when a stored point with the same reading lies within DUPLICATE_S after
   it (A8): the live copy of the same change, seen a few seconds later, is kept once, not twice.
+
+0.1.4 (MB-FABRIC-193): `pts` holds the last 45 whole local days for the learners. An older day is never just deleted: it
+goes into a sealed, checked copy kept for good (kept_days.py) and leaves `pts` only after that copy reads back.
+A backfill entry stamped more than an hour ahead of now was made while the clock was wrong and is read again.
+
+0.1.4 (MB-FABRIC-217): readings stamped in the future by a clock that ran ahead are kept, but never used as real ones.
+- Each silence is also noted as a span the App never lived through (`silences`). When the clock goes back INTO such a
+  span, and the time lived since fits, the clock had jumped ahead: every point later than now moves to `clock_ahead`
+  (in one step, nothing deleted), so no learner sees it now or when that time really comes. The stretch the App lived
+  on the wrong clock is noted in `clock_spans`, and the backfill leaves out what the recorder stamped in it.
+- When the clock goes back to a time the App has already lived through, it is the clock of NOW that is behind (or was
+  ahead for longer than its error): no point can be told to be wrong, so none is moved. Once the clock is past the
+  time it had reached before, the silence starts there, so putting it right is never taken for a jump ahead.
+- The set-aside points of a day go into that day's kept copy (book entry `clock_ahead`) when the day is 45 days old.
 """
 import bisect
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .entities import GAP, HISTORY, number, token
+from .kept_days import KeptDays
+from .store import encode
 
 ZONE = ZoneInfo('America/Phoenix')
 KEEP_DAYS = 45
@@ -33,6 +49,8 @@ MAX_POINTS_PER_DAY = 5000
 MAX_HISTORY_ROWS = 50000
 SILENCE_S = 120          # no collection for longer than this leaves a gap at the last collection + 60 s
 DUPLICATE_S = 90         # a recorder point this close before a stored point with the same reading is one change
+CLOCK_AHEAD = 'clock_ahead'   # the book entry of a kept day that holds its set-aside points
+CLOCK_SLACK_S = 3600     # a stamp further ahead of now than this was made by a clock that was wrong
 
 
 def local(at):
@@ -108,10 +126,16 @@ class Series:
         self.db.executescript('''
           CREATE TABLE IF NOT EXISTS pts (entity TEXT NOT NULL, t REAL NOT NULL, v REAL, s TEXT,
                                           PRIMARY KEY (entity, t));
+          CREATE TABLE IF NOT EXISTS silences (start REAL PRIMARY KEY, end REAL NOT NULL);
+          CREATE TABLE IF NOT EXISTS clock_ahead (entity TEXT NOT NULL, t REAL NOT NULL, v REAL, s TEXT,
+                                                  noted_at REAL NOT NULL, PRIMARY KEY (entity, t, noted_at));
+          CREATE TABLE IF NOT EXISTS clock_spans (start REAL NOT NULL, end REAL NOT NULL, noted_at REAL NOT NULL);
         ''')
         self.db.commit()
+        self.kept = KeptDays(store)
         self.days = store.get('history:days', {})
         self.last = store.get('series:last', {})
+        self.put_back = False       # True for the one collection that found the clock put back
 
     # -- live -------------------------------------------------------------------------------
     def add_live(self, states, now):
@@ -134,11 +158,23 @@ class Series:
         module notes), then record this collection. Returns the gap's time, or None."""
         last = self.store.get('series:collected_at')
         stamped = None
+        self.put_back = False
+        behind = self.store.get('series:behind')
+        if isinstance(last, (int, float)) and now < last:
+            self.put_back = self._set_aside(now, last)
+            if not self.put_back:
+                behind = max(behind or 0, last)             # a time already lived through, up to here
+                self.store.put('series:behind', behind)
+        elif behind is not None and now >= behind:
+            last, behind = behind, None                     # past it again: only what follows it was not seen
+            self.store.put('series:behind', None)
         if isinstance(last, (int, float)) and now - last > SILENCE_S:
             stamped = float(last) + 60
             with self.db:
                 self.db.executemany('INSERT OR IGNORE INTO pts VALUES (?,?,?,?)',
                                     [(entity, stamped, None, 'na') for entity in sorted(HISTORY)])
+                if behind is None:
+                    self.db.execute('INSERT OR REPLACE INTO silences VALUES (?,?)', (float(last), float(now)))
             # The next live reading is written again, even when it equals the one before the silence.
             self.last = {entity: 'None|na' for entity in HISTORY}
             self.store.put('series:last', self.last)
@@ -147,9 +183,42 @@ class Series:
         self.store.put('series:collected_at', float(now))
         return stamped
 
+    def _set_aside(self, now, last):
+        """The clock went back from `last` to `now`. When it had been ahead (see the module notes), move every point
+        later than now out of the learners' table and return True. One transaction: a stop leaves all of it or none."""
+        jump = self.db.execute('SELECT start, end FROM silences WHERE start <= ? AND end > ? ORDER BY end DESC LIMIT 1',
+                               (now, now)).fetchone()
+        if jump is None:
+            return False            # a time the App already lived through: the clock is behind now, not ahead before
+        start, end = jump
+        later = self.db.execute('SELECT COALESCE(SUM(end - start), 0) FROM silences WHERE start >= ?', (end,)).fetchone()[0]
+        if last - end - later > now - start + SILENCE_S:
+            return False            # more time lived since that jump than has really passed: it was an ordinary stop
+        for recs in self.days.values():         # days read on the wrong clock are read again
+            for day in [d for d, rec in recs.items() if rec.get('at', 0) > now]:
+                recs.pop(day)
+        self.last = {}              # the next live reading is written again, even when it did not change
+        with self.db:
+            self.db.execute('INSERT INTO clock_ahead SELECT entity, t, v, s, ? FROM pts WHERE t > ?', (now, now))
+            self.db.execute('DELETE FROM pts WHERE t > ?', (now,))
+            self.db.execute('INSERT INTO clock_spans VALUES (?,?,?)', (end, last, now))
+            self.db.execute('DELETE FROM silences WHERE start > ?', (now,))
+            self.db.execute('UPDATE silences SET end=? WHERE start=?', (now, start))
+            self.db.executemany('INSERT OR REPLACE INTO kv VALUES (?,?)',
+                                [('series:last', encode(self.last)), ('history:days', encode(self.days))])
+        return True
+
+    def _wrong_clock(self, points):
+        """The recorder's points without those it stamped while the clock was ahead. At the time those stamps name, the
+        App's own live points stand; a real recorder point inside the span is left out with them."""
+        spans = self.db.execute('SELECT start, end FROM clock_spans').fetchall()
+        return [p for p in points if not any(a - SILENCE_S <= p[0] <= b + SILENCE_S for a, b in spans)]
+
     # -- backfill -----------------------------------------------------------------------------
     def _needs(self, entity, day, now):
         rec = self.days.get(entity, {}).get(day)
+        if rec is not None and rec.get('at', 0) > now + CLOCK_SLACK_S:
+            return True         # read while the clock was ahead: the day may not have been over
         return rec is None or (rec.get('status') == 'FAILED' and rec.get('tries', 0) < MAX_TRIES
                                and now - rec.get('at', 0) >= RETRY_S * rec.get('tries', 0))
 
@@ -180,7 +249,7 @@ class Series:
             raw = read(entity, start - LOOKBACK_S, end)
             if raw is None:
                 raise ValueError('READ_FAILED')
-            got = changes(raw, entity)
+            got = self._wrong_clock(changes(raw, entity))
         except ValueError:
             rec.update(status='FAILED', at=int(now))
             self.store.put('history:days', self.days)
@@ -231,14 +300,39 @@ class Series:
                   for s in ('DONE', 'EMPTY', 'FAILED')}
         return {'status': 'BACKFILLING' if waiting else 'KEEPING', 'entity_days_waiting': waiting, **counts,
                 'points': self.db.execute('SELECT COUNT(*) FROM pts').fetchone()[0],
-                'silences_marked': self.store.get('series:silences', 0)}
+                'silences_marked': self.store.get('series:silences', 0),
+                'clock_ahead': {
+                    'times': self.db.execute('SELECT COUNT(*) FROM clock_spans').fetchone()[0],
+                    'points_set_aside': self.db.execute('SELECT COUNT(*) FROM clock_ahead').fetchone()[0]},
+                'kept_days': self.kept.state}
+
+    def due(self, now):
+        """[(day, start, book)] for every whole local day older than KEEP_DAYS that still has points in `pts`, set-aside
+        points, or an entry in the backfill day book, oldest first. The book holds the last two."""
+        cutoff = local_midnight(local_day(now - KEEP_DAYS * 86400))
+        days = {local_day(t) for (t,) in self.db.execute('SELECT t FROM pts WHERE t < ?', (cutoff,))}
+        days |= {day for recs in self.days.values() for day in recs if local_midnight(day) < cutoff}
+        aside = {}
+        for row in self.db.execute('SELECT * FROM clock_ahead WHERE t < ? ORDER BY entity, t, noted_at', (cutoff,)):
+            aside.setdefault(local_day(row[1]), []).append(list(row))
+        out = []
+        for day in sorted(days | set(aside)):
+            book = {e: recs[day] for e, recs in sorted(self.days.items()) if day in recs}
+            if day in aside:
+                book[CLOCK_AHEAD] = aside[day]
+            out.append((day, local_midnight(day), book))
+        return out
 
     def prune(self, now):
-        cut = now - KEEP_DAYS * 86400
-        with self.db:
-            self.db.execute('DELETE FROM pts WHERE t < ?', (cut,))
-        oldest = local_day(cut)
+        """Keep the days older than KEEP_DAYS for good, and only then clear them here (kept_days.py). A day that could
+        not be kept stays, points and book entries both."""
+        due = self.due(now)
+        done = self.kept.run(due, now)
         for recs in self.days.values():
-            for day in [d for d in recs if d < oldest]:
-                recs.pop(day)
-        self.store.put('history:days', self.days)
+            for day in done:
+                recs.pop(day, None)
+        if done:
+            with self.db:
+                self.db.executemany('DELETE FROM clock_ahead WHERE entity=? AND t=? AND v IS ? AND s IS ? AND noted_at=?',
+                                    [row for day, _, book in due if day in done for row in book.get(CLOCK_AHEAD, ())])
+                self.store.put('history:days', self.days)       # commits both

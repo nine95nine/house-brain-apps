@@ -26,6 +26,16 @@ class OpportunityMeters:
         self.state = store.get('b0:opportunity_meters', {'days': {}, 'waiting': {}, 'last_at': None})
         self.error = None
 
+    def put_right(self, fix):
+        """0.3.43: a clock put back is a gap in today, not the end of the count; days that have not begun are kept aside."""
+        self.state['waiting'] = {k: fix(at) for k, at in self.state['waiting'].items()}
+        self.state['last_at'] = fix(self.state['last_at'])
+        if fix.back:
+            fix.days('opportunity_meters', self.state['days'])
+            if day_at(fix.now) in self.state['days']:
+                self.state['days'][day_at(fix.now)]['gap'] = True
+        self.store.put('b0:opportunity_meters', self.state)
+
     def observe(self, now, investigations, radar_sources, *, held, t1=None, pickup=None):
         """No availability or pickup is inferred from silence. Missing inputs stay UNKNOWN.
 

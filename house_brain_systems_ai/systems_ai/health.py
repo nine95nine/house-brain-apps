@@ -24,6 +24,10 @@ LINE_CHARS = 80
 # Only these Maintenance page fix kinds, only for a House Brain App slug.
 PROPOSAL_KINDS = frozenset({'start_app', 'restart_app'})
 RE_TARGET = re.compile(r'(?:local|[0-9a-f]{8})_house_brain_[a-z0-9_]{1,48}')
+# 0.3.43 (MB-FABRIC-184, owner 2026-12-24 "Systems AI shows that Cooling AI is running"): the one App whose life sign is
+# always said on the family line, because it starts by hand and no problem is raised when it stops.
+LIFE_SIGN = {'house_brain_cooling_ai': 'Cooling AI'}
+LIFE_SIGN_MAX_S = 900                # three slow cycles; an older view is "unknown", never "running"
 INPUT_REASONS = {'core_api': 'CORE_API_UNREADABLE', 'supervisor_api': 'SUPERVISOR_UNREADABLE',
                  'websocket': 'CORE_WEBSOCKET_UNREADABLE', 'db_size': 'DB_SIZE_UNREADABLE'}
 SHORT = {'house_brain_energy_ai': 'Energy AI', 'house_brain_maintenance': 'Maintenance',
@@ -33,6 +37,12 @@ SHORT = {'house_brain_energy_ai': 'Energy AI', 'house_brain_maintenance': 'Maint
          'house_brain_water_ai': 'Water AI', 'house_brain_house_health_ai': 'House Health AI',
          'house_brain_pool_ai': 'Pool AI', 'house_brain_tang': 'Tang',
          'house_brain_dashboard_steward': 'Dashboard Steward'}
+
+
+def _seen(when, at):
+    """A cycle's time as reported now. After the clock was put back it can lie ahead of `at` until the next look at the
+    clock; that is "just now", never an invalid block (House Health AI 0.1.4's rule)."""
+    return None if when is None else min(when, at)
 
 
 def build(runtime, now):
@@ -66,7 +76,7 @@ def build(runtime, now):
     doc = {'schema_version': SCHEMA_VERSION, 'app': APP, 'version': __version__, 'at': at,
            'health': 'FAILED' if failed or overdue else 'DEGRADED' if reasons else 'OK',
            'activity': activity, 'reasons': reasons[:16],
-           'cycle': {'interval_s': INTERVAL_S, 'last_at': runtime.cycle_at, 'last_good_at': runtime.good_at,
+           'cycle': {'interval_s': INTERVAL_S, 'last_at': _seen(runtime.cycle_at, at), 'last_good_at': _seen(runtime.good_at, at),
                      'last_seconds': round(runtime.cycle_seconds, 3) if isinstance(runtime.cycle_seconds, float)
                      and 0 <= runtime.cycle_seconds <= 3600 else None},
            'data': data,
@@ -87,6 +97,46 @@ def at_of(now):
 
 def _fit(text, limit):
     return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
+def life_sign(name, view, seen_at, now):
+    """"running" only when the Supervisor says started AND the App's own fresh /health answered; anything that was not
+    read, or was read too long ago, is "unknown". A block the App calls FAILED reads "failed", never "running"."""
+    if not isinstance(seen_at, (int, float)) or not 0 <= now - seen_at <= LIFE_SIGN_MAX_S:
+        return 'unknown'
+    rows = [a for a in (view.get('apps') or {}).values() if isinstance(a, dict) and a.get('name') == name]
+    if len(rows) != 1:
+        return 'unknown'
+    if rows[0].get('state') != 'started':        # the Supervisor's own "unknown" and any new word stay unknown
+        return {'stopped': 'not running', 'error': 'in error', 'startup': 'starting'}.get(rows[0].get('state'), 'unknown')
+    return {'OK': 'running', 'DEGRADED': 'running', 'FAILED': 'failed'}.get(rows[0].get('health'), 'not answering')
+
+
+def link_words(link):
+    """The House link in a few words: off, or how it is protected and today's answers (Arizona day)."""
+    if not isinstance(link, dict):
+        return ''
+    if link.get('transport') == 'CREDENTIALS_INVALID':
+        return 'link certificate problem'
+    if link.get('on') is not True:
+        return 'link off'
+    n = link.get('answers_today')
+    kind = 'mTLS' if link.get('transport') == 'MUTUAL_TLS' else 'plain'
+    return f"link {kind}, {n} answer{'' if n == 1 else 's'} today"
+
+
+def link_warnings(link):
+    """0.3.43 (MB-FABRIC-25): fixed words, right after the open count; never left out for room."""
+    if not isinstance(link, dict):
+        return []
+    out = []
+    if link.get('parked'):
+        out.append('research parked: ' + ' and '.join(link['parked']) + ' refused')
+    percent = link.get('percent_full') or {}
+    for name in sorted(set(link.get('near_full') or []) | ({'link archive'} if link.get('refusing') else set())):
+        out.append(f"{name} {min(100, percent.get(name, 0))}% full"
+                   + (', refusing' if name == 'link archive' and link.get('refusing') else ''))
+    return out
 
 
 def digest(runtime, now):
@@ -120,6 +170,7 @@ def digest(runtime, now):
             if app:
                 top += ': ' + beacon.label(app)
         parts.append(f"{len(open_)} open" + (f" (top: {top})" if open_ else ''))
+        parts += link_warnings(status.get('link'))
         if accepted:
             parts.append(f"{len(accepted)} accepted")
         # 0.3.4 (W26-C6): a stalled investigation asks for a re-plan or your answer on the line Maintenance relays.
@@ -141,11 +192,14 @@ def digest(runtime, now):
             parts.append(f"Maintenance {m} open")
     head = f"House Brain systems {state}: " + ('; '.join(parts) if parts else 'no current reading')
     if state in ('OK', 'WATCH', 'PROBLEMS'):
-        # 0.3.19 (version beacon): fitted to the room the line leaves; never shortens another part.
-        room = DIGEST_CHARS - len(head) - len('; ') - len('.')
-        frag = beacon.fragment(view.get('beacon'), at_of(now), room)
-        if frag:
-            head += '; ' + frag
+        # 0.3.43: the life sign and the link part are left out only when keeping them would cost a not-OK App its
+        # name on this line (0.3.26 rule) or would not fit; the link part goes first.
+        signs = [f"{label} {life_sign(name, view, status.get('app_versions_at'), at_of(now))}"
+                 for name, label in LIFE_SIGN.items()] if 'apps' in view else []
+        words = [w for w in [link_words(status.get('link'))] if w]
+        fitted = [_with_apps(head, extra, view.get('beacon'), at_of(now)) for extra in (signs + words, signs, [])]
+        best = fitted[-1][1]
+        head = next(line for line, named in fitted if line is not None and named >= best)
     text = _fit(head + '.', DIGEST_CHARS)
     apps = {}
     for slug, a in sorted((view.get('apps') or {}).items()):
@@ -163,6 +217,17 @@ def digest(runtime, now):
             'cause': cause_of(state, me, status, runtime.hold), 'physical_actions': False,
             # B1: top level, never inside `apps` (Maintenance relays those as 80-character strings).
             'family': runtime.family.digest_part(now) if getattr(runtime, 'family', None) else None}
+
+
+def _with_apps(head, extra, rows, now):
+    """(line without its full stop, not-OK Apps named on it); (None, -1) when the extra parts do not fit."""
+    line = '; '.join([head] + extra)
+    if extra and len(line) + len('.') > DIGEST_CHARS:
+        return None, -1
+    # 0.3.19 (version beacon): fitted to the room the line leaves; never shortens another part.
+    room = DIGEST_CHARS - len(line) - len('; ') - len('.')
+    frag, named = beacon.fitted(rows, now, room)
+    return line + ('; ' + frag if frag else ''), named
 
 
 def word_problems(status):

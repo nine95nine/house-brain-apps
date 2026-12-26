@@ -1,5 +1,101 @@
 # Changelog
 
+## 0.3.43 — 2026-12-26 (you see that Cooling AI runs; old cases are archived; a wrong clock no longer stops it)
+
+**This update goes from 0.3.38 straight to 0.3.43.** Versions 0.3.39, 0.3.40, 0.3.41 and 0.3.42 were never in your
+store; what they brought (listed below) comes with this one.
+
+**What changed:**
+- The family line says whether **Cooling AI is running**. If that could not be checked it says "unknown", never
+  "running". It also says whether the MacBook research link is on, and how many answers came today.
+- You are told when MacBook research has stopped on a refused answer, and when this App's own store is filling up.
+- **A wrong clock no longer stops this App.** The Pi has no battery clock. If its clock ran ahead and was put right,
+  this App did nothing until that time really came, or until a restart. Now it goes on within a minute. Its
+  open cases and waits go on from the right time, and readings with a time that has not come yet are set aside: kept,
+  but never used as real.
+- Old findings, cases and investigations are now archived, checked, and only then taken off the list. Before, they
+  were deleted after 30 or 90 days.
+
+**What is kept for good, and what is not.** For good: findings, cases, investigations, the MacBook's messages, the packed
+cooling days, the daily App roster, and what is set aside after a wrong clock. When their
+room is full you are told and nothing is deleted. Still cleared by age or number, as before: this App's own memory, disk and
+load readings (each minute 7 days, each hour a year), the error counts per day (30 days), the last 2,000 kinds of log
+message, the last 60 incident timelines, the last 200 changes, the 30-day reliability counts, old forecasts and
+suggestion counts. Keeping those too is a separate item (MB-FABRIC-12).
+
+**Also changed:**
+- One late reading for an already packed cooling day no longer stops the packing of later days.
+- Research stays visible, marked "not confirmed", when an App's version cannot be read for a short while.
+- The read rules inside this App move to 1.19.0, so the MacBook link can also read the Home Assistant and House Health
+  AI versions.
+- The list "Readings no AI should trust" is right again: your new Ondilo pool probe is off it, and the Jandy
+  temperature sensors are on it for when the pump is off.
+
+**Why it helps:** Cooling AI starts by hand, so nobody saw when it had stopped. Quiet failures now say so. And the App
+that watches the others keeps watching when the clock was wrong.
+
+**Anything to watch:** the line is a little longer. It shows a change at once when its first word changes, otherwise
+within 30 minutes. After a clock correction the list of changes shows one line "CLOCK". No new option, permission,
+switch or cost; this App still changes nothing in your house. You can go back to 0.3.38. Never go back to 0.3.34 or older.
+
+## 0.3.42 — 2026-12-24 (a stopped hand-start App is a warning)
+
+**What changed:** an App you start by hand that shows "error" now makes House
+Brain read WATCH instead of PROBLEMS. It is still named, with a start proposal.
+
+**Why it helps:** one idle helper no longer hides whether something else is wrong.
+
+**Anything to watch:** Apps that start on boot and always-on Apps still read
+PROBLEMS. No option, permission or control changes.
+
+## 0.3.41 — 2026-12-24 (read rules 1.18.0)
+
+**What changed:** the embedded copy of the read rules moves to 1.18.0 and the
+embedded snapshot builder to the same bytes as the repository (Inspector 0.2.37).
+No code of its own changes: 0.3.41 is 0.3.40 plus those two embedded files, their
+manifest lines and the version lines.
+
+**Why it helps:** the House link readings show which smoke or CO detector is not
+reporting, the cooling message counts, the MacBook check names and the bill
+updater's counts, the same as the AI helpers see.
+
+**Anything to watch:** only names of parts, counts, short codes and times. It adds
+no option, permission, Home Assistant read, physical control or cost. Never roll
+back to 0.3.34 or older; the existing retained-history warning still applies.
+
+## 0.3.40 — 2026-12-19 (privacy map knows the new pool panel tool)
+
+**What changed:** the embedded copy of the privacy data-class map now includes
+the two rows for the House Brain read tool `get_pool_panel_diagnostics` (MB-HOME-22
+F9), so it stays byte-identical to the repository map. No code change: 0.3.40 is
+0.3.39 plus that one embedded file, its embedded manifest line and the version lines.
+
+**Why it helps:** the privacy gate checks that every App's embedded copy matches
+the repository. Systems AI reads no pool panel data.
+
+**Anything to watch:** nothing new. It adds no option, permission, Home Assistant
+read, physical control or cost. Never roll back to 0.3.34 or older; the existing
+retained-history warning still applies.
+
+## 0.3.39 — 2026-12-16 (traceable research that follows App versions)
+
+**What changed:** the defect investigation can keep the source references and
+content fingerprints behind public research. On its existing secure link it
+checks that research still matches the observed App version, including if an
+update happens while an answer is waiting. Old or expired research is kept in
+history and filtered from current findings. Identical rereads do not count as
+new diagnostic progress.
+
+**Why it helps:** O&M can follow the evidence and avoid repeating work or relying
+on advice for an older App version. Public research alone cannot prove that a
+repair worked.
+
+**Anything to watch:** the companion research service must support the negotiated
+evidence format; older peers keep their existing format. This update does not
+install that service, a MacBook package or a model. It adds no option, permission,
+Home Assistant read, physical control or cost. Never roll back to 0.3.34 or older;
+the existing retained-history warning still applies.
+
 ## 0.3.38 — 2026-12-15 (more reliable defect findings and complete learning coverage)
 
 **What changed:** the defect monitor checks that security notices match the exact

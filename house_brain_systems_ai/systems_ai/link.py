@@ -24,6 +24,11 @@ Routes:
 - ``GET /link/v1/cases`` and ``POST /link/v1/repair`` (0.3.15, A6.1): the O&M investigator's two signed routes
   (onm_link.py). Off until the owner also sets ``onm_key``. They are checked by signature, not by ``link_key``.
 
+0.3.43 (MB-FABRIC-25): ``Watch`` remembers the refusals a sender cannot fix by resending and today's answers, for the
+family line and the page. (MB-FABRIC-150 A3): a negotiated answer is refused for the shape of a real credential, no
+longer for a word such as "bearer" in a title; an evidence block that only trips the word screen is left out and the
+plain answer is kept.
+
 While Systems AI is held, questions are empty and answers and findings are refused (409). Nothing here can call a Home Assistant
 service, write a state or start, stop or change anything. Control authority stays NONE.
 """
@@ -40,7 +45,7 @@ import threading
 import time
 import urllib.parse
 
-from . import link_tls, onm_link
+from . import link_tls, onm_link, research_evidence
 from .store import encode
 
 PORT = 8791
@@ -62,7 +67,7 @@ TEXT = {'title': 300, 'source': 40, 'date': 40}
 URL_MAX = 500
 # 0.3.7 (idea register X1, from Harness R4 wire admission): an answer may carry only these keys, each once.
 RESULT_KEYS = frozenset({'schema', 'task', 'role', 'question', 'status', 'items', 'not_checked', 'permission',
-                         'authority'})
+                         'authority', 'research_evidence'})
 RESULT_REQUIRED = frozenset({'schema', 'task', 'status', 'items', 'permission', 'authority'})
 ITEM_KEYS = frozenset({'title', 'url', 'source', 'date', 'untrusted'})
 SOURCE_KEYS = frozenset({'source', 'status', 'code'})
@@ -80,6 +85,15 @@ SECURE_MESSAGE_AGE = 4 * 3600
 SECURE_CLOCK_SKEW = 30
 RE_REVISION = re.compile(r'[0-9a-f]{64}')
 PHOENIX_OFFSET_S = 7 * 3600                                          # Arizona keeps UTC-7 all year
+# 0.3.43 (A3): the shape of a real token, key or password value, never the bare word.
+CREDENTIAL = re.compile(
+    r'(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}'
+    r'|sk-(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{12,}'
+    r'|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'
+    r'|bearer(?:\s|\+|%20|:)+(?=[^\s"]*[0-9])[A-Za-z0-9._~+/=-]{16,})'
+    r'|(?:password|passwd|secret|token|api[_-]?key)=[^\s"&]{6,}', re.I)
+PARKED_AFTER_S = 900                 # room for the sender's one resend for age and one 5-minute cycle
+STORE_FULL_S = 86400                 # a "store full" refusal is shown for a day
 
 
 def canonical_url(url):
@@ -190,8 +204,28 @@ def validate(doc):
         if page not in seen:
             seen.add(page)
             unique.append(it)
-    return {'task': task, 'status': doc['status'], 'items': unique[:10], 'not_checked': not_checked,
-            'untrusted': True, 'authority': 'NO_EXECUTION_AUTHORITY'}
+    result = {'task': task, 'status': doc['status'], 'items': unique[:10], 'not_checked': not_checked,
+              'untrusted': True, 'authority': 'NO_EXECUTION_AUTHORITY'}
+    if 'research_evidence' in doc:
+        try:
+            if CREDENTIAL.search(research_evidence.wire(doc).decode('ascii')):
+                raise ValueError
+            evidence = _evidence(doc['research_evidence'])
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            raise LinkError('ANSWER_FIELDS_INVALID') from None
+        if evidence is not None:
+            result['research_evidence'] = evidence
+    return result
+
+
+def _evidence(block):
+    """The validated evidence block, or None when only the mirrored word screen refuses it (0.3.43): then the plain
+    answer is kept without it. A block that is wrong in any other way raises, and the whole answer is refused."""
+    screen, text = research_evidence.SECRET, research_evidence.wire(block).decode('ascii')
+    if screen.search(text) is None:
+        return research_evidence.validate(block)
+    research_evidence.validate(json.loads(screen.sub('x', text)))
+    return None
 
 
 def _finding_text(value, limit, field):
@@ -311,6 +345,67 @@ class Inbox:
             return out
 
 
+class Watch:
+    """0.3.43 (MB-FABRIC-25): what the Pi can see of a research sender that has stopped. HTTP threads note, the runtime
+    thread reads and keeps ``state`` in the store, so a restart does not forget a parked answer.
+
+    The MacBook parks an answer or a finding when the secure link refuses it with 422 for anything but its age; it then
+    sends nothing more of that kind. So: the first such refusal per route since the last accepted message. Not seen
+    here: an answer the MacBook parks before it sends it."""
+
+    def __init__(self, state=None):
+        self.lock = threading.Lock()
+        state = state if isinstance(state, dict) else {}
+        parked = state.get('parked') if isinstance(state.get('parked'), dict) else {}
+        self.parked = {r: float(at) for r, at in parked.items() if r in ('answer', 'finding') and _finite(at)}
+        self.full_at = state.get('full_at') if _finite(state.get('full_at')) else None
+        self.day = state.get('day') if isinstance(state.get('day'), str) else None
+        self.answers = state.get('answers') if type(state.get('answers')) is int else 0
+        self.plain = state.get('plain') if type(state.get('plain')) is int else 0
+
+    def state(self):
+        with self.lock:
+            return {'parked': dict(self.parked), 'full_at': self.full_at, 'day': self.day, 'answers': self.answers,
+                    'plain': self.plain}
+
+    def accepted(self, route, now, duplicate=False, without_evidence=False):
+        with self.lock:
+            self.parked.pop(route, None)
+            self.plain += bool(without_evidence)
+            if route == 'answer' and not duplicate:
+                day = phoenix_day(now)
+                self.day, self.answers = day, (self.answers if self.day == day else 0) + 1
+
+    def refused(self, route, code, status, secure, now):
+        with self.lock:
+            if code == 'RECEIPT_STORE_FULL':
+                self.full_at = now
+            if secure and status == 422 and code != 'MESSAGE_TIME_INVALID':
+                self.parked[route] = min(now, self.parked.get(route, now))      # the first one; never a later time
+
+    def put_right(self, fix):
+        """0.3.43: what was noted on a wrong clock (archive.Fix)."""
+        with self.lock:
+            self.parked = {r: fix(at) for r, at in self.parked.items()}
+            self.full_at = fix(self.full_at)
+            if fix.back and self.day is not None and fix.late(self.day):
+                self.day = phoenix_day(fix.now)
+
+    def view(self, now):
+        """Routes parked for 15 minutes, whether the store refused a message in the last day, answers taken today."""
+        with self.lock:
+            # Noted under a clock that ran ahead: count from now, or a parked sender would stay unseen for that long.
+            self.parked = {r: min(at, now) for r, at in self.parked.items()}
+            return {'parked': sorted(r for r, at in self.parked.items() if now - at >= PARKED_AFTER_S),
+                    'store_full': self.full_at is not None and 0 <= now - self.full_at <= STORE_FULL_S,
+                    'answers_today': self.answers if self.day == phoenix_day(now) else 0,
+                    'answers_kept_without_evidence': self.plain}
+
+
+def _finite(value):
+    return type(value) in (int, float) and value == value and abs(value) < 1e15
+
+
 def parse_finding(raw):
     """0.3.14: the same strict parser as an answer (no NaN/Infinity, no key twice at any depth), finding codes."""
     try:
@@ -365,9 +460,11 @@ def state_view(status, states, kill_entity):
             'control_authority': 'NONE'}
 
 
-def question_revision(item, case):
+def question_revision(item, case, product_scope=None):
     fields = [item['id'], item.get('opened_at'), item.get('expires_at'), item.get('question'),
               list(case.get('problems') or [])[:10]]
+    if product_scope is not None:
+        fields.append(research_evidence.scope(product_scope))
     return sha256(encode(fields).encode('ascii')).hexdigest()
 
 
@@ -396,7 +493,12 @@ def questions_view(status, cases, secure=False):
         out.append({'id': item['id'], 'question': item.get('question'), 'problems': list(case.get('problems') or [])[:10],
                     'permission': 'READ_RESEARCH_ONLY', 'expires_at': item.get('expires_at')})
         if secure:
-            out[-1]['revision'] = question_revision(item, case)
+            target = research_evidence.observed_scope(list(case.get('problems') or [])[:10],
+                       (status.get('view') or {}).get('apps'), status.get('app_versions_at'), status.get('at'))
+            out[-1]['revision'] = question_revision(item, case, target)
+            out[-1]['evidence_protocol'] = research_evidence.PROTOCOL
+            if target is not None:
+                out[-1]['product_context'] = {**target, 'observed_at': status['app_versions_at']}
     return {'schema': 'house_brain_link_questions.v1', 'held': False, 'questions': out[:MAX_QUESTIONS]}
 
 
@@ -468,7 +570,8 @@ class LinkServer:
     """state(), questions(), health() return dicts; held() says whether Systems AI is held; inbox takes answers."""
 
     def __init__(self, key, peer, state, questions, health, held, inbox, day, port=PORT, host='0.0.0.0',
-                 readings=None, parse_ids=None, findings=None, finding_day=phoenix_day, onm_key=None, onm=None, receipts=None, tls=None, *, research_enabled=True):
+                 readings=None, parse_ids=None, findings=None, finding_day=phoenix_day, onm_key=None, onm=None, receipts=None, tls=None, *, research_enabled=True,
+                 watch=None):
         if tls is not None and receipts is None:
             raise ValueError('TLS_REQUIRES_DURABLE_RECEIPTS')
         token = ('Bearer ' + key).encode()
@@ -615,13 +718,17 @@ class LinkServer:
                 except LinkError as error:
                     code = str(error)
                     status = 429 if code.endswith(('_CAP', '_FULL')) else 422
+                    owner.watch.refused(route, code, status, tls is not None, time.time())
                     return self.respond(status, {'error': code})
                 except sqlite3.Error:
                     return self.respond(503, {'error': 'RECEIPT_STORE_UNAVAILABLE'})
                 except (EOFError, TimeoutError):
                     return self.respond(400)
                 except (ValueError, RecursionError):
+                    owner.watch.refused(route, prefix + '_NOT_JSON', 422, tls is not None, time.time())
                     return self.respond(422, {'error': prefix + '_NOT_JSON'})
+                owner.watch.accepted(route, time.time(), duplicate=bool(receipt and receipt.get('duplicate')),
+                                     without_evidence='research_evidence' in doc and 'research_evidence' not in payload)
                 data = {'accepted': True, 'authority': 'NO_EXECUTION_AUTHORITY'}
                 if route == 'finding':
                     data['kind'] = payload['kind']
@@ -637,6 +744,7 @@ class LinkServer:
         self.state, self.questions, self.health, self.held = state, questions, health, held
         self.readings, self.parse_ids = readings, parse_ids         # 0.3.6 GET /link/v1/readings
         self.findings, self.finding_day = findings, finding_day     # 0.3.14 POST /link/v1/findings (off when None)
+        self.watch = Watch() if watch is None else watch            # 0.3.43 refusals and today's answers
         self.onm = onm                                              # 0.3.15 the O&M desk (onm_link.Desk.submit)
         self.server = _BoundedServer((host, port), Handler, tls=tls, peer=peer,
                                      legacy_onm=onm_key is not None and onm is not None)

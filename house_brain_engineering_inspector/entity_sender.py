@@ -28,6 +28,11 @@ result (no MAC, address, UUID, nameserver or App list) rides in the snapshot as 
 for perimeter 0.4.12. It is left out when it does not fit; it can never fail or shrink the entity export, except that
 it takes its few KB before history is trimmed. No new privilege: ``hassio_api`` stays false.
 
+0.2.38 (2026-12-24, MB-FABRIC-147/168): one text rule for everything that leaves (``text_screen``: the builder's name
+aliases and content detector also cover the ``diagnostics`` and ``pool_panel`` words); the newest spa-session panel
+capture survives a restart (``spa_capture_store``); one send at a time (``SnapshotPoster``); Home Assistant's version
+number goes out as one entity; the two finished one-time checks (family registry, Cooling R18) are gone.
+
 The sender reads Home Assistant only through the Inspector's GET-only REST and allowlisted WebSocket
 registry reads. It makes no service call and has no control authority. Its log lines carry metadata
 only (counts, status codes, ``generated_at``), never the key, the Broker URL or the body.
@@ -54,13 +59,13 @@ SENDER_SCHEMA: Final = "house_brain_engineering_inspector.entity_sender.v1"
 # 0.2.3 (live 2026-10-06): Cloudflare's edge answered 403 (error 1010) to Python's default "Python-urllib"
 # user agent before the Broker ran (ENTITY_SNAPSHOT_BROKER_HTTP_ERROR). The POST now names the App, like the
 # Maintenance App 0.5.1, the Scout and the Observer. Keep it equal to config.yaml ``version``.
-APP_VERSION: Final = "0.2.37"
+APP_VERSION: Final = "0.2.38"
 USER_AGENT: Final = f"house-brain-engineering-inspector/{APP_VERSION}"
 OPTIONS_PATH: Final = Path("/data/options.json")
 APP_DIR: Final = Path(__file__).resolve().parent
 EMBED_MANIFEST: Final = "embedded.MANIFEST.json"
 EMBED_LAYOUT_RE: Final = re.compile(r"\A(tools/[a-z0-9_]{1,64}\.py|contracts/[a-z0-9_.]{1,80}\.json)\Z")
-MODES: Final = ("off", "dry_run", "export", "r18_preflight")
+MODES: Final = ("off", "dry_run", "export")
 ROUTE_PATH: Final = "/v1/entity-snapshot"
 PUBLISH_INTERVAL_S: Final = 300
 POST_TIMEOUT_S: Final = 15
@@ -111,7 +116,7 @@ def read_options(path: Path = OPTIONS_PATH) -> dict[str, str]:
         return {"entity_snapshot_mode": "off", "broker_entity_url": "", "entity_write_key": ""}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise SenderError("ENTITY_SENDER_OPTIONS_UNREADABLE") from exc
     if type(raw) is not dict:
         raise SenderError("ENTITY_SENDER_OPTIONS_INVALID")
@@ -222,16 +227,23 @@ def state_rows(rows: Any) -> tuple[list[dict[str, Any]], int]:
     return kept, dropped
 
 
-async def collect(rest_get: Callable[[str], Any], ws_command: Callable[[str], Any], *,
-                  audit_raw_registry: Callable[[Any], None] | None = None) -> tuple[list, dict, int]:
+async def collect(rest_get: Callable[[str], Any], ws_command: Callable[[str], Any]) -> tuple[list, dict, int]:
     states, dropped = state_rows(rest_get("/states"))
-    # One existing allowlisted registry read. Evaluate BEFORE registry_map intentionally
-    # drops unique_id. The raw rows are never exported or written to App logs.
-    registry_rows = await ws_command("config/entity_registry/list")
-    if audit_raw_registry is not None:
-        audit_raw_registry(registry_rows)
-    registry = registry_map(registry_rows)
-    return states, registry, dropped
+    return states, registry_map(await ws_command("config/entity_registry/list")), dropped
+
+
+# 0.2.38 (MB-FABRIC-168): the one entity the Inspector itself reports. Home Assistant has no sensor for its own version.
+CORE_VERSION_ID: Final = "sensor.house_brain_home_assistant_core_version"
+
+
+def with_core_version(states: list, registry: dict, core: tuple[str, str] | None) -> tuple[list, dict]:
+    """States and registry plus one row for Home Assistant's version number. It passes every builder rule like any other
+    row. Left out when the version was not read, or when Home Assistant ever has an entity of that id."""
+    if core is None or CORE_VERSION_ID in registry or any(r["entity_id"] == CORE_VERSION_ID for r in states):
+        return states, registry
+    row = {"entity_id": CORE_VERSION_ID, "state": core[0], "attributes": {}, "last_updated": core[1]}
+    return [*states, row], {**registry, CORE_VERSION_ID: {"platform": "house_brain_engineering_inspector",
+                                                         "device_id": None}}
 
 
 class HistoryRead:
@@ -396,30 +408,50 @@ def _post_once(url: str, key: str, body: bytes, opener: Any) -> int:
         return 0
 
 
+class SnapshotPoster:
+    """0.2.38 (MB-FABRIC-147 A7): at most one POST worker. A worker can outlive its deadline (a name lookup has no
+    timeout of its own); until it ends no second one is started, so stuck sends never pile up."""
+
+    def __init__(self) -> None:
+        self._worker: threading.Thread | None = None
+        self.skipped = 0                # sends in a row left out because the earlier one was still running
+
+    def post(self, url: str, key: str, body: bytes, *, opener: Any = None,
+             deadline_s: float = POST_DEADLINE_S) -> int | None:
+        """POST one snapshot; the HTTP status, 0 when no response in time, None when the earlier send still runs.
+        Never reads or logs the reply body."""
+        if self._worker is not None and self._worker.is_alive():
+            self.skipped += 1
+            return None
+        self.skipped = 0
+        result: list[int] = []
+        self._worker = threading.Thread(target=lambda: result.append(_post_once(url, key, body, opener)),
+                                        name="entity-snapshot-post", daemon=True)
+        self._worker.start()
+        self._worker.join(deadline_s)
+        return result[0] if result else 0
+
+
 def post_snapshot(url: str, key: str, body: bytes, *, opener: Any = None,
                   deadline_s: float = POST_DEADLINE_S) -> int:
-    """POST one snapshot; return the HTTP status (0 when no response in time). Never reads or logs the reply body."""
-    result: list[int] = []
-    worker = threading.Thread(target=lambda: result.append(_post_once(url, key, body, opener)),
-                              name="entity-snapshot-post", daemon=True)
-    worker.start()
-    worker.join(deadline_s)
-    return result[0] if result else 0
+    """One single POST (the one-shot light report): the HTTP status, 0 when no response in time."""
+    return SnapshotPoster().post(url, key, body, opener=opener, deadline_s=deadline_s) or 0
 
 
 SEND_OUTCOMES: Final = {204: "ENTITY_SNAPSHOT_STORED", 409: "ENTITY_SNAPSHOT_NOT_NEWER",
                         400: "ENTITY_SNAPSHOT_REJECTED", 401: "ENTITY_SNAPSHOT_UNAUTHORIZED",
-                        413: "ENTITY_SNAPSHOT_TOO_LARGE", 0: "ENTITY_SNAPSHOT_BROKER_UNREACHABLE"}
+                        413: "ENTITY_SNAPSHOT_TOO_LARGE", 0: "ENTITY_SNAPSHOT_BROKER_UNREACHABLE",
+                        None: "not sent: the previous send is still running"}
 
 
-def _diagnostics_log(diagnostics: dict[str, Any] | None, snapshot: dict[str, Any]) -> dict[str, Any]:
-    """0.2.24: two reason codes and a scanner count, never a name or a value."""
+def _diagnostics_log(diagnostics: dict[str, Any] | None, snapshot: dict[str, Any], blanked: int = 0) -> dict[str, Any]:
+    """0.2.24: two reason codes and a scanner count, never a name or a value. 0.2.38: how many words were blanked."""
     if not diagnostics:
         return {}
     bluetooth, storage = diagnostics.get("bluetooth") or {}, diagnostics.get("storage") or {}
     return {"diagnostics_sent": "diagnostics" in snapshot,
             "diag_bluetooth": bluetooth.get("reason"), "diag_scanners": len(bluetooth.get("scanners") or []),
-            "diag_storage": storage.get("reason")}
+            "diag_storage": storage.get("reason"), "diag_words_blanked": blanked}
 
 
 def _history_error(hist: HistoryRead) -> dict[str, str]:
@@ -613,7 +645,8 @@ def persistent_ws_command(ws_command: Callable) -> Callable:
 
 def run_export(rest_get: Callable, ws_command: Callable, opts: dict[str, str], *, builder: Any,
                clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
-               opener: Any = None, cycles: int | None = None, out: Callable[[str], None] = print) -> int:
+               opener: Any = None, cycles: int | None = None, out: Callable[[str], None] = print,
+               store: Any = None) -> int:
     import asyncio
     policy = builder.load_policy()
     if not all(policy["preconditions_for_real_export"].values()):
@@ -624,31 +657,20 @@ def run_export(rest_get: Callable, ws_command: Callable, opts: dict[str, str], *
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     ws_command = persistent_ws_command(ws_command)   # 0.2.4: one socket for every cycle
-    import registry_probe  # 0.2.9; only exact known identifiers, no extra HA reads
     import diagnostics_probe  # 0.2.24 (#1455 R6): Bluetooth every cycle, storage hourly; read-only subscriptions
     import pool_panel_probe  # 0.2.36 (MB-HOME-22 F9): iAquaLink diagnostics, 15 min (5 min while the spa is in use)
-    diag_collector = diagnostics_probe.DiagnosticsCollector()
-    panel_collector = pool_panel_probe.PoolPanelCollector()
+    import spa_capture_store  # 0.2.38 (MB-FABRIC-147 A1): the newest spa-session capture survives a restart
+    screen = builder.text_screen(policy)   # A2: one text rule for everything that leaves
+    diag_collector = diagnostics_probe.DiagnosticsCollector(screen=screen)
+    panel_collector = pool_panel_probe.PoolPanelCollector(store=store or spa_capture_store.SpaCaptureStore(),
+                                                          screen=screen)
+    poster = SnapshotPoster()
     subscribe = getattr(ws_command, "subscribe_once", None)
     done = 0
     while cycles is None or done < cycles:
         done += 1
         try:
-            family_probe: dict[str, Any] = {"result": "INDETERMINATE",
-                                            "entity_id_collisions": None,
-                                            "unique_id_collisions": None,
-                                            "registry_rows_examined": 0}
-            def _audit_registry(rows: Any) -> None:
-                try:
-                    family_probe.update(registry_probe.summarize(rows))
-                except Exception:  # any local probe defect must NOT break accepted entity export
-                    family_probe["result"] = "INDETERMINATE"
-                    family_probe["entity_id_collisions"] = None
-                    family_probe["unique_id_collisions"] = None
-                    family_probe["registry_rows_examined"] = 0
-
-            states, registry, dropped = asyncio.run(
-                collect(rest_get, ws_command, audit_raw_registry=_audit_registry))
+            states, registry, dropped = asyncio.run(collect(rest_get, ws_command))
             end_ts = clock()
             diagnostics = None
             if subscribe is not None:
@@ -664,24 +686,22 @@ def run_export(rest_get: Callable, ws_command: Callable, opts: dict[str, str], *
             except Exception:  # noqa: BLE001 - the pool panel never breaks the accepted entity export
                 pool_panel = None
             hist = read_history(rest_get, builder, policy, end_ts)   # 0.2.5: fail soft, never raises
+            states, registry = with_core_version(states, registry, diag_collector.core)
             snapshot, body = build_with_history(builder, states, registry, now=utc_now(lambda: end_ts),
                                                 mode="export", hist=hist, diagnostics=diagnostics,
                                                 pool_panel=pool_panel)
-            status = post_snapshot(opts["broker_entity_url"], opts["entity_write_key"], body, opener=opener)
+            status = poster.post(opts["broker_entity_url"], opts["entity_write_key"], body, opener=opener)
             history = snapshot["history"]
             _emit({"status": SEND_OUTCOMES.get(status, "ENTITY_SNAPSHOT_BROKER_HTTP_ERROR"), "http_status": status,
-                   "entity_count": snapshot["entity_count"], "body_bytes": len(body),
+                   "entity_count": snapshot["entity_count"], "body_bytes": len(body), "max_body_bytes": MAX_BODY_BYTES,
                    "generated_at": snapshot["generated_at"], "sender_dropped_rows": dropped,
-                   # Sorted by _emit so these 4 bounded fields appear near the start of
-                   # Supervisor log lines and survive Maintenance APP_LOG_WINDOW truncation.
-                   "family_registry_result": family_probe["result"],
-                   "family_registry_eid_hits": family_probe["entity_id_collisions"],
-                   "family_registry_uid_hits": family_probe["unique_id_collisions"],
-                   "family_registry_rows": family_probe["registry_rows_examined"],
+                   **({"sends_skipped": poster.skipped} if status is None else {}),
+                   # 0.2.38 (A16): the newest changes kept per id; below the longest series, history was trimmed to fit.
+                   "history_row_cap": hist.row_cap,
                    "history_status": hist.status, "history_entity_count": len(history),
                    "history_change_count": sum(len(v) for v in history.values()), **_history_error(hist),
-                   **_diagnostics_log(diagnostics, snapshot),
-                   **pool_panel_probe.log_fields(pool_panel, "pool_panel" in snapshot)}, out)
+                   **_diagnostics_log(diagnostics, snapshot, diag_collector.blanked),
+                   **pool_panel_probe.log_fields(pool_panel, "pool_panel" in snapshot, panel_collector.kept)}, out)
         except Exception as exc:  # one bounded line per failed cycle; the next cycle retries
             _emit({"status": "ENTITY_SNAPSHOT_CYCLE_FAILED", "error_code": _code(exc)}, out)
         if cycles is None or done < cycles:

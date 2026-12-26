@@ -68,6 +68,10 @@ def build_family_light_snapshot(
         "extension_entities": list(FAN_LIGHTS),
         "default_attributes": [],
         "attribute_allowlist": {},
+        # 0.2.38: these name attributes of the allowlist cleared above; left in, the builder refuses the policy
+        # (since read policy 1.18.0, found by the pilot tests of MB-FABRIC-147 A5).
+        "code_list_attributes": {},
+        "short_word_attributes": {},
         "history_list": [],
         "bounds": {**base_policy["bounds"], "max_entities": len(FAN_LIGHTS)},
     }

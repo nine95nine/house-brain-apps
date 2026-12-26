@@ -247,6 +247,15 @@ class Radar:
                                                       'last_good_at': None, 'first_good_at': None,
                                                       'result': None})
 
+    def put_right(self, fix):
+        """0.3.43: what was noted on a wrong clock (archive.Fix)."""
+        for s in self.state['sources'].values():
+            fix.row(s, 'last_attempt_at', 'last_good_at', 'first_good_at')
+            s['retry_at'] = fix.due(s['retry_at'], RETRY_S)
+        for v in self.state['versions'].values():
+            fix.row(v, 'since')
+        self.store.put('radar:state', self.state)
+
     def due(self, now):
         """The one source to read now, or None."""
         if self.client is None:
@@ -256,8 +265,10 @@ class Radar:
         slots = [f'{h:02}:{m:02}' for h, m in SLOTS if (local.hour, local.minute) >= (h, m)]
         for name in SOURCES:
             s = self._src(name)
-            if s['day'] != today:
+            if s['day'] is None or s['day'] < today:
                 s.update(day=today, attempts=0, slots=[], retry_at=None)
+            elif s['day'] > today:               # the clock was put back: the reads already made still count today
+                s['day'] = today
             if s['attempts'] >= ATTEMPTS_PER_DAY:
                 continue
             if (slots and slots[-1] not in s['slots']) or (s['retry_at'] is not None and now >= s['retry_at']):

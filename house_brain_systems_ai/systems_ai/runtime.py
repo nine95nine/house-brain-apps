@@ -12,10 +12,14 @@ App one read-only question (GET /answer on its /health host and port), at most o
 day per specialist, never while held, only to a started App (specialists.py). The answer is evidence, never an action.
 0.3.14 (A3b): findings from the House link's /link/v1/findings go to their own store (findings.py) and the page only;
 they never reach cases, investigations, hypotheses, suggestions, O&M, Maintenance or the Deployer.
+0.3.43 (MB-FABRIC-25, 150, 184, 218): a parked research sender and a filling link archive or App database raise a
+problem (link_health); findings, cases and investigations are archived before they leave their list; the family line
+says whether Cooling AI runs and whether the House link is on.
 """
 import math
 import re
 import resource
+import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -23,7 +27,7 @@ from . import __version__
 from . import app_health
 from . import beacon
 from .family_quality import FamilyQuality
-from .archive import Archive
+from .archive import Archive, Clock, elapsed, prune_readings
 from .cases import Cases
 from .findings import Findings
 from .incidents import Incidents, accepted_info
@@ -31,6 +35,7 @@ from .investigations import Investigations
 from .baseline_ledger import Baselines
 from .opportunity_meters import OpportunityMeters
 from .learn import trend, days_until, freeze, score, hourly
+from . import learn
 from .logs import LogLearner
 from . import playbooks
 from . import link
@@ -78,6 +83,7 @@ APP_FAIL_GRACE_MAX_INTERVAL_S = 300          # a slow publisher never gets more 
 APP_FAIL_HARD = frozenset({'CYCLE_OVERDUE', 'HEALTH_SELF_CHECK_FAILED'})
 ONM_READING_MAX_S = 3 * FAST_S      # 0.3.16: an older kill-switch reading holds the O&M routes (180 s, as the house rule)
 PROPOSE_AFTER_S = 900
+FORECASTS = ('db_mib', 'disk_free_gb', 'mem_free', 'mem_swap_pct')
 # 0.2.3 (owner pop-up 2026-11-01 "Systems AI 0.2.3 alarm"): AI Access publishes the kill switch. When it stops, the
 # switch goes stale and every House Brain AI holds, including this App's own reads, so nobody saw it (live 2026-11-01).
 # Only while held by a missing/invalid/stale switch (never FULL_STOP or a published state), one read-only Supervisor
@@ -98,14 +104,25 @@ SIBLING_STATUS = {'maintenance': 'sensor.house_brain_maintenance_status',
 ARBITER_PHASE = 'input_select.cooling_arbiter_v2_phase'
 LOW_FREE_MIB, HIGH_SWAP_PCT, HIGH_PRESSURE_PCT = 400, 80, 5
 LOW_DISK_GB, DISK_FLOOR_GB = 5, 2
-# S10: one shared list of readings no AI may trust (repository evidence; owner-reviewed source).
+# S10: one shared list of readings no AI may trust. 0.3.43: each line names the repository record it rests on, and a
+# test opens that record. The pool's Ondilo probe was replaced on 2026-11-01 (entity ids ending in _2) and is the
+# house's water temperature source since 2026-12-14, so it is not on this list.
 UNTRUSTED = [
-    {'what': 'Ondilo pool temperature', 'why': 'reads -81 F; not a usable water temperature (#120/#158)'},
-    {'what': 'Ondilo pH', 'why': 'untrusted until the probe is repaired or replaced (#120/#158)'},
-    {'what': 'AquaRite CELL-5 production seed', 'why': 'quarantined; never a chemistry input'},
-    {'what': 'Evap local dew point when sources disagree', 'why': 'the disagreement guard decides, not one source'},
-    {'what': 'B-hyve Orbit volume when null', 'why': 'a null volume is a gap, never derived gallons'},
+    {'what': 'The old Ondilo entities without _2 (sensor.tonto_ln_pool_temperature, _ph and the rest)',
+     'why': 'the retired probe, kept for the spa; never pool water', 'source': 'docs/DO_NOT_REGRESS.md'},
+    {'what': 'Jandy water temperature (sensor.pool_temp, sensor.spa_temp) while the pump is off',
+     'why': 'the sensor sits in the pipe, so it then reads left-over water', 'source': 'docs/systems/POOL_SPA_JANDY.md'},
+    {'what': 'AquaRite CELL-5 production seed', 'why': 'quarantined; never a chemistry input',
+     'source': 'docs/DO_NOT_REGRESS.md'},
+    {'what': 'Evap local dew point when sources disagree', 'why': 'the disagreement guard decides, not one source',
+     'source': 'docs/DO_NOT_REGRESS.md'},
+    {'what': 'B-hyve Orbit volume when null', 'why': 'a null volume is a gap, never derived gallons',
+     'source': 'docs/DO_NOT_REGRESS.md'},
 ]
+# 0.3.43 (MB-FABRIC-25): share of a limit, in percent: (raise a WARNING at, clear it below). ERROR from FULL_PCT, or
+# when the store refused a message in the last day. The App database has its own pair: its limit is shared.
+NEAR_FULL = {'link archive': (80, 75), 'App database': (85, 80)}
+FULL_PCT = 95
 WAITING = {'S5_busiest_entities': 'WAITING_FOR_MAINTENANCE_RELAY (Maintenance already ranks them daily)',
            'S6_offline_evaluators': 'LATER_RELEASE',
            'S9_outside_liveness': 'NOT_VISIBLE_FROM_THE_PI (the outside check runs off the Pi)',
@@ -161,7 +178,11 @@ def app_problems(name, slug, info, observed, core_down_at=None):
     out = {}
     state, boot = info.get('state'), info.get('boot')
     if state == 'error':
-        out[f'APP:{slug}:ERROR'] = {'severity': 'ERROR', 'reason': 'APP_STATE_ERROR', 'subject': slug,
+        # 0.3.42 (MB-FABRIC-134): an App the owner starts by hand (and that need not always run) is a WARNING, still
+        # named with its start proposal. Start on boot on or unknown, and always-on Apps, stay ERROR.
+        by_hand = boot == 'manual' and name not in playbooks.ALWAYS_ON
+        out[f'APP:{slug}:ERROR'] = {'severity': 'WARNING' if by_hand else 'ERROR', 'reason': 'APP_STATE_ERROR',
+                                    'subject': slug,
                                     'owner': 'systems_ai', 'proposal': ('start_app', slug)}
     elif state != 'started' and boot == 'auto':
         out[f'APP:{slug}:STOPPED'] = {'severity': 'ERROR', 'reason': 'APP_STOPPED_WITH_START_ON_BOOT',
@@ -234,6 +255,9 @@ class Runtime:
         self.link_transport = 'DISABLED'
         self.inbox = link.Inbox()                                # 0.3.5 House link: research answers in
         self.finding_inbox = link.FindingInbox()                 # 0.3.14 House link: findings in (their own cap)
+        self.link_enabled = False                                # 0.3.43: set by __main__ when research may use it
+        self.link_kept = self.store.get('link:watch', {})        # 0.3.43: what link_health() last saved
+        self.link_watch = link.Watch(self.link_kept.get('watch'))
         self.findings = Findings(self.store)                     # 0.3.14: newest 50 for 30 days, page only
         self.readings = readings_mod.Readings()                   # 0.3.6 House link: privacy-filtered readings
         self.onm = onm_link.OnmLink(self.store)                   # 0.3.15 (A6.1): the O&M investigator's signed routes
@@ -249,6 +273,8 @@ class Runtime:
         self.baselines = Baselines(self.store, __version__)
         self.opportunity_meters = OpportunityMeters(self.store, self.baselines.archive, RADAR_SOURCES)
         self.archive_last = None
+        self.clock = Clock(self.store)                            # 0.3.43: a clock that was wrong and is put right
+        self.archive.clock = self.clock
         # 0.3.x B1 (AI family design 2026-11-23 section 7.1): roster and evidence-only ladder; grants nothing.
         self.family = FamilyQuality(self.store)
         self.prefix = None
@@ -265,6 +291,52 @@ class Runtime:
         self.states = None
         self.problems_fast = {}
         self.core_down_at = None      # 0.3.21: last time this App could not read Home Assistant (memory only)
+
+    # -- the clock (0.3.43, archive review R1) -------------------------------------------------
+    def clock_parts(self):
+        """Everything that keeps a time."""
+        return {'runtime': self, 'incidents': self.incidents, 'cases': self.cases, 'findings': self.findings,
+                'investigations': self.investigations, 'asker': self.asker, 'radar': self.radar, 'logs': self.logs,
+                'archive': self.archive, 'link': self.link_watch, 'meters': self.opportunity_meters,
+                'family': self.family}
+
+    def look_at_clock(self, now, mono=None):
+        """Every step, before anything else. A wrong clock never stops the work; what was noted on it is put right."""
+        self.apply_clock(self.clock.check(now, mono), now)
+
+    def apply_clock(self, fix, now):
+        if fix is None:
+            return
+        self.clock.apply(fix, self.clock_parts())
+        if fix.back:
+            self.incidents.change(now, 'CLOCK', 'pi_clock', f"{-self.clock.last['seconds']} s ahead", 'put right')
+        try:
+            self.link_kept = {**self.link_kept, 'watch': self.link_watch.state()}
+            self.store.put('link:watch', self.link_kept)
+            self.clock.save()
+        except sqlite3.Error:
+            pass                                  # a busy database: saved with the next cycle
+
+    def put_right(self, fix):
+        """This class's own times and the metric rows (archive.Fix)."""
+        self.last = {k: fix(v) for k, v in self.last.items()}
+        self.cycle_at, self.good_at, self.core_down_at = fix(self.cycle_at), fix(self.good_at), fix(self.core_down_at)
+        self.readings.built_at = fix(self.readings.built_at)
+        seen = self.store.get('accepted:last_seen')
+        if seen:
+            self.store.put('accepted:last_seen', {k: fix(v) for k, v in seen.items()})
+        if self.store.get('accepted:since') is not None:
+            self.store.put('accepted:since', fix(self.store.get('accepted:since')))
+        beacon.put_right(self.store, fix)
+        if not fix.back:
+            return                                # readings of a slow clock stand at a past time; nothing is moved
+        fix.rows('samples', ('entity', 'source_at'), 'source_at > ? OR source_at >= ?', (fix.now, fix.lo))
+        fix.rows('hourly', ('entity', 'at'), 'at > ? OR at >= ?', (fix.now - 3600, fix.lo))
+        for name in FORECASTS:
+            learn.put_right(self.store, name, fix)
+        book = self.store.get('proposal_scorecard', {})
+        fix.days('proposal_scorecard', book)
+        self.store.put('proposal_scorecard', book)
 
     # -- helpers -----------------------------------------------------------------------------
     def _metric(self, name, value, now):
@@ -354,7 +426,7 @@ class Runtime:
             me = self.client.info('/addons/self/info')
             m = RE_SELF.fullmatch(str(me.get('slug')))
             self.prefix = m.group(1) if m else 'local'
-        if now - self.last['installed'] >= INSTALLED_REFRESH_S or not self.installed:
+        if elapsed(now, self.last['installed'], INSTALLED_REFRESH_S) or not self.installed:
             found = {}
             for name in FAMILY:
                 for prefix in ({self.prefix, 'local'}):
@@ -402,6 +474,8 @@ class Runtime:
             host = self.client.info('/host/info')
             resolution = self.client.info('/resolution/info')
             self.inputs['supervisor_api'] = True
+            if host.get('dt_synchronized') is True:             # 0.3.43: set from the network, so now is right
+                self.apply_clock(self.clock.trusted(now), now)
         except (OSError, ValueError, TransportError):
             self.inputs['supervisor_api'] = False
             problems['SUPERVISOR_UNREADABLE'] = {'severity': 'ERROR', 'reason': 'SUPERVISOR_UNREADABLE',
@@ -511,8 +585,9 @@ class Runtime:
 
     def hourly(self, now):
         # 0.3.6 House link readings: the entity registry the privacy builder needs, read-only, once an hour.
+        # 0.3.43: only while the link is on; nothing else uses it.
         try:
-            rows = self.client.ws({'type': 'config/entity_registry/list'})
+            rows = self.client.ws({'type': 'config/entity_registry/list'}) if self.link_enabled else None
             self.registry_rows = rows if isinstance(rows, list) else None
         except (OSError, ValueError, TransportError):
             self.registry_rows = None
@@ -547,9 +622,9 @@ class Runtime:
         except (OSError, ValueError, TransportError, AttributeError):
             self.view['long_term_statistics'] = {'status': 'UNREADABLE'}
             self.problems_daily = {}
-        for name in ('db_mib', 'disk_free_gb', 'mem_free', 'mem_swap_pct'):
+        for name in FORECASTS:
             freeze(self.store, name, self._hourly(name, now), now)
-        self.store.prune(now, retention_days=7)
+        prune_readings(self.store, now)
         self.archive.prune(now)
         # 0.3.35: old cooling days that cannot be packed stay hot; the owner is told (never-delete rule).
         self.problems_daily = {**self.problems_daily, **self.archive.problems()}
@@ -557,6 +632,51 @@ class Runtime:
     # -- one loop step -----------------------------------------------------------------------
     def enable_link_receipts(self, require_secure=False):
         self.receipts = Receipts(self.store, require_secure=require_secure)
+
+    def known_apps(self):
+        """0.3.43 (A2): this cycle's App view; an App that could not be read keeps the last version seen for it, marked
+        unreadable, so a gap never looks like "no such App" and never brings back research for an older version."""
+        apps = dict(self.view.get('apps') or {})
+        for slug, name in self.installed.items():
+            row = apps.get(slug)
+            if not isinstance(row, dict) or row.get('state') == 'UNREADABLE':
+                apps[slug] = {'name': name, 'state': 'UNREADABLE', 'version': self.store.get('last:app_version:' + slug)}
+        return apps
+
+    def link_health(self, now):
+        """0.3.43 (MB-FABRIC-25): (what the page and the family line show, problems). Local counts only, no read."""
+        seen = self.link_watch.view(now)
+        db = self.store.db
+        page = lambda name: db.execute('PRAGMA ' + name).fetchone()[0]
+        shares = {'App database': 100 * (page('page_count') - page('freelist_count')) / max(1, page('max_page_count'))}
+        if self.receipts is not None:
+            c = self.receipts.capacity()
+            shares['link archive'] = 100 * max(
+                c['archived_bytes'] / c['archive_byte_limit'], c['active_bytes'] / c['active_byte_limit'],
+                c['active_records'] / c['active_record_limit'], c['archive_rows'] / c['archive_limit'])
+        was = self.link_kept.get('near') if isinstance(self.link_kept.get('near'), list) else []
+        near = sorted(k for k, pct in shares.items() if pct >= NEAR_FULL[k][0] or (k in was and pct >= NEAR_FULL[k][1]))
+        kept = {'watch': self.link_watch.state(), 'near': near}
+        if kept != self.link_kept:
+            self.store.put('link:watch', kept)
+            self.link_kept = kept
+        me = f"{self.prefix or 'local'}_{SELF}"
+        problems = {}
+        if not self.link_enabled:
+            seen['parked'] = []                  # switched off on purpose is not a fault; it is remembered for when it is on
+        if seen['parked']:
+            problems['LINK:research_parked'] = {'severity': 'WARNING', 'reason': 'APP_HEALTH_DEGRADED', 'subject': me,
+                                                'owner': 'systems_ai'}
+        refused = seen['store_full'] and self.receipts is not None
+        for name in sorted(set(near) | ({'link archive'} if refused else set())):
+            full = name == 'link archive' and refused
+            problems['STORE:' + name.lower().replace(' ', '_')] = {
+                'severity': 'ERROR' if full or shares[name] >= FULL_PCT else 'WARNING',
+                'reason': 'APP_DATABASE_UNWRITABLE' if full else 'APP_HEALTH_DEGRADED', 'subject': me,
+                'owner': 'systems_ai'}
+        view = {**seen, 'on': self.link_enabled, 'transport': self.link_transport,
+                'percent_full': {k: int(v) for k, v in sorted(shares.items())}, 'near_full': near, 'refusing': refused}
+        return view, problems
 
     def link_held(self, now):
         last_read = self.last['fast']
@@ -568,20 +688,25 @@ class Runtime:
         reading is older than three fast cycles or lies in the future (a stuck cycle, a stepped clock): unknown
         always holds."""
         # last['fast'] is 0 until the first reading, which is far older than the limit: held.
+        self.onm.research_apps = self.known_apps()
+        self.onm.research_observed_at = self.last.get('slow')
         held = self.link_held(now)
         return self.desk.serve(lambda method, path, header, body: self.onm.handle(
             method, path, header, body, now=now, held=held, cases=self.cases, investigations=self.investigations))
 
-    def step(self, now):
+    def step(self, now, mono=None):
+        """One look per second. `mono` is the clock that only goes forward; without it only the gaps are evidence."""
         start = time.monotonic()
         failed = False
+        self.look_at_clock(now, mono)
         self.serve_onm(now)
         try:
-            if now - self.last['fast'] >= FAST_S:
+            if elapsed(now, self.last['fast'], FAST_S):
                 self.fast(now)
                 self.last['fast'] = now
+                self.clock.again(now, self.clock_parts())
                 if self.hold in RESCUE_HOLDS:
-                    if now - self.last.get('rescue', 0.) >= SLOW_S:
+                    if elapsed(now, self.last.get('rescue', 0.), SLOW_S):
                         self.problems_rescue = self.rescue(now)
                         self.last['rescue'] = now
                 else:
@@ -591,21 +716,22 @@ class Runtime:
                     self.archive_last = self.archive.step(now)
                     # 0.2.1: at most one outside read per cycle, only at the two daily slots; none while held.
                     self.radar_last = self.radar.step(now) or self.radar_last
-                if self.hold is None and now - self.last['slow'] >= SLOW_S:
+                if self.hold is None and elapsed(now, self.last['slow'], SLOW_S):
                     self.problems_slow = self.slow(now)
                     self.last['slow'] = now
-                if self.hold is None and now - self.last['hourly'] >= HOURLY_S:
+                if self.hold is None and elapsed(now, self.last['hourly'], HOURLY_S):
                     self.hourly(now)
                     self.last['hourly'] = now
-                if self.hold is None:
+                if self.hold is None and self.link_enabled:
                     self.readings.update(self.states, self.registry_rows, now)     # 0.3.6: at most every 5 min
-                if self.hold is None and now - self.last['daily'] >= DAY_S:
+                if self.hold is None and elapsed(now, self.last['daily'], DAY_S):
                     self.daily(now)
                     self.last['daily'] = now
                 # 0.1.3: never keep the Core socket idle for 5 minutes between cycles; the next cycle opens a
                 # fresh one (one handshake per slow cycle at most).
                 self.client.close()
                 self.finish(now)
+                self.clock.save()
                 self.serve_onm(now)
             else:
                 return self.status
@@ -674,8 +800,12 @@ class Runtime:
 
     def finish(self, now):
         held = self.hold is not None
+        link_view, link_problems = self.link_health(now)
         problems = {} if held else {**getattr(self, 'problems_slow', {}), **getattr(self, 'problems_hourly', {}),
-                                    **getattr(self, 'problems_daily', {}), **self.radar.problems(now)}
+                                    **getattr(self, 'problems_daily', {}), **self.radar.problems(now),
+                                    **link_problems, **self.findings.history.problems(),
+                                    **self.cases.history.problems(), **self.investigations.history.problems(),
+                                    **self.clock.problems()}
         problems.update(self.problems_fast)
         rescue = getattr(self, 'problems_rescue', {}) if self.hold in RESCUE_HOLDS else {}
         problems.update(rescue)
@@ -689,6 +819,8 @@ class Runtime:
                                 apps=self.view.get('apps'), states=None if held else self.states,
                                 problems=problems.keys())
         matched = playbooks.match(sig)
+        self.investigations.research_apps = self.known_apps()
+        self.investigations.research_observed_at = self.last.get('slow')
         if self.receipts is not None:
             self.receipts.drain(now, self.link_held(now), self.investigations, self.findings, self.cases.state['cases'])
             self.receipts.compact_terminal()
@@ -732,11 +864,13 @@ class Runtime:
             **({'link_receipts': self.receipts.report(), 'link_receipt_capacity': self.receipts.capacity()}
                if self.receipts is not None else {}),
             'state': 'HELD' if held else 'SHADOW', 'version': __version__, 'mode': 'SHADOW', 'at': now,
+            'app_versions_at': self.last.get('slow'),
             'physical_actions': False, 'control_authority': 'NONE', 'hold_reason': self.hold,
             'open_problems': result['open'], 'hidden_by_parent': result['hidden_by_parent'],
             'flapping': result['flapping'], 'incidents': self.incidents.recent(), 'cases': cases, 'investigations': investigations,
             'specialist_questions': {**self.asker.report(now), 'held': held},
             'onm_link': self.onm.report(), 'link_transport': self.link_transport,
+            'link': link_view,                                   # 0.3.43 (MB-FABRIC-25, A9): counts and shares only
             'onm_learning': {'baseline': baseline, 'opportunities': meters},
             'playbooks': {**matched, 'library': playbooks.library(), 'authority': playbooks.AUTHORITY},
             'world_changes': {**radar_view, 'last_read': self.radar_last},
@@ -744,6 +878,7 @@ class Runtime:
             'error_budgets': self.incidents.slo_report(now), 'forecasts': forecasts,
             'alert_noise': {**self.incidents.noise(now, SLOW_S),   # 0.3.21: how often a case was one read long
                             'accepted_unused': self.accepted_unused(now)},  # 0.3.28 (P-FW-UNUSED): report only
+            'clock': self.clock.report(),                        # 0.3.43: when the clock was last put right
             'changes': self.incidents.state['changes'][-30:], 'proposals': self.proposals,
             'proposal_scorecard': self.store.get('proposal_scorecard', {}),
             'archive': {**self.archive.report(now), 'last_read': self.archive_last},

@@ -79,6 +79,16 @@ class LogLearner:
             del self.templates[:len(self.templates) - MAX_TEMPLATES]
         return new
 
+    def put_right(self, fix):
+        """0.3.43: what was noted on a wrong clock (archive.Fix)."""
+        self.started = fix(self.started)
+        for t in self.templates:
+            fix.row(t, 'first_seen', 'last_seen')
+        if fix.back:
+            fix.days('log:days', self.days)
+        for key, value in (('templates', self.templates), ('days', self.days), ('started', self.started)):
+            self.store.put('log:' + key, value)
+
     def observe(self, entries, now):
         """Fold one system_log/list read in. Counts only grow from each entry's own counter."""
         if self.started is None:

@@ -75,6 +75,25 @@ class Incidents:
     def related_changes(self, start):
         return [c for c in self.state['changes'] if start - CHANGE_LOOKBACK_S <= c['at'] <= start]
 
+    def put_right(self, fix):
+        """0.3.43: what was noted on a wrong clock (archive.Fix)."""
+        st = self.state
+        for p in st['open'].values():
+            fix.row(p, 'since', 'last_seen')
+        for inc in st['incidents']:
+            post = inc.get('postmortem') or {}
+            for row in inc['timeline'] + inc['related_changes'] + (post.get('timeline') or []) \
+                    + (post.get('possible_related_changes') or []):
+                fix.row(row, 'at')
+            fix.row(inc, 'opened_at', 'last_open_at', 'closed_at')
+        for change in st['changes']:
+            fix.row(change, 'at')
+        for service, s in st['slo'].items():
+            s['recent'] = [[fix(at), ok] for at, ok in s['recent']]
+            if fix.back:
+                fix.days('slo:' + service, s['days'], lambda d: int(d) > int(fix.now // 86400))
+        self.store.put('incidents:state', st)
+
     # -- problems (S1) ----------------------------------------------------------------------
     def update(self, problems, now):
         """problems: {key: {'severity','reason','subject','owner'}} seen this cycle."""

@@ -82,6 +82,7 @@ def main():
     if linked and research_enabled:
         runtime.link_transport = 'MUTUAL_TLS' if tls is not None else 'LEGACY'
         runtime.enable_link_receipts(require_secure=tls is not None)
+        runtime.link_enabled = True               # 0.3.43: readings and the registry read only while the link is on
     if linked and (research_enabled or onm_key):
         link_server = link.LinkServer(
             linked[0], linked[1],
@@ -92,11 +93,11 @@ def main():
             readings=lambda ids: runtime.readings.view(time.time(), ids), parse_ids=readings_parse_ids,
             findings=runtime.finding_inbox, finding_day=link.phoenix_day,      # 0.3.14 (A3b) POST /link/v1/findings
             onm_key=onm_key, onm=runtime.desk.submit if onm_key else None, receipts=runtime.receipts, tls=tls,
-            research_enabled=research_enabled)
+            research_enabled=research_enabled, watch=runtime.link_watch)
         Thread(target=link_server.run, daemon=True).start()
     try:
         while not stop.is_set():
-            runtime.step(time.time())
+            runtime.step(time.time(), time.monotonic())
             stop.wait(1)
     finally:
         server.stop()

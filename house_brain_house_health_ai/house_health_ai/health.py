@@ -17,6 +17,12 @@ INPUT_REASONS = {'core_api': 'CORE_API_UNREADABLE', 'rooms': 'ROOM_SENSORS_UNREA
                  'store': 'APP_DATABASE_UNWRITABLE'}
 
 
+def _seen(when, at):
+    """A cycle's time as reported now. After the clock was put back it can lie ahead of `at`; that is "just now", never
+    an invalid block: /health answers 503 for one, and a Watchdog that is on would restart a healthy App for it."""
+    return None if when is None else min(when, at)
+
+
 def build(runtime, now):
     at = int(now) if isinstance(now, (int, float)) and math.isfinite(now) and now >= 1 else 1
     inputs = {k: v for k, v in runtime.inputs.items() if k in INPUT_REASONS}
@@ -49,7 +55,7 @@ def build(runtime, now):
     doc = {'schema_version': SCHEMA_VERSION, 'app': APP, 'version': __version__, 'at': at,
            'health': 'FAILED' if failed or overdue else 'DEGRADED' if reasons else 'OK',
            'activity': activity, 'reasons': reasons[:16],
-           'cycle': {'interval_s': INTERVAL_S, 'last_at': runtime.cycle_at, 'last_good_at': runtime.good_at,
+           'cycle': {'interval_s': INTERVAL_S, 'last_at': _seen(runtime.cycle_at, at), 'last_good_at': _seen(runtime.good_at, at),
                      'last_seconds': round(runtime.cycle_seconds, 3) if isinstance(runtime.cycle_seconds, float)
                      and 0 <= runtime.cycle_seconds <= 3600 else None},
            'data': data,

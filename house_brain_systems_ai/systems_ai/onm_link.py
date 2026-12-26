@@ -21,6 +21,10 @@ A repair record never changes a case's status, its four checks, or its revision.
 when Systems AI itself changes the case or its investigation, and a record written against an older revision is
 refused (compare-and-set). Everything here runs on the runtime thread (``Desk`` hands requests over), so the case
 store has one writer. Nothing here can call Home Assistant or act: control authority stays NONE.
+
+0.3.43 (MB-FABRIC-150 A2): research whose App version cannot be read just now is labelled, not hidden
+(``research_view``), so a kill-switch hold or a short Supervisor gap moves no revision. The report counts a revision
+that moved away and came straight back (``revision_churn``): that number should stay 0.
 """
 from bisect import bisect_right
 from collections import deque
@@ -32,6 +36,7 @@ import time
 
 from . import onm_repair_record as repair_record
 from . import onm_signed_link as signed_link
+from . import research_evidence
 
 CASES_PATH, REPAIR_PATH = '/link/v1/cases', '/link/v1/repair'
 ROUTES = {CASES_PATH: 'GET', REPAIR_PATH: 'POST'}
@@ -57,6 +62,9 @@ KEY_ID_TAG = b'HB-ONM-LINK-key-id-v1'
 WAIT_S = 25
 QUEUE_DEPTH = 4
 REFUSALS_KEPT = 10
+CHURN_WINDOW_S = 3600                # a digest seen again within this long, with another one in between, is churn
+CHURN_KEPT = 8                       # digests remembered per case
+UNCONFIRMED = ' [not confirmed for the App version that runs now]'
 CASE_FIELDS = ('id', 'opened_at', 'closed_at', 'status', 'severity', 'problems', 'reasons', 'checks', 'reopened_as',
                'reopens', 'suggested', 'summary', 'incident_rolled_off', 'cleared_while_held', 'repair')
 INVESTIGATION_FIELDS = ('id', 'case', 'status', 'tier', 'opened_at', 'closed_at', 'expires_at', 'outcome', 'question',
@@ -114,6 +122,39 @@ def precheck(key, header_text, body, method, path, now_ms):
     except (ValueError, RecursionError):
         return None
     return header
+
+
+def _unlabelled(answer):
+    """The answer without this module's own label, so a stored labelled answer is never labelled twice or for ever."""
+    rows = answer.get('hypotheses')
+    if not isinstance(rows, list) or not any(isinstance(h, dict) and str(h.get('text')).endswith(UNCONFIRMED) for h in rows):
+        return answer
+    return {**answer, 'hypotheses': [{**h, 'text': h['text'].removesuffix(UNCONFIRMED)}
+                                     if isinstance(h, dict) and isinstance(h.get('text'), str) else h for h in rows]}
+
+
+def research_view(answer, summary, scope, now, apps=None):
+    """0.3.43 (A2): ``research_evidence.filter_answer``, except that "the App version cannot be read just now" keeps
+    the research and says so. ``apps`` holds the last version seen per App (runtime.known_apps): when that already
+    differs from the version the research is for, the research stays removed, exactly as before the gap."""
+    if not isinstance(summary, dict) or summary.get('schema') != research_evidence.SUMMARY:
+        return answer
+    answer = _unlabelled(answer)
+    bound = summary.get('scope')
+    # Everything about the research still holds except that the running version cannot be read.
+    gap = scope is None and isinstance(bound, dict) and research_evidence.assess(summary, bound, now) == 'CURRENT'
+    if not gap:
+        return research_evidence.filter_answer(answer, summary, scope, now)
+    row = (apps or {}).get(bound.get('component'))
+    seen = row.get('version') if isinstance(row, dict) else None
+    if isinstance(seen, str) and seen != bound.get('version'):
+        return research_evidence.filter_answer(answer, summary, {**bound, 'version': seen}, now)
+    out = {**answer, 'research_evidence': {**summary, 'assessment': research_evidence.assess(summary, None, now)}}
+    out['hypotheses'] = [{**h, 'text': h['text'] + UNCONFIRMED}
+                         if isinstance(h, dict) and h.get('kind') == 'RESEARCH' and isinstance(h.get('text'), str)
+                         and str(h.get('fact', '')).startswith('research_evidence:') else h
+                         for h in answer.get('hypotheses') or []]
+    return out
 
 
 def _stable(case, investigation):
@@ -193,7 +234,7 @@ class OnmLink:
         self.key = key
 
     # ------------------------------------------------------------ revisions
-    def track(self, cases, items):
+    def track(self, cases, items, now=None):
         """Give every case its revision: 1 when first seen, plus one each time Systems AI changes it."""
         changed = False
         for cid, case in cases.items():
@@ -203,6 +244,7 @@ class OnmLink:
                 self.revs[cid] = {'rev': 1, 'digest': digest}
                 changed = True
             elif row['digest'] != digest:
+                self._churn(cid, row, digest, items.get('inv-' + cid), now)
                 row.update(rev=row['rev'] + 1, digest=digest)
                 changed = True
         for cid in [c for c in self.revs if c not in cases]:
@@ -210,6 +252,20 @@ class OnmLink:
             changed = True
         if changed:
             self.store.put('onm:revs', self.revs)
+
+    def _churn(self, cid, row, digest, item, now):
+        """0.3.43: count a revision that goes back to a digest left within the last hour (A, B, A)."""
+        if now is None:
+            return
+        left = [[d, at] for d, at in row.get('left') or [] if 0 <= now - at <= CHURN_WINDOW_S]
+        if any(d == digest for d, _ in left):
+            book = self.state.get('churn') or {'total': 0}
+            day = time.strftime('%Y-%m-%d', time.gmtime(now - PHOENIX_OFFSET_S))
+            trace = ((item or {}).get('answer') or {}).get('research_evidence') or {}
+            self.state['churn'] = {'total': book['total'] + 1, 'day': day,
+                                   'today': (book.get('today', 0) if book.get('day') == day else 0) + 1,
+                                   'last': {'at': int(now), 'case': cid, 'research': trace.get('assessment')}}
+        row['left'] = (left + [[row['digest'], now]])[-CHURN_KEPT:]
 
     def view(self, case, items):
         row = {k: case.get(k) for k in CASE_FIELDS}
@@ -247,9 +303,21 @@ class OnmLink:
         day = time.strftime('%Y-%m-%d', time.gmtime(now - PHOENIX_OFFSET_S))    # 0.3.16: the Phoenix day
         if self.state['day'] != day:
             self.state.update(day=day, stored=0)
-        self.track(cases.state['cases'], investigations.state['items'])
+        items = {}
+        for iid, item in investigations.state['items'].items():
+            trace = (item.get('research') or {}).get('research_evidence')
+            if trace is None or not isinstance(item.get('answer'), dict):
+                items[iid] = item
+                continue
+            case = cases.state['cases'].get(item.get('case')) or {}
+            target = research_evidence.observed_scope(case.get('problems'),
+                       getattr(self, 'research_apps', {}), getattr(self, 'research_observed_at', None), now)
+            items[iid] = {**item, 'answer': research_view(item['answer'], trace, target, now,
+                                                          getattr(self, 'research_apps', {}))}
+        self.track(cases.state['cases'], items, now)
         if path == CASES_PATH:
-            return self._cases(header, now, held, cases, investigations)
+            from types import SimpleNamespace
+            return self._cases(header, now, held, cases, SimpleNamespace(state={'items': items}))
         return self._repair(header, body, now, held, cases)
 
     def _cases(self, header, now, held, cases, investigations):
@@ -389,7 +457,10 @@ class OnmLink:
         unservable = self.state.get('case_rows_unservable_last_read')
         if type(unservable) is not int or not 0 <= unservable <= MAX_CASES:
             unservable = None
-        return {'enabled': self.key is not None, 'cases_read_at': self.last['cases_at'],
+        churn = self.state.get('churn') or {'total': 0}
+        return {'revision_churn': churn['total'], 'revision_churn_last_day': [churn.get('day'), churn.get('today', 0)],
+                'revision_churn_last': churn.get('last'),
+                'enabled': self.key is not None, 'cases_read_at': self.last['cases_at'],
                 'repair_stored_at': self.last['repair_at'], 'stored_today': self.state['stored'],
                 'stored_per_day_max': REPAIRS_PER_DAY, 'refusals': list(self.last['refusals']),
                 'case_rows_unservable_last_read': unservable,

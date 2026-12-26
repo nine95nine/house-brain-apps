@@ -11,8 +11,8 @@ privilege, ``hassio_api`` stays false):
   ``bluetooth/subscribe_connection_allocations``: Core's own in-memory Bluetooth manager. Each is subscribed, the
   events Core sends straight after its result are kept, and the subscription is closed again. Every 5-minute cycle.
 * ``system_health/info``: only the ``hassio`` section of the ``initial`` event (the same data as Settings > System >
-  Repairs > System information). At most once an hour; unsubscribing right after ``initial`` cancels Core's pending
-  reachability checks.
+  Repairs > System information) and, since 0.2.38 (MB-FABRIC-168), the one ``version`` value of its ``homeassistant``
+  section. At most once an hour; unsubscribing right after ``initial`` cancels Core's pending reachability checks.
 
 What leaves the App (the ``diagnostics`` member of the entity snapshot), and nothing else:
 
@@ -21,6 +21,11 @@ What leaves the App (the ``diagnostics`` member of the entity snapshot), and not
   free slots and the NUMBER of connected devices. Never a MAC address, a device address, an advertisement or a UUID.
 * storage: OS name, board, disk total and used (GB), eMMC life used (when the host reports it), Supervisor healthy and
   supported, NTP synchronized. Never nameservers, the App list, URLs or any other system-health section.
+* Home Assistant's own version number (``2026.12.3``), which the sender exports as the one entity
+  ``sensor.house_brain_home_assistant_core_version``. Never the time zone, folder, user or anything else beside it.
+
+0.2.38 (MB-FABRIC-147 A2): scanner names and the two storage words also pass the entity builder's own name aliases and
+content detector (the ``screen`` the sender passes in); a hit is blanked and counted in the App log.
 
 Everything here is pure (no socket, no clock): ``entity_sender`` passes in the events it read and the time. Any
 failure becomes a constant reason code in that section; a diagnostics problem never stops the entity snapshot.
@@ -30,7 +35,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from typing import Any, Final
+from typing import Any, Callable, Final
 
 DIAGNOSTICS_SCHEMA: Final = "house_brain_diagnostics.v1"
 SCANNER_DETAILS: Final = "bluetooth/subscribe_scanner_details"
@@ -59,6 +64,9 @@ _ADAPTER_RE: Final = re.compile(r"\Ahci[0-9]{1,2}\Z")
 _GB_RE: Final = re.compile(r"\A([0-9]{1,7}(?:\.[0-9]{1,3})?) GB\Z")
 _PERCENT_RE: Final = re.compile(r"\A([0-9]{1,3}) %\Z")
 _TEXT_RE: Final = re.compile(r"\A[A-Za-z0-9 ._()+-]{1,64}\Z")
+_NAME_RE: Final = re.compile(r"\A[A-Za-z0-9-]{1,48}\Z")
+# Core's own system health writes "core-<version>": a release, a beta (b3) or a nightly (.dev202612240230).
+_CORE_VERSION_RE: Final = re.compile(r"\Acore-([0-9]{4}\.[0-9]{1,2}\.[0-9]{1,2}(?:(?:b|\.dev)[0-9]{1,14})?)\Z")
 
 
 def _hex(token: str) -> bool:
@@ -206,6 +214,40 @@ def storage_section(events: Any, *, observed_at: str) -> dict[str, Any]:
     }
 
 
+def core_version(events: Any) -> str | None:
+    """0.2.38 (MB-FABRIC-168): Home Assistant's version number from the same ``initial`` event, or None."""
+    value: Any = next((e for e in events if type(e) is dict and e.get("type") == "initial"), None) if type(
+        events) is list else None
+    for key in ("data", "homeassistant", "info", "version"):
+        value = value.get(key) if type(value) is dict else None
+    match = _CORE_VERSION_RE.fullmatch(value) if type(value) is str else None
+    return match.group(1) if match else None
+
+
+def screen_sections(member: dict[str, Any], screen: Callable[[str], str | None]) -> tuple[dict[str, Any], int]:
+    """0.2.38 (A2): the member with its free-text fields passed through ``screen``, and how many were blanked."""
+    blanked = 0
+
+    def text(value: Any, pattern: Any, joiner: str) -> str | None:
+        nonlocal blanked
+        if type(value) is not str:
+            return value
+        out = screen(value)
+        out = out.replace(" ", joiner) if type(out) is str else None
+        if out is None or not pattern.fullmatch(out) or address_like(out):
+            blanked += 1
+            return None
+        return out
+
+    bluetooth, storage = dict(member["bluetooth"]), dict(member["storage"])
+    if bluetooth.get("scanners"):
+        bluetooth["scanners"] = [{**r, "name": text(r["name"], _NAME_RE, "-")} for r in bluetooth["scanners"]]
+    for key in ("host_os", "board"):
+        if key in storage:
+            storage[key] = text(storage[key], _TEXT_RE, " ")
+    return {**member, "bluetooth": bluetooth, "storage": storage}, blanked
+
+
 def error_section(reason: str, *, observed_at: str) -> dict[str, Any]:
     return {"observed_at": observed_at, "status": "ERROR",
             "reason": reason if reason in REASONS else "DIAGNOSTICS_INTERNAL_ERROR"}
@@ -221,8 +263,11 @@ def _reason(exc: BaseException, unknown: str) -> str:
 class DiagnosticsCollector:
     """Keeps the last storage section between its hourly reads; Bluetooth is read every cycle."""
 
-    def __init__(self, storage_interval_s: int = STORAGE_INTERVAL_S) -> None:
-        self.storage_interval_s = storage_interval_s
+    def __init__(self, storage_interval_s: int = STORAGE_INTERVAL_S, *,
+                 screen: Callable[[str], str | None] | None = None) -> None:
+        self.storage_interval_s, self.screen = storage_interval_s, screen
+        self.blanked = 0                          # free-text fields the screen blanked this cycle (log only)
+        self.core: tuple[str, str] | None = None  # (Home Assistant version, when it was read)
         self._storage: dict[str, Any] | None = None
         self._storage_ts: float | None = None
 
@@ -237,9 +282,16 @@ class DiagnosticsCollector:
             bluetooth = error_section(_reason(exc, "BLUETOOTH_NOT_LOADED"), observed_at=observed_at)
         if self._storage_ts is None or now_ts - self._storage_ts >= self.storage_interval_s or now_ts < self._storage_ts:
             self._storage_ts = now_ts   # an error is also kept for the hour: Core is never asked more often
+            self.core = None
             try:
                 events = await subscribe(SYSTEM_HEALTH, until=lambda e: type(e) is dict and e.get("type") == "initial")
+                version = core_version(events)
+                self.core = (version, observed_at) if version else None
                 self._storage = storage_section(events, observed_at=observed_at)
             except Exception as exc:  # noqa: BLE001
                 self._storage = error_section(_reason(exc, "SYSTEM_HEALTH_NOT_AVAILABLE"), observed_at=observed_at)
-        return {"schema": DIAGNOSTICS_SCHEMA, "bluetooth": bluetooth, "storage": self._storage}
+        member = {"schema": DIAGNOSTICS_SCHEMA, "bluetooth": bluetooth, "storage": self._storage}
+        self.blanked = 0
+        if self.screen is not None:
+            member, self.blanked = screen_sections(member, self.screen)
+        return member

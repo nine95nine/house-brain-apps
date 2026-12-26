@@ -1,12 +1,13 @@
 # House Brain Water AI
 
-Version 0.2.2 (shadow; 0.1.1 added `GET /answer`, A4; 0.2.0 adds the AZMET weather comparison, Stage A,
+Version 0.2.3 (shadow; 0.1.1 added `GET /answer`, A4; 0.2.0 adds the AZMET weather comparison, Stage A,
 design `docs/house-brain/WATER_AI_AZMET_STAGE_A_DESIGN_2026-11-21.md`, build review
 `docs/validation/WATER_AI_AZMET_STAGE_A_DESIGN_REVIEW_2026-12-14.md`, owner picks 2026-12-13: the
 median of four Phoenix-area stations and the Penman-Monteith ET0; 0.2.1 fixes what the first live read showed,
 build review `docs/validation/WATER_AI_0_2_1_FIRST_READ_FIXES_REVIEW_2026-12-14.md`; 0.2.2 builds the findings of the
 full review of installed 0.2.1, `docs/validation/WATER_AI_0_2_1_INSTALLED_FULL_R3_DESIGN_REVIEW_2026-12-23.md`, build
-review `docs/validation/WATER_AI_0_2_2_DESIGN_REVIEW_2026-12-23.md`, MB-FABRIC-152). Boot is manual. Only `SHADOW` mode exists. Design:
+review `docs/validation/WATER_AI_0_2_2_DESIGN_REVIEW_2026-12-23.md`, MB-FABRIC-152; 0.2.3 starts
+with the house, `docs/validation/WATER_AI_0_2_3_AND_START_ON_BOOT_DESIGN_REVIEW_2026-12-26.md`, MB-FABRIC-180). It starts with the house (`boot: auto`). Only `SHADOW` mode exists. Design:
 `docs/house-brain/WATER_AI_DESIGN_R1.md` (owner pop-ups 2026-10-26 "RO + yard ledger, slots
 reserved", "Reserve a slot now", "Separate Apps", "Approve design").
 
@@ -63,6 +64,16 @@ Home Assistant keeps full detail for 40 days. Once started, Water AI reads those
 - It raises no alerts and sends nothing to the phone. v2.2's problem sensors and the planned fish-room notices stay the alert sources.
 - Any other method (POST, PUT, PATCH, DELETE, HEAD, OPTIONS) gets HTTP 405 `READ_ONLY_APP`.
 
+## Starting with the house, and restarting when it hangs (0.2.3)
+
+Owner answer 2026-12-24: "Water AI and House Health AI start with the house and restart if they hang." Record `docs/validation/WATER_AI_0_2_3_AND_START_ON_BOOT_DESIGN_REVIEW_2026-12-26.md`.
+
+- **Start on boot** is on by default from 0.2.3 (`boot: auto`). Home Assistant uses this default for as long as nobody has moved the switch on this App's page; once moved, the switch wins, in a later update too. It acts when the Pi starts: updating does not start an App that is stopped.
+- **Watchdog** is a switch only you can turn on: no setting inside an App can, and this App has no permission to change Home Assistant. When it is on, Home Assistant asks `/health` every 2 minutes and restarts the App after two bad answers in a row. It also starts the App again if it stops by itself (not when you press Stop).
+- **What counts as hung:** only a loop that has not started a minute's work for more than 3 minutes, or no answer at all. Starting up, held by the kill switch, a slow minute, Home Assistant still starting after a power cut, a missing sensor or a full database are reported on `/health` but never cause a restart, and neither does a clock that is put right.
+- **To set it, on the iPhone:** Home Assistant app → Settings → Apps → House Brain Water AI → turn on **Watchdog**, and check that **Start on boot** is on.
+- If you stop the App on purpose and want it to stay off, turn Start on boot off too; otherwise Systems AI reports a stopped App that should be running, and the next Pi start brings it back.
+
 ## Kill switch
 
 Every cycle reads `sensor.house_brain_ai_kill_switch_effective`. FULL_STOP holds collection, history reads and learning and shows `HELD`; that is not a problem. A missing, stale, future-dated or unknown state also holds, and is reported as a problem. `READ_ONLY`, the owner's steady state, allows everything this App does, because it never writes.
@@ -100,4 +111,4 @@ Everything is in the App's own SQLite (`/data/water_ai.sqlite`), never in Home A
 
 ## Recovery
 
-Stop the App; it holds nothing that needs undoing, and it changes nothing in the house while stopped. Do not delete its database: the AZMET revision log and anything older than Home Assistant's 40 days exist only there. If the database itself is damaged, the App says so (`STORE_CORRUPT_RESTORE_REQUIRED`) and stops; restore it from a Home Assistant backup or ask for a reviewed fix. Going back to 0.2.1 is safe: it reads the same tables and has no new status fields, and it runs under the Supervisor's default AppArmor profile again.
+Stop the App; it holds nothing that needs undoing, and it changes nothing in the house while stopped. Do not delete its database: the AZMET revision log and anything older than Home Assistant's 40 days exist only there. If the database itself is damaged, the App says so (`STORE_CORRUPT_RESTORE_REQUIRED`) and stops; restore it from a Home Assistant backup or ask for a reviewed fix. Going back to 0.2.2 is safe: nothing in the database changed. Going back to 0.2.1 is safe: it reads the same tables and has no new status fields, and it runs under the Supervisor's default AppArmor profile again.

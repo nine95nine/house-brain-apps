@@ -18,12 +18,239 @@ person, location or camera data is read or kept.
 import base64
 import gzip
 import json
+import math
 import re
 import sqlite3
 import hashlib
 from datetime import datetime, timedelta, timezone
 
 PHOENIX = timezone(timedelta(hours=-7))
+
+
+# 0.3.43 (archive review R1): a clock that was wrong. The Pi has no battery clock: after a power cut it starts with an
+# old time and jumps ahead once it is online, and a clock that ran ahead is put back.
+CLOCK_NAMESPACE = 'clock-ahead-v1'    # what was noted with a time that had not come yet: kept here, never read as real
+CLOCK_GAP_S = 180                     # three fast cycles without a look at the clock: a time this App did not live
+CLOCK_JUMP_S = 120                    # a smaller step moves nothing; every wait here is longer
+CLOCK_YOUNG_S = 86400                 # a jump ahead is taken as "now it is right" only this soon after a start
+CLOCK_KEPT = 200                      # gaps remembered
+CLOCK_SPANS = 20                      # wrong stretches remembered (the recorder keeps their points for 40 days)
+CLOCK_CHUNK = 5000                    # table rows per copy
+
+
+def elapsed(now, last, every):
+    """True once `every` seconds have passed since `last`, or when `last` is ahead of now (the clock was put back)."""
+    return not 0 <= now - last < every
+
+
+class Fix:
+    """One correction of what was noted on a wrong clock. ``fix(at)`` is the right time for a noted time: moved by the
+    known size of the step, else "now"; never later than now. A time that is not wrong comes back unchanged."""
+
+    def __init__(self, store, now, lo=math.inf, hi=math.inf, shift=None, back=True):
+        self.store, self.now, self.lo, self.hi, self.shift, self.back = store, now, lo, hi, shift, back
+        self.done = {}                            # rows already corrected: one row can stand in two lists
+
+    def wrong(self, at):
+        return type(at) in (int, float) and (self.lo <= at <= self.hi or (self.back and at > self.now))
+
+    def __call__(self, at):
+        if not self.wrong(at):
+            return at
+        out = self.now if self.shift is None else min(at + self.shift, self.now)
+        return int(out) if type(at) is int else out
+
+    def due(self, at, span):
+        """A deadline set `span` seconds after a noted time."""
+        return self(at - span) + span if type(at) in (int, float) else at
+
+    def row(self, row, *keys):
+        """Correct these keys of one row, once."""
+        if isinstance(row, dict) and id(row) not in self.done:
+            self.done[id(row)] = row
+            row.update({k: self(row[k]) for k in keys if k in row})
+
+    def late(self, day):
+        """True for a local day (ISO text) that has not begun."""
+        return day > _day_of(self.now)
+
+    def aside(self, name, doc):
+        """Keep `doc` for good, apart from the real data. Raises when it cannot be kept, so the caller then clears nothing."""
+        text = _pack({'name': name, 'noted_at': self.now, 'kept': doc})
+        sha = hashlib.sha256(text.encode()).hexdigest()
+        DayRecords(self.store).append(CLOCK_NAMESPACE, f'{name}:{int(self.now)}:{sha[:16]}', _day_of(self.now), text, sha)
+
+    def days(self, name, book, late=None):
+        """Take the days that have not begun out of a {day: row} book; they are kept aside."""
+        gone = {d: book[d] for d in book if (late or self.late)(d)}
+        if gone:
+            with self.store.db:
+                self.aside(name, gone)
+            for d in gone:
+                book.pop(d)
+
+    def rows(self, table, keys, where, args):
+        """Move table rows aside: copied, read back, then cleared, each chunk in one transaction."""
+        db, moved = self.store.db, 0
+        while True:
+            cursor = db.execute(f'SELECT * FROM {table} WHERE {where} ORDER BY {", ".join(keys)} LIMIT {CLOCK_CHUNK}', args)
+            names = [c[0] for c in cursor.description]
+            rows = [list(r) for r in cursor]
+            if not rows:
+                return moved
+            with db:
+                self.aside('table:' + table, {'columns': names, 'rows': rows})
+                db.executemany(f'DELETE FROM {table} WHERE ' + ' AND '.join(k + '=?' for k in keys),
+                               [[r[names.index(k)] for k in keys] for r in rows])
+            moved += len(rows)
+
+
+class Clock:
+    """Tells a clock that was put right from an ordinary stop, and has every part of the App put right what it noted.
+
+    The wall clock says when; a second clock that can only go forward (``mono``) says how long. Within one run the two
+    together give the exact size of a step. After a restart only the gaps are left as evidence: a clock that goes back
+    INTO a time this App did not live, when no more was lived since than has really passed, had jumped ahead there.
+    A step back into a time already lived is left alone: then the clock may be behind now, and nothing noted can be
+    told to be wrong, until the host says that its clock is set from the network (``trusted``). Work goes on either
+    way (``elapsed``)."""
+
+    def __init__(self, store):
+        self.store = store
+        kept = store.get('clock:state') or {}
+        self.gaps = [list(g) for g in kept.get('gaps') or []]
+        self.spans = [list(g) for g in kept.get('spans') or []]
+        self.count, self.last = kept.get('count', 0), kept.get('last')
+        self.high = kept.get('high')              # the latest time lived, while the clock is behind it
+        self.left = kept.get('left') or []        # parts that could not be put right yet; tried again every cycle
+        self.seen = kept.get('seen')
+        if self.seen is None:                     # a store from before 0.3.43: its newest reading
+            self.seen = store.db.execute('SELECT MAX(observed_at) FROM samples').fetchone()[0]
+        self.run_from = self.run_mono = self.mono = None
+
+    def save(self):
+        self.gaps, self.spans = self.gaps[-CLOCK_KEPT:], self.spans[-CLOCK_SPANS:]
+        self.store.put('clock:state', {'seen': self.seen, 'high': self.high, 'gaps': self.gaps, 'spans': self.spans,
+                                        'left': self.left, 'count': self.count,
+                                       'last': self.last})
+
+    def check(self, now, mono=None):
+        """One look at the clock. Returns a Fix when what was noted has to be put right, else None."""
+        seen, was, fix = self.seen, self.mono, None
+        step = now - seen - (mono - was) if None not in (mono, was, seen) else None      # known within one run only
+        if self.run_from is None:
+            self.run_from, self.run_mono = now, mono
+        self.mono, self.seen = mono, now
+        if seen is None:
+            return None
+        if seen - now > CLOCK_JUMP_S:
+            fix = self._put_back(now, seen, step)
+            if fix is None:
+                self.high = max(self.high or 0, seen)
+            return fix
+        base, lived = seen, 0                     # lived: the latest time already lived, when the clock was behind it
+        if self.high is not None:
+            if now < self.high:
+                return None
+            base = lived = self.high
+            self.high = None
+        if step is None:
+            if now - base > CLOCK_GAP_S:
+                self.gaps.append([base, now])
+        elif step > CLOCK_JUMP_S:
+            if mono - self.run_mono <= CLOCK_YOUNG_S:
+                # Started with an old time, online now: what this run noted moves along, so no wait looks long over.
+                fix = Fix(self.store, now, self.run_from, now - step, step, back=False)
+                self.gaps.append([max(self.run_from, lived), self.run_from + step])
+                self.run_from += step
+                self._note(now, step)
+            else:
+                self.gaps.append([max(now - step, lived), now])
+        return fix
+
+    def _put_back(self, now, seen, step):
+        for start, end in reversed(self.gaps):
+            later = sum(b - a for a, b in self.gaps if a >= end)
+            lived = seen - end - later
+            if start <= now and lived <= now - start + CLOCK_GAP_S and (
+                    now < end or (step is not None and end >= self.run_from - 1
+                                  and abs(step + end - start) <= CLOCK_JUMP_S)):     # exactly that jump undone
+                lo, kept = end, [g for g in self.gaps if g[1] <= start]
+                if now - lived - start > CLOCK_GAP_S:
+                    kept.append([start, now - lived])          # the part of that gap that was a real stop
+                break
+        else:
+            if step is None or self.run_from <= now:
+                return None
+            lo, kept = self.run_from, [g for g in self.gaps if g[1] <= now]     # this run began at a time not come yet
+        self.gaps, self.high = kept, None
+        self.spans.append([lo, seen])
+        if self.run_from >= min(lo, now):
+            self.run_from = min(now, self.run_from + (step or 0))
+        self._note(now, now - seen if step is None else step)
+        return Fix(self.store, now, lo if step is not None else math.inf, math.inf, step)
+
+    def trusted(self, now):
+        """The host says that its clock is set from the network, so the later time this App once lived was the wrong one."""
+        if self.high is None or self.high - now <= CLOCK_JUMP_S:
+            return None
+        self.spans.append([now, self.high])       # how much of the time before that was wrong stays unknown
+        self.gaps = [g for g in self.gaps if g[1] <= now]
+        self._note(now, now - self.high)
+        self.high, self.run_from = None, min(now, self.run_from)
+        return Fix(self.store, now)
+
+    def _note(self, now, step):
+        self.count += 1
+        self.last = {'at': int(now), 'seconds': int(step)}
+
+    def apply(self, fix, parts):
+        """parts: {name: object with put_right(fix)}. A part that fails is named and tried again; the others go on."""
+        left = []
+        for name, part in parts.items():
+            try:
+                part.put_right(fix)
+            except Exception:  # noqa: BLE001 - one part never keeps the others, or the App's work, waiting
+                left.append(name)
+        self.left = left
+
+    def again(self, now, parts):
+        if self.left:
+            self.apply(Fix(self.store, now), {n: p for n, p in parts.items() if n in self.left})
+
+    def problems(self):
+        return {'STORE:clock_repair': {'severity': 'WARNING', 'reason': 'APP_DATABASE_UNWRITABLE', 'subject': 'clock_repair',
+                                       'owner': 'systems_ai'}} if self.left else {}
+
+    def report(self):
+        return {'times_put_right': self.count, 'last': self.last, 'behind': self.high is not None, 'waiting': self.left}
+
+
+def aside_rows(path):
+    """Everything kept aside, oldest first, read back through its checksum (own read-only connection)."""
+    db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=3)
+    try:
+        found = db.execute('SELECT payload, sha256 FROM day_records WHERE namespace=?', (CLOCK_NAMESPACE,)).fetchall()
+    finally:
+        db.close()
+    if any(hashlib.sha256(p.encode()).hexdigest() != sha for p, sha in found):
+        raise ValueError('ARCHIVE_DIGEST_MISMATCH')
+    return sorted((_unpack(p) for p, _ in found), key=lambda d: d['noted_at'])
+
+
+def prune_readings(store, now):
+    """Minute readings older than 7 days and hourly values older than 365 days leave (MB-FABRIC-12 tracks their
+    archive). 0.3.43: never the newest 7 or 365 days' worth of a series, so a clock far ahead cannot empty it."""
+    db = store.db
+    with db:
+        for table, at, seen, days, newest in (('samples', 'source_at', 'observed_at', 7, 7 * 1440),
+                                              ('hourly', 'at', 'at', 365, 365 * 24)):
+            for (entity,) in db.execute(f'SELECT DISTINCT entity FROM {table}').fetchall():
+                edge = db.execute(f'SELECT {at} FROM {table} WHERE entity=? ORDER BY {at} DESC LIMIT 1 OFFSET ?',
+                                  (entity, newest - 1)).fetchone()
+                if edge:
+                    db.execute(f'DELETE FROM {table} WHERE entity=? AND {at}<? AND {seen}<?',
+                               (entity, edge[0], now - days * 86400))
 
 
 class DayRecords:
@@ -109,22 +336,142 @@ COLD_SCHEMA = 'house_brain_systems_ai_archive_cold_day.v1'
 COLD_MAX_BYTES = 24 * 1024 * 1024
 COLD_DAYS_PER_PRUNE = 7
 UNAVAILABLE = ('unknown', 'unavailable', '', None)
+# 0.3.43 (MB-FABRIC-150 A5): findings, cases and investigations that leave their working list. One budget for all
+# three; the App's database is 128 MB and already holds the cooling days (24 MB) and the link messages (16 MB).
+HISTORY_NAMESPACES = {'findings': 'findings-history-v1', 'cases': 'cases-history-v1',
+                      'investigations': 'investigations-history-v1'}
+HISTORY_SCHEMA = 'house_brain_systems_ai_history_row.v1'
+HISTORY_MAX_BYTES = 12 * 1024 * 1024
+HISTORY_STATE_ROOM = 1_200_000     # while rows cannot be archived, no new row is taken past this size (kv limit 2 MB)
 
 
-def cold_encode(doc):
-    """One day as one sealed text: gzip of compact, sorted JSON, base64, prefixed with its format."""
+class HistoryFull(Exception):
+    """The history budget is used up: nothing is written and nothing is cleared."""
+
+
+class History:
+    """Archive-first retention for one working list kept as JSON in the kv table (never-delete rule).
+
+    ``seal`` copies the rows that leave the list into append-only ``day_records``, reads each copy back, and writes
+    the shorter list, all in one transaction. On any error, or when the budget is used up, nothing changes: the rows
+    stay in the working list and ``problems`` tells the owner. The same row sealed twice is one record (its identity
+    carries its digest); the same id with other content is a second record."""
+
+    def __init__(self, store, name):
+        # A store without a database (a stand-in) has no archive: nothing is then ever cleared.
+        self.store, self.db, self.name = store, getattr(store, 'db', None), name
+        self.namespace = HISTORY_NAMESPACES[name]
+        self.records = DayRecords(store) if self.db is not None else None
+        self.status, self.error = 'IDLE', None
+        self.counted = None                       # (rows, bytes) of this list; counted once, then kept up to date
+
+    def used(self):
+        """Bytes of all three lists together: they share one budget."""
+        return self.db.execute('SELECT COALESCE(SUM(length(payload)), 0) FROM day_records WHERE namespace IN (?,?,?)',
+                               tuple(HISTORY_NAMESPACES.values())).fetchone()[0]
+
+    def seal(self, key, state, rows, now):
+        """rows: [(id, unix time, document)]; state: the list without them. True when it was written."""
+        if self.db is None:
+            self.status, self.error = 'FAILED', 'no database'
+            return False
+        try:
+            with self.db:
+                self.db.execute('BEGIN IMMEDIATE')
+                used = self.used()
+                for identity, at, doc in rows:
+                    text = _pack({'schema_version': HISTORY_SCHEMA, 'list': self.name, 'id': identity, 'row': doc})
+                    sha = hashlib.sha256(text.encode()).hexdigest()
+                    record = f'{identity}:{sha[:16]}'
+                    if self.records.read(self.namespace, record) is None:
+                        used += len(text)
+                        if used > HISTORY_MAX_BYTES:
+                            raise HistoryFull
+                    self.records.append(self.namespace, record, _day_of(at if at is not None else now), text, sha)
+                    if _unpack(self.records.read(self.namespace, record)[0]).get('row') != json.loads(json.dumps(doc)):
+                        raise ValueError('ARCHIVE_READBACK_MISMATCH')
+                payload = json.dumps(state, allow_nan=False, sort_keys=True, separators=(',', ':'))
+                if len(payload) > 2_000_000:                                  # Store.put's own limit
+                    raise ValueError('STATE_TOO_LARGE')
+                self.db.execute('INSERT OR REPLACE INTO kv VALUES (?,?)', (key, payload))
+        except HistoryFull:
+            self.status, self.error = 'FULL', None
+            return False
+        except (ValueError, TypeError, OSError, OverflowError, sqlite3.Error) as exc:
+            self.status, self.error = 'FAILED', str(exc)[:120]
+            return False
+        self.status, self.error, self.counted = 'OK', None, None
+        return True
+
+    def blocked(self):
+        return self.status in ('FULL', 'FAILED')
+
+    def room(self, state):
+        """False only while rows cannot be archived and the working list is already large: then no new row is taken,
+        so the list can never outgrow the store and stop the App's cycle."""
+        return not self.blocked() or len(json.dumps(state, separators=(',', ':'))) <= HISTORY_STATE_ROOM
+
+    def report(self):
+        if self.counted is None and self.db is not None:
+            self.counted = self.db.execute('SELECT COUNT(*), COALESCE(SUM(length(payload)), 0) FROM day_records '
+                                           'WHERE namespace=?', (self.namespace,)).fetchone()
+        rows, size = self.counted or (0, 0)
+        return {'status': self.status, 'rows': rows, 'bytes': size,
+                'max_bytes_shared': HISTORY_MAX_BYTES, 'error': self.error}
+
+    def problems(self):
+        if not self.blocked():
+            return {}
+        word = self.name + '_history_' + self.status.lower()
+        return {'ARCHIVE:' + word: {'severity': 'WARNING', 'reason': 'APP_DATABASE_UNWRITABLE', 'subject': word,
+                                    'owner': 'systems_ai'}}
+
+
+def history_rows(path, name):
+    """Every sealed row of one list, oldest first, read back through its checksum (own read-only connection)."""
+    db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=3)
+    try:
+        found = db.execute('SELECT day, payload, sha256 FROM day_records WHERE namespace=? ORDER BY day, identity',
+                           (HISTORY_NAMESPACES[name],)).fetchall()
+    finally:
+        db.close()
+    out = []
+    for day, payload, sha in found:
+        if hashlib.sha256(payload.encode()).hexdigest() != sha:
+            raise ValueError('ARCHIVE_DIGEST_MISMATCH')
+        out.append({'day': day, **_unpack(payload)})
+    return out
+
+
+def _day_of(at):
+    return datetime.fromtimestamp(at, PHOENIX).date().isoformat()
+
+
+def _pack(doc):
     raw = json.dumps(doc, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
     return 'gz64:' + base64.b64encode(gzip.compress(raw, mtime=0)).decode('ascii')
 
 
-def cold_decode(text):
+def _unpack(text):
     if not isinstance(text, str) or not text.startswith('gz64:'):
         raise ValueError('ARCHIVE_READBACK_MISMATCH')
     try:
         doc = json.loads(gzip.decompress(base64.b64decode(text[5:], validate=True)))
     except (ValueError, OSError, EOFError) as exc:
         raise ValueError('ARCHIVE_READBACK_MISMATCH') from exc
-    if not isinstance(doc, dict) or doc.get('schema_version') != COLD_SCHEMA or not isinstance(doc.get('rows'), list) \
+    if not isinstance(doc, dict):
+        raise ValueError('ARCHIVE_READBACK_MISMATCH')
+    return doc
+
+
+def cold_encode(doc):
+    """One day as one sealed text: gzip of compact, sorted JSON, base64, prefixed with its format."""
+    return _pack(doc)
+
+
+def cold_decode(text):
+    doc = _unpack(text)
+    if doc.get('schema_version') != COLD_SCHEMA or not isinstance(doc.get('rows'), list) \
             or not isinstance(doc.get('book'), dict):
         raise ValueError('ARCHIVE_READBACK_MISMATCH')
     return doc
@@ -221,6 +568,28 @@ class Archive:
         self.days = store.get('archive:days', {})
         self.records = DayRecords(store)
         self.cold = store.get('archive:cold', None)
+        self.clock = None                         # 0.3.43: set by the runtime; its spans name the wrong-clock stretches
+
+    def put_right(self, fix):
+        """0.3.43: a day read before it was really over is read again; what was read of it is kept aside."""
+        for day in sorted({d for recs in self.days.values() for d in recs}):
+            recs = [r[day] for r in self.days.values() if day in r]
+            if fix.back and local_midnight(day) + 86400 > min([fix(r['at']) for r in recs if 'at' in r] + [fix.now]):
+                fix.rows('archive', ('entity', 'at', 'kind'), 'at >= ? AND at < ?',
+                         (local_midnight(day), local_midnight(day) + 86400))
+                self._forget(day)
+        for rec in [r for recs in self.days.values() for r in recs.values()] + [self.cold]:
+            fix.row(rec, 'at')
+        self.store.put('archive:days', self.days)
+        self.store.put('archive:cold', self.cold)
+
+    def _wrong_clock(self, points, start, end):
+        """(points, True when some are left out): the recorder's points of a stretch this App lived on a wrong clock
+        carry times that belong to another moment. The stretch reads as "not known", never as the reading before it."""
+        hit = [(a, b) for a, b in (self.clock.spans if self.clock else []) if a < end and b > start]
+        for a, b in hit:
+            points = sorted([p for p in points if not a <= p[0] <= b] + [(a, 'unavailable')])
+        return points, bool(hit)
 
     def pending(self, now):
         """Next (entity, day) to read, oldest day first; failed days are retried at most MAX_TRIES times."""
@@ -244,7 +613,7 @@ class Archive:
         rec = self.days.setdefault(entity, {}).setdefault(day, {'tries': 0})
         rec['tries'] = rec.get('tries', 0) + 1
         try:
-            points = changes(self.client.history(entity, start - LOOKBACK_S, end), entity)
+            points, cut = self._wrong_clock(changes(self.client.history(entity, start - LOOKBACK_S, end), entity), start, end)
         except Exception:  # noqa: BLE001 - one failed read: retried later, never filled in
             rec.update(status='FAILED')
             self.store.put('archive:days', self.days)
@@ -256,7 +625,7 @@ class Archive:
             self.db.executemany('INSERT OR REPLACE INTO archive VALUES (?,?,?,?,?)', rows)
         # A day the purge has already cut into has no state at midnight: kept, but marked partial.
         rec.update(status='DONE' if rows else 'EMPTY', rows=len(rows), kind='5min' if numeric else 'edge', at=int(now),
-                   partial=not points or points[0][0] > start)
+                   partial=cut or not points or points[0][0] > start)
         self.store.put('archive:days', self.days)
         return rec['status']
 
@@ -275,7 +644,7 @@ class Archive:
                 day += timedelta(days=1)
         used = self.db.execute('SELECT COALESCE(SUM(length(payload)), 0) FROM day_records WHERE namespace=?',
                                (COLD_NAMESPACE,)).fetchone()[0]
-        packed, state, error = 0, 'IDLE', None
+        packed, state, error, unreadable = 0, 'IDLE', None, None
         for day in sorted(due):
             if packed >= COLD_DAYS_PER_PRUNE:
                 break
@@ -285,26 +654,34 @@ class Archive:
                 (start, start + 86400))]
             book = {e: recs[day] for e, recs in sorted(self.days.items()) if day in recs}
             try:
-                sealed = self.records.read(COLD_NAMESPACE, day)
+                sealed = self._sealed(day)
             except ValueError as exc:
-                state, error = 'FAILED', str(exc)[:120]
-                break
-            if sealed is not None and not rows:
+                unreadable = str(exc)[:120]      # this day's rows stay; later days are still packed (MB-FABRIC-218)
+                continue
+            if sealed and not rows:
                 self._forget(day)  # packed and cleared before a stop; only the bookkeeping was left
                 continue
             if not rows and not book:
                 continue
+            # 0.3.43 (MB-FABRIC-218): rows put back for a day that is already sealed (a clock that ran ahead, a repaired
+            # database) become a second sealed record beside the first. Before, they stopped every later day.
+            identity = day if not sealed else f'{day}#{len(sealed) + 1:03d}'
+            kept = {tuple(r) for doc in sealed for r in doc['rows']}
+            fresh = not sealed or any(tuple(r) not in kept for r in rows)   # the very same rows need no second copy
             text = cold_encode({'schema_version': COLD_SCHEMA, 'day': day, 'timezone': 'America/Phoenix',
                                 'bucket_s': BUCKET_S, 'rows': rows, 'book': book})
+            if not fresh:
+                text = ''
             if used + len(text) > COLD_MAX_BYTES:
                 state = 'FULL'
                 break
             try:
                 with self.db:
-                    self.records.append(COLD_NAMESPACE, day, day, text, hashlib.sha256(text.encode()).hexdigest())
-                    back = cold_decode(self.records.read(COLD_NAMESPACE, day)[0])
-                    if back.get('day') != day or back.get('rows') != rows or back.get('book') != book:
-                        raise ValueError('ARCHIVE_READBACK_MISMATCH')
+                    if fresh:
+                        self.records.append(COLD_NAMESPACE, identity, day, text, hashlib.sha256(text.encode()).hexdigest())
+                        back = cold_decode(self.records.read(COLD_NAMESPACE, identity)[0])
+                        if back.get('day') != day or back.get('rows') != rows or back.get('book') != book:
+                            raise ValueError('ARCHIVE_READBACK_MISMATCH')
                     self.db.execute('DELETE FROM archive WHERE at >= ? AND at < ?', (start, start + 86400))
             except (ValueError, OSError, sqlite3.Error) as exc:
                 state, error = 'FAILED', str(exc)[:120]
@@ -313,11 +690,19 @@ class Archive:
             packed += 1
             state = 'OK'
             self._forget(day)
-        days = self.db.execute('SELECT COUNT(*) FROM day_records WHERE namespace=?', (COLD_NAMESPACE,)).fetchone()[0]
+        if unreadable is not None and state in ('IDLE', 'OK'):
+            state, error = 'FAILED', unreadable
+        days = self.db.execute('SELECT COUNT(DISTINCT day) FROM day_records WHERE namespace=?',
+                               (COLD_NAMESPACE,)).fetchone()[0]
         self.cold = {'status': state, 'packed_last_run': packed, 'days': days, 'bytes': used,
                      'max_bytes': COLD_MAX_BYTES, 'error': error, 'at': int(now)}
         self.store.put('archive:cold', self.cold)
         self.store.put('archive:days', self.days)
+
+    def _sealed(self, day):
+        """Every sealed record of one day, checked, oldest first ([] when none)."""
+        found = self.db.execute(SEALED_DAY, (COLD_NAMESPACE, day, day + '#', day + '$')).fetchall()
+        return [_checked(payload, sha, day) for payload, sha in found]
 
     def _forget(self, day):
         """The per-day bookkeeping goes with the hot rows (it is inside the sealed copy), so it stays bounded."""
@@ -351,6 +736,19 @@ class Archive:
 
 
 RE_DAY = re.compile(r'20[0-9]{2}-[01][0-9]-[0-3][0-9]')
+# One day's sealed records: the day itself, then any later additions ("<day>#002", ...). '$' follows '#' in ASCII, so
+# this is a range on the primary key and never a scan of every sealed day.
+SEALED_DAY = ('SELECT payload, sha256 FROM day_records WHERE namespace=? AND (identity=? OR (identity>? AND identity<?)) '
+              'ORDER BY identity')
+
+
+def _checked(payload, sha, day):
+    if hashlib.sha256(payload.encode()).hexdigest() != sha:
+        raise ValueError('ARCHIVE_DIGEST_MISMATCH')
+    doc = cold_decode(payload)
+    if doc.get('day') != day:
+        raise ValueError('ARCHIVE_READBACK_MISMATCH')
+    return doc
 
 
 def _read_day(path, day):
@@ -366,24 +764,23 @@ def _read_day(path, day):
             'SELECT entity, at, value, text, kind FROM archive WHERE at >= ? AND at < ? ORDER BY entity, at, kind',
             (start, start + 86400))]
         book = db.execute("SELECT value FROM kv WHERE key='archive:days'").fetchone()
-        sealed = None
-        if not rows:
-            try:
-                sealed = db.execute('SELECT payload, sha256 FROM day_records WHERE namespace=? AND identity=?',
-                                    (COLD_NAMESPACE, day)).fetchone()
-            except sqlite3.OperationalError:  # a database from before 0.3.32 has no day_records table
-                sealed = None
+        try:
+            sealed = list(db.execute(SEALED_DAY, (COLD_NAMESPACE, day, day + '#', day + '$')))
+        except sqlite3.OperationalError:  # a database from before 0.3.32 has no day_records table
+            sealed = []
     finally:
         db.close()
-    if sealed is not None:
-        if hashlib.sha256(sealed[0].encode()).hexdigest() != sealed[1]:
-            raise ValueError('ARCHIVE_DIGEST_MISMATCH')
-        doc = cold_decode(sealed[0])
-        if doc.get('day') != day:
-            raise ValueError('ARCHIVE_READBACK_MISMATCH')
-        return doc['rows'], doc['book']
     days = json.loads(book[0]) if book else {}
-    return rows, {entity: recs[day] for entity, recs in days.items() if isinstance(recs, dict) and day in recs}
+    hot = {entity: recs[day] for entity, recs in days.items() if isinstance(recs, dict) and day in recs}
+    if not sealed:
+        return rows, hot
+    # 0.3.43 (MB-FABRIC-218): the day is everything kept for it: the sealed copy, later additions, and rows not packed
+    # yet. Before, one row put back for a sealed day hid the whole sealed day. On the same moment the newest wins.
+    merged, status = {}, {}
+    for doc in [_checked(payload, sha, day) for payload, sha in sealed] + [{'rows': rows, 'book': hot}]:
+        merged.update({(r[0], r[1], r[4]): r for r in doc['rows']})
+        status.update(doc['book'])
+    return [merged[k] for k in sorted(merged)], status
 
 
 def day_csv(path, day):

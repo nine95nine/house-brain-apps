@@ -4,9 +4,10 @@
 What the house read this week: the weekly curiosity routine and the AI model watch on the MacBook send findings over
 POST /link/v1/findings (link.validate_finding). They are untrusted, not checked, reading material for the owner.
 
-- Kept in Systems AI's own store (the kv table of systems.sqlite; one transaction per write): the newest 50, for
-  30 days. Older ones drop off and are counted.
-- A repeated id (the same role and week) replaces the earlier finding instead of being added again.
+- Shown from Systems AI's own store (the kv table of systems.sqlite; one transaction per write): the newest 50, for
+  30 days. 0.3.43: older ones, and one replaced by a newer finding with the same id (the same role and week), are
+  copied into the append-only history, read back, and only then leave the list. When they cannot be copied nothing
+  leaves the list and the owner is told; a new finding is then refused (and counted) before the list outgrows the store.
 - Applied on the runtime thread only. A finding that was queued when the kill switch held Systems AI is dropped and
   counted, never kept.
 - A finding never opens or changes a case, never feeds an investigation, a hypothesis, a playbook match or a
@@ -14,6 +15,7 @@ POST /link/v1/findings (link.validate_finding). They are untrusted, not checked,
   Nothing here reads, requests or acts.
 """
 from . import link
+from .archive import History
 
 KEY = 'findings:state'
 KEEP = 50
@@ -35,6 +37,8 @@ class Findings:
 
     def __init__(self, store):
         self.store = store
+        self.history = History(store, 'findings')
+        # 'dropped' counts what versions before 0.3.43 really dropped; since then rows are 'archived'.
         self.state = store.get(KEY) or {'items': {}, 'dropped': 0, 'replaced': 0, 'dropped_held': 0}
 
     def _save(self):
@@ -44,6 +48,7 @@ class Findings:
         """Validated findings (link.validate_finding) into the store; the same id replaces the earlier one."""
         self.state = self._stage(found, now)
         self._save()
+        self.prune(now)
 
     def stage_link_finding(self, finding, now):
         return self._stage([finding], now)
@@ -55,10 +60,15 @@ class Findings:
         state = {**self.state, 'items': dict(self.state['items'])}
         items = state['items']
         for f in found:
-            if f['id'] in items:
+            if not self.history.room(state):
+                state['refused_full'] = state.get('refused_full', 0) + 1
+                continue
+            old = items.get(f['id'])
+            if old is not None:
                 state['replaced'] += 1
+                if {**old, 'at': None} != {**f, 'at': None}:
+                    state['superseded'] = state.get('superseded', []) + [old]      # archived by the next prune()
             items[f['id']] = {**f, 'at': now}
-        self._prune(state, now)
         return state
 
     def drop_held(self, found):
@@ -66,21 +76,25 @@ class Findings:
         self.state['dropped_held'] += len(found)
         self._save()
 
-    def prune(self, now):
-        if self._prune(self.state, now):
-            self._save()
+    def put_right(self, fix):
+        """0.3.43: what was noted on a wrong clock (archive.Fix)."""
+        for f in list(self.state['items'].values()) + self.state.get('superseded', []):
+            fix.row(f, 'at')
+        self._save()
 
-    def _prune(self, state, now):
-        items = state['items']
+    def prune(self, now):
+        """Archive first, then shorten the list: older than 30 days, beyond the newest 50, and replaced findings."""
+        items = dict(self.state['items'])
+        gone = list(self.state.get('superseded', []))
         old = [k for k, f in items.items() if now - f['at'] > KEEP_DAYS * 86400]
-        for k in old:
-            items.pop(k)
+        gone += [items.pop(k) for k in old]
         extra = sorted(items, key=lambda k: (items[k]['at'], k))[:max(0, len(items) - KEEP)]
-        for k in extra:
-            items.pop(k)
-        gone = len(old) + len(extra)
-        state['dropped'] += gone
-        return gone
+        gone += [items.pop(k) for k in extra]
+        if not gone:
+            return
+        state = {**self.state, 'items': items, 'superseded': [], 'archived': self.state.get('archived', 0) + len(gone)}
+        if self.history.seal(KEY, state, [(f['id'], f['at'], f) for f in gone], now):
+            self.state = state
 
     def report(self, now):
         rows = sorted(self.state['items'].values(), key=lambda f: (-f['at'], f['id']))
@@ -89,5 +103,6 @@ class Findings:
                 'sources': source_line(f['items'])} for f in rows]
         return {'items': out, 'kept': len(out), 'keep': KEEP, 'keep_days': KEEP_DAYS,
                 'dropped': self.state['dropped'], 'replaced': self.state['replaced'],
+                'archive': self.history.report(), 'archived': self.state.get('archived', 0), 'refused_full': self.state.get('refused_full', 0),
                 'dropped_held': self.state['dropped_held'], 'per_day_cap': link.FINDINGS_PER_DAY,
                 'untrusted': True, 'checked': False, 'authority': 'NO_EXECUTION_AUTHORITY', 'note': NOTE}

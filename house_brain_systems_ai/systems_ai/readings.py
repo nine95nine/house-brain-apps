@@ -10,6 +10,8 @@ The snapshot is built on the runtime thread at most every 5 minutes, from the st
 entity registry it reads hourly (one more read-only WebSocket command). The link only serves the cached copy. Any
 problem (missing or altered embedded file, a builder refusal, no registry yet) means no readings, with a reason code,
 never raw states. Nothing here writes to Home Assistant.
+
+0.3.43 (MB-FABRIC-150 A11): the runtime builds it, and reads the entity registry, only while the House link is on.
 """
 import datetime as _dt
 import hashlib
@@ -17,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 
@@ -38,7 +41,8 @@ class ReadingsError(Exception):
 
 def materialize(embed_dir=EMBED_DIR):
     """Verify every embedded file against the manifest and lay them out as tools/ and contracts/ in a fresh private
-    directory. Any mismatch refuses the whole builder."""
+    directory. Any mismatch refuses the whole builder, and (0.3.43) leaves no directory behind."""
+    root = None
     try:
         manifest = json.loads((embed_dir / EMBED_MANIFEST).read_text(encoding='utf-8'))
         rows = manifest['files']
@@ -61,10 +65,17 @@ def materialize(embed_dir=EMBED_DIR):
         with open(root / 'tools' / '__init__.py', 'xb'):
             pass
     except ReadingsError:
+        _discard(root)
         raise
     except (OSError, ValueError, KeyError, TypeError):
+        _discard(root)
         raise ReadingsError('READINGS_EMBEDDED_INVALID') from None
     return root
+
+
+def _discard(root):
+    if root is not None:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def load_builder(embed_dir=EMBED_DIR):
@@ -74,12 +85,16 @@ def load_builder(embed_dir=EMBED_DIR):
     try:
         import tools  # noqa: F401 - must resolve to the verified copy only
         from tools import build_house_brain_entity_snapshot as builder
+    except BaseException:
+        _discard(root)
+        raise
     finally:
         sys.path.remove(str(root))
         for m in [m for m in sys.modules if m == 'tools' or m.startswith('tools.')]:
             del sys.modules[m]                      # the builder keeps its own references; nothing else sees the copy
         sys.modules.update(saved)
     if Path(builder.__file__).resolve().parent.parent != root.resolve():
+        _discard(root)
         raise ReadingsError('READINGS_BUILDER_NOT_EMBEDDED')
     return builder
 
@@ -124,7 +139,7 @@ class Readings:
 
     def update(self, states, registry_rows, now):
         """Rebuild the snapshot at most every BUILD_EVERY_S. Called on the runtime thread only."""
-        if self.built_at is not None and now - self.built_at < BUILD_EVERY_S:
+        if self.built_at is not None and 0 <= now - self.built_at < BUILD_EVERY_S:
             return
         self.built_at = now
         if registry_rows is None:
@@ -152,7 +167,7 @@ class Readings:
             return {'schema': 'house_brain_link_readings.v1', 'available': False, 'reason': self.reason,
                     'control_authority': 'NONE'}
         generated = self.snapshot.get('generated_at')
-        stale = self.built_at is None or now - self.built_at > STALE_S
+        stale = self.built_at is None or not 0 <= now - self.built_at <= STALE_S      # a time ahead is never fresh
         base = {'schema': 'house_brain_link_readings.v1', 'available': True, 'generated_at': generated,
                 'stale': stale, 'control_authority': 'NONE'}
         entities = self.snapshot.get('entities') or []

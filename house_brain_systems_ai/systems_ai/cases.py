@@ -17,7 +17,12 @@ and counts as restored only after a full watch with it absent.
 
 The O&M offline ledger kernel (#1396) is not used as the store: it has no case closing and no retention by design.
 Owner pop-up 2026-11-01 "Systems AI's own store". Cases live in this App's bounded store. Nothing here acts.
+
+0.3.43 (MB-FABRIC-150 A5): a finished case that leaves the list (90 days, or beyond the newest 200) is first copied into
+the append-only history and read back; when that fails nothing leaves the list and the owner is told.
 """
+from .archive import History
+
 WATCH_S = 86400
 PREVENTION_S = 7 * 86400
 KEEP_DAYS = 90
@@ -45,6 +50,8 @@ def _new(inc):
 class Cases:
     def __init__(self, store):
         self.store = store
+        self.history = History(store, 'cases')
+        self.not_opened = False                   # no room for a new case while old ones cannot be archived
         self.state = store.get('cases:state', {'cases': {}})
 
     def update(self, incidents, proposals, now, held=False):
@@ -59,11 +66,16 @@ class Cases:
         for p in proposals:
             suggested.setdefault(p['problem'], []).append({'kind': p['kind'], 'target': p['target']})
         seen = {inc['id'] for inc in incidents}
+        self.not_opened = False
+        room = self.history.room(self.state)
         for inc in sorted(incidents, key=lambda i: i['opened_at']):
             case = cases.get(inc['id'])
             if case is None:
                 if inc['closed_at'] is not None and now - inc['closed_at'] > KEEP_DAYS * 86400:
                     continue  # already past retention: never re-created after a prune
+                if not room:
+                    self.not_opened = True
+                    continue
                 case = cases[inc['id']] = _new(inc)
                 self._link_reopen(case, now)
             case['problems'] = sorted(set(case['problems']) | set(inc['problems']))
@@ -100,6 +112,18 @@ class Cases:
         self.store.put('cases:state', self.state)
         return self.report(now)
 
+    def put_right(self, fix):
+        """0.3.43: what was noted on a wrong clock (archive.Fix); a watch that only looked long over goes on."""
+        fix.row(self.state, 'held_since')
+        for case in self.state['cases'].values():
+            fix.row(case, 'opened_at', 'closed_at')
+            if fix.back and case['closed_at'] is not None:
+                if case['status'] == 'FIXED_VERIFIED' and fix.now - case['closed_at'] < WATCH_S:
+                    case['status'] = 'WATCHING'
+                if case['checks']['prevention_proven'] == 'VERIFIED' and fix.now - case['closed_at'] < PREVENTION_S:
+                    case['checks']['prevention_proven'] = 'UNVERIFIED'
+        self.store.put('cases:state', self.state)
+
     def _link_reopen(self, new, now):
         """A problem back within the watch reopens the older case; within 7 days it fails prevention."""
         keys = set(new['problems'])
@@ -116,18 +140,25 @@ class Cases:
 
     def _prune(self, now):
         cases = self.state['cases']
+        kept = dict(cases)
         for cid in [c['id'] for c in cases.values()
                     if (c['status'] not in LIVE and c['closed_at'] is not None
                         and now - c['closed_at'] > KEEP_DAYS * 86400)
                     or (c.get('incident_rolled_off') and now - c['opened_at'] > KEEP_DAYS * 86400)]:
-            cases.pop(cid)
-        if len(cases) > KEEP_CASES:
-            closed = sorted((c for c in cases.values() if c['status'] not in LIVE), key=lambda c: c['opened_at'])
-            for c in closed[:len(cases) - KEEP_CASES]:
+            kept.pop(cid)
+        if len(kept) > KEEP_CASES:
+            closed = sorted((c for c in kept.values() if c['status'] not in LIVE), key=lambda c: c['opened_at'])
+            for c in closed[:len(kept) - KEEP_CASES]:
+                kept.pop(c['id'])
+        gone = [c for cid, c in cases.items() if cid not in kept]
+        if gone and self.history.seal('cases:state', {**self.state, 'cases': kept},
+                                      [(c['id'], c['closed_at'] or c['opened_at'], c) for c in gone], now):
+            for c in gone:                        # the same dict stays: the O&M link holds a reference to it
                 cases.pop(c['id'])
 
     def report(self, now):
         cases = sorted(self.state['cases'].values(), key=lambda c: -c['opened_at'])
         counts = {s: sum(c['status'] == s for c in cases) for s in STATUSES}
         return {'counts': counts, 'cases': cases[:SHOW], 'kept': len(cases), 'held': False,
+                'archive': self.history.report(), 'not_opened': self.not_opened,
                 'note': 'Cases suggest; they never act. Any fix is your tap in Maintenance or the Deployer.'}

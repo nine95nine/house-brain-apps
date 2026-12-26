@@ -227,6 +227,15 @@ def update(store, apps, now, self_version, seed=None, always_on=(), transient=()
     return rows
 
 
+def put_right(store, fix):
+    """0.3.43: what was noted on a wrong clock (archive.Fix)."""
+    rows = store.get(STORE_KEY) or {}
+    for r in rows.values():
+        fix.row(r, 'changed_at', 'version_at', 'bad_since')
+    if rows:
+        store.put(STORE_KEY, rows)
+
+
 def _at(value, now):
     return min(float(value), now) if isinstance(value, (int, float)) and math.isfinite(value) else None
 
@@ -298,13 +307,20 @@ def _fit(shown, room, must=0):
 
 
 def fragment(rows, now, room):
-    """The fragment, at most `room` characters: whole entries, then "+N more"; '' when nothing fits or is due.
+    """The fragment alone (see fitted)."""
+    return fitted(rows, now, room)[0]
+
+
+def fitted(rows, now, room):
+    """(fragment, how many not-OK Apps it names). 0.3.43: the count lets the digest see whether another part of the
+    line would cost a not-OK App its name.
+    The fragment is at most `room` characters: whole entries, then "+N more"; '' when nothing fits or is due.
     0.3.23: the " since" times are added only when they cost no whole entry.
     0.3.30 (fit ladder): reasons on every not-OK App, then on the first not-OK App only, are tried first with the
     since times; a rung counts only if it keeps every not-OK App. Otherwise the 0.3.26 result stands."""
     due = entries(rows, now)
     if not due or room <= 0:
-        return ''
+        return '', 0
     must = sum(1 for _, r in due if r.get('status') != 'OK')
     full = [fresh(r, now) for _, r in due]                   # 0.3.26 (R3-1): a just-updated broken App keeps its version
     first = next((i for i, (_, r) in enumerate(due) if bracket(r)), None)
@@ -313,7 +329,8 @@ def fragment(rows, now, room):
                  for i, ((n, r), f) in enumerate(zip(due, full))]
         line, kept = _fit(shown, room, must)
         if kept >= must and line:
-            return line
+            return line, must
     plain, kept = _fit([text(n, r, None, f) for (n, r), f in zip(due, full)], room, must)
     timed, kept_timed = _fit([text(n, r, now, f) for (n, r), f in zip(due, full)], room, must)
-    return timed if kept_timed >= kept and kept_timed >= 0 else plain
+    line, kept = (timed, kept_timed) if kept_timed >= kept and kept_timed >= 0 else (plain, kept)
+    return line, max(0, min(kept, must))

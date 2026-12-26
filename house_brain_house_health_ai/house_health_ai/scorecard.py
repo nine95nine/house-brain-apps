@@ -17,6 +17,9 @@ result, never updated or deleted) and read back; the bars read the table. The sh
 book stay as a rollback copy for 0.1.2 (last 200 episodes, last 50 scores), and an entry leaves them only when its
 kept row has been read back unchanged. A room or due-date day leaves the 21-day book the same way: kept and read
 back first, or it stays in the book. A failed write trims nothing and is shown on /status.
+
+0.1.4 (MB-NEW-R3): a room or due-date result noted by a clock that ran ahead leaves the book for the kept table (kind
+`clock_ahead`) when the clock is put back. It is never counted, and the real result of that hour or day is.
 """
 import json
 import math
@@ -39,7 +42,7 @@ UPS_EVENTS = 3
 KEEP_DAYS = 21
 KEEP_EPISODES = 200        # rollback copy for 0.1.2 in the kv book; the kept table holds every episode
 KEEP_SCORES = 50           # rollback copy for 0.1.2 in the kv book; the kept table holds every score
-KINDS = ('outage_episode', 'ups_score', 'room_day', 'due_dates_day')
+KINDS = ('outage_episode', 'ups_score', 'room_day', 'due_dates_day', 'clock_ahead')
 
 
 def period_of_hour(hour):
@@ -141,9 +144,34 @@ class Scorecard:
     def save(self):
         self.store.put('scorecard', self.book)
 
+    def clock_put_back(self):
+        """The clock had run ahead (series.put_back): results with a time that has not come yet were noted on it."""
+        self.book['clock_ahead'] = True           # done with the next results; remembered until it is kept
+
+    def _set_aside(self, now):
+        """Results of hours and days that have not come yet: kept for good first, then out of the book."""
+        if not self.book.get('clock_ahead'):
+            return
+        today, hour, left = local_day(now), local(now).hour, False
+        for section in ('rooms', 'pm'):
+            for day in [d for d in self.book[section] if d >= today]:
+                rows = self.book[section][day]
+                late = rows if day > today else {k: v for k, v in rows.items() if section == 'rooms'
+                                                 and int(k.rsplit(':', 1)[1]) > hour}
+                if not late:
+                    continue
+                if not self.kept.keep('clock_ahead', f'{section}:{day}:{int(now)}', late):
+                    left = True
+                    continue
+                self.book[section][day] = {k: v for k, v in rows.items() if k not in late}
+                if not self.book[section][day]:
+                    self.book[section].pop(day)
+        self.book['clock_ahead'] = left
+
     # -- rooms ------------------------------------------------------------------------------------
     def rooms(self, now, views, live_baselines):
         """At most one sample per room per local hour: |ours - Learning's current-period baseline|."""
+        self._set_aside(now)
         day, hour = local_day(now), local(now).hour
         rows = self.book['rooms'].setdefault(day, {})
         for room, view in views.items():

@@ -26,6 +26,14 @@ def main() -> int:
 
     try:
         data = json.loads(OPTIONS.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        data = None
+    if type(data) is not dict:
+        # 0.2.38 (MB-FABRIC-147 A4): settings nobody can read say nothing about the light report. The Inspector reads the
+        # same file, refuses to run and names the real problem (ENTITY_SENDER_OPTIONS_UNREADABLE or _INVALID).
+        return inspector.main()
+
+    try:
         selected = data.get("family_light_pilot", False)
         if selected is False:
             return inspector.main()

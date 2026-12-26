@@ -15,6 +15,10 @@ unless the switch itself is missing, stale or unknown.
 on the status; a minute whose recorder read took more than SLOW_READ_S makes no weather call, and skipped and slow
 minutes are counted; an unexpected error in one cycle is a failed cycle (CYCLE_FAILED, with the error's class on
 the status), never the end of the App; the hourly prune no longer touches the store's unused legacy tables.
+
+0.2.3 (MB-FABRIC-180): the App starts with the house, so it can now be running while a Pi without a battery clock has
+its time put right; a clock that was ahead and is put back no longer stops learning and the hourly prune until the
+wrong time comes round.
 """
 import resource
 import sqlite3
@@ -38,6 +42,11 @@ YARD_WINDOW_S = 30 * 86400
 SCORE_DAYS = 60            # days walked by the watering ratio (28-day baseline + 7-day window + margin)
 STALE_S = 48 * 3600        # weather older than this is a problem (AZMET_WEATHER_STALE); one failed call is not
 SLOW_READ_S = 20           # a recorder read slower than this leaves the minute's weather call to a later minute
+
+
+def elapsed(now, last, every):
+    """True once `every` seconds have passed since `last`, or when `last` is ahead of now (the clock was put back)."""
+    return not 0 <= now - last < every
 
 
 class Runtime:
@@ -130,11 +139,11 @@ class Runtime:
                 if outcome is not None:
                     self.weather_last = outcome
             self.inputs['azmet'] = self.weather_fresh(now)
-        if now - self.last['learn'] >= LEARN_S:
+        if elapsed(now, self.last['learn'], LEARN_S):
             self.learn(now, self.now_view)
         elif self.weather is not None and self.weather.changed:
             self.score_weather(now)
-        if now - self.last['prune'] >= PRUNE_S:
+        if elapsed(now, self.last['prune'], PRUNE_S):
             self.last['prune'] = now
             # Only the App's own 120-day series are pruned. The store's legacy tables (samples, hourly, events, copied
             # from Energy AI and never used here) are no longer touched (0.2.2, A3).

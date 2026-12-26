@@ -25,7 +25,7 @@ import math
 from pathlib import Path
 import re
 import sys
-from typing import Any, Final
+from typing import Any, Callable, Final
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -44,6 +44,16 @@ ALIAS_FORM_RE: Final = re.compile(r"\A[a-z0-9]+(?:_[a-z0-9]+)*\Z")
 ALIAS_WORD_RE: Final = re.compile(r"\A[a-z]{3,40}\Z")
 TS_RE: Final = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})\Z")
 MODES: Final = ("dry_run", "export")
+# Policy 1.18.0 (MB-INFO-24): a list attribute the policy names may be shown as one line of code names, never as a list.
+LIST_ITEM_RE: Final = re.compile(r"\A[a-z][a-z0-9_]{0,39}\Z")
+MAX_LIST_ITEMS: Final = 24
+MAX_LIST_ATTRIBUTES: Final = 8
+LIST_EMPTY: Final = "none"
+LIST_NOT_SHOWN: Final = "not_shown"
+# Policy 1.19.0 (MB-HOME-49): one status word another maker writes (Ring's comm_status). Letters, spaces, "_" and "-" only,
+# so no number, address or link fits, cut at the same 20 characters as the owner's own alert.
+MAX_WORD_CHARS: Final = 20
+WORD_RE: Final = re.compile(r"\A[A-Za-z][A-Za-z _-]{0,19}\Z")
 # Reserved for the future #56 health bridge (owner decision 2026-10-02): never exported, whatever the content.
 HEALTH_BRIDGE_PREFIXES: Final = ("sensor.hb_health_", "binary_sensor.hb_health_")
 
@@ -66,6 +76,17 @@ def load_policy(policy: dict[str, Any] | None = None) -> dict[str, Any]:
     _require(type(p.get("attribute_allowlist")) is dict and all(
         ENTITY_ID_RE.fullmatch(k) and type(v) is list and all(type(a) is str for a in v)
         for k, v in p["attribute_allowlist"].items()), "POLICY_ATTRIBUTE_ALLOWLIST_INVALID")
+    code_lists = p.get("code_list_attributes", {})
+    _require(type(code_lists) is dict and sum(len(v) if type(v) is list else MAX_LIST_ATTRIBUTES + 1
+                                              for v in code_lists.values()) <= MAX_LIST_ATTRIBUTES and all(
+        type(v) is list and v and all(type(a) is str for a in v)
+        and set(v) <= set(p["attribute_allowlist"].get(k, []))
+        for k, v in code_lists.items()), "POLICY_ATTRIBUTE_ALLOWLIST_INVALID")
+    words = p.get("short_word_attributes", {})
+    _require(type(words) is dict and len(words) <= MAX_LIST_ATTRIBUTES and all(
+        type(v) is list and v and all(type(a) is str for a in v)
+        and set(v) <= set(p["attribute_allowlist"].get(k, [])) and not set(v) & set(code_lists.get(k, []))
+        for k, v in words.items()), "POLICY_ATTRIBUTE_ALLOWLIST_INVALID")
     b = p.get("bounds")
     _require(type(b) is dict and all(type(b.get(k)) is int and b[k] > 0 for k in
              ("max_entities", "max_snapshot_bytes", "max_state_chars", "max_attribute_chars",
@@ -127,6 +148,21 @@ class _Aliaser:
         return any(w.search(entity_id) for w in self.words)
 
 
+def text_screen(policy: dict[str, Any]) -> Callable[[str], str | None]:
+    """The builder's text rule for words outside the entity list (Inspector 0.2.38: panel labels, scanner names).
+
+    Owner names become their neutral labels. None (the caller blanks and counts it) when a name is still there in any
+    spelling, also joined to other letters or underscores, or when the content detector finds anything."""
+    aliases = policy.get("owner_name_aliases", [])
+    aliaser = _Aliaser(aliases)
+    words = [w for a in aliases for w in a["text_words"]]
+
+    def screen(value: str) -> str | None:
+        out = aliaser.text(value)
+        return None if any(w in out.lower() for w in words) or scan_content(out) else out
+    return screen
+
+
 def _restricted_categories() -> dict[str, list[list[str]]]:
     cmap = json.loads(CLASS_MAP_PATH.read_text(encoding="utf-8"))
     return {name: [_tokens(t) for t in spec["name_tokens"]] for name, spec in cmap["restricted_categories"].items()}
@@ -155,6 +191,29 @@ def _scalar(value: Any, max_chars: int) -> tuple[bool, Any]:
     if type(value) is str:
         return True, value[:max_chars]
     return False, None
+
+
+def _code_list(value: Any, max_chars: int) -> Any:
+    """A list the policy names (code_list_attributes): its code names on one line, "none" when it is empty.
+
+    One item that is not a plain code name, too many items or too long a line hides the whole list behind
+    "not_shown", so the reader sees that something was held back and the entity's own state still arrives.
+    A value that is not a list (None before the first post) goes on to the scalar rule unchanged."""
+    if type(value) is not list:
+        return value
+    if len(value) > MAX_LIST_ITEMS or not all(type(x) is str and LIST_ITEM_RE.fullmatch(x) for x in value):
+        return LIST_NOT_SHOWN
+    line = ", ".join(value) or LIST_EMPTY
+    return line if len(line) <= max_chars else LIST_NOT_SHOWN
+
+
+def _short_word(value: Any) -> Any:
+    """One status word the policy names (short_word_attributes), cut at 20 characters like the owner's alert.
+    None (no word yet) stays None; anything that is not such a word reads "not_shown", and the entity still arrives."""
+    if value is None:
+        return None
+    word = value.strip()[:MAX_WORD_CHARS].strip() if type(value) is str else ""
+    return word if WORD_RE.fullmatch(word) else LIST_NOT_SHOWN
 
 
 def _exclude(counts: dict[str, int], reason: str) -> None:
@@ -234,6 +293,8 @@ def build(states: Any, registry: Any, *, now: str, mode: str = "dry_run",
     exempt = frozenset(p["token_exemptions"])
     registry_exempt = frozenset(p.get("registry_exempt_entities", []))
     extension = frozenset(p.get("extension_entities", []))   # their domains are never blocked (load_policy)
+    code_lists = p.get("code_list_attributes", {})
+    short_words = p.get("short_word_attributes", {})
     aliaser = _Aliaser(p.get("owner_name_aliases", []))
     original_ids = frozenset(row.get("entity_id") for row in states if type(row) is dict)
     by_original: dict[str, dict[str, Any]] = {}
@@ -285,7 +346,12 @@ def build(states: Any, registry: Any, *, now: str, mode: str = "dry_run",
                 continue
             if _name_category(name, categories) is not None:
                 continue  # an allowlisted attribute can never carry a restricted-category name
-            ok, value = _scalar(attributes[name], bounds["max_attribute_chars"])
+            raw = attributes[name]
+            if name in code_lists.get(entity_id, ()):
+                raw = _code_list(raw, bounds["max_attribute_chars"])
+            elif name in short_words.get(entity_id, ()):
+                raw = _short_word(raw)
+            ok, value = _scalar(raw, bounds["max_attribute_chars"])
             if not ok:
                 bad_attribute = True
                 break

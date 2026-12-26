@@ -156,6 +156,30 @@ class FamilyQuality:
         return [t for t in p if isinstance(t, dict) and isinstance(t.get('day'), str) and RE_DAY.fullmatch(t['day'])
                 and isinstance(t.get('apps'), dict)][-PENDING_DAYS:]
 
+    def put_right(self, fix):
+        """0.3.43: days finished on a wrong clock (archive.Fix) are kept aside, and today's counts go on where they were."""
+        if self.broken or not fix.back:
+            return
+        today = local_day(fix.now)
+        early = self.db.execute('SELECT app, samples, ok, installed, latest, running, behind_since, held, at '
+                                'FROM family_daily WHERE day=?', (today,)).fetchall()
+        early = [r for r in early if fix.wrong(r[8])]
+        fix.rows('family_daily', ('day', 'app'), 'at > ? OR at >= ? OR day > ?', (fix.now, fix.lo, today))
+        waiting = self.pending + ([self.today] if self.today else [])
+        late = [t for t in waiting if t['day'] > today]
+        if late:
+            with self.db:
+                fix.aside('family:days', late)
+        same = [t for t in waiting if t['day'] == today]
+        self.pending = [t for t in waiting if t['day'] < today][-PENDING_DAYS:]
+        self.today = same[0] if same else {'day': today, 'apps': {
+            r[0]: dict(zip(('samples', 'ok', 'installed', 'latest', 'running', 'behind_since', 'held'), r[1:8])) for r in early}}
+        for a in self.today['apps'].values():
+            fix.row(a, 'behind_since')
+            a['held'] = a.get('held') in (True, 1)
+        self.store.put(PENDING_KEY, self.pending)
+        self.store.put(TODAY_KEY, self.today)
+
     def _write_pending(self, now):
         """0.3.33 (F2): finish the waiting days, oldest first. A busy database keeps them (and every later day, so the
         order holds) for the next cycle; a malformed day is dropped at once, as before."""
@@ -183,6 +207,8 @@ class FamilyQuality:
             return
         day = local_day(now)
         changed = False
+        if self.today is not None and self._day_before(self.today['day']) == day:
+            return                            # 0.3.43: the clock is behind: this day is not over, and yesterday is saved
         if self.today is not None and self.today.get('day') != day:
             self.pending.append(self.today)
             self.today = None
