@@ -1,7 +1,7 @@
 # Setup and recovery
 
 Installed and running in SHADOW on the household Home Assistant (0.1.10 since
-2026-12-15; this source is 0.1.11, published and installed only on the owner's
+2026-12-15; this source is 0.1.12, published and installed only on the owner's
 yes). Source publication, app installation, restart and control commissioning
 are separate gates. Boot is manual; only SHADOW and BUILD/REPLAY are supported.
 
@@ -121,6 +121,18 @@ owners, not a recommendation. An optional private weather_reference adapter name
 outdoor-temperature entity. Hourly temperatures are kept with the other rollups, a temperature-aware
 daily load estimate is fitted on older days and scored on later ones, and monthly cooling degree-hours
 are shown. The forecast in use and its promotion rules are unchanged.
+
+0.1.12 (Master Backlog MB-HOME-14): the page opens with "Using power right now". It uses the states
+already read each minute, with no new request, setting or permission:
+- the whole house, its cost per hour at this hour's base energy price, solar and the age of the reading;
+- one line per running device: "the appliance reports it" (a refrigerator's own power reading) or
+  "Sense's guess". Sense devices are recognised by the attribution Home Assistant's Sense integration
+  sets. Its "Always On" and "Other" buckets are never lines, because they are what it could not name;
+- "Not explained" = whole house minus the counted lines. If the lines exceed the house by more than
+  100 W the page says the readings disagree instead of showing a number;
+- pool and spa switches that are on are listed without watts, because none are measured;
+- "What just changed": jumps of 150 W or more between readings at most three minutes apart, with the
+  switch or Sense device that moved the same way. Kept in memory for 12 hours, at most 30.
 
 0.1.11 (full review of 0.1.10, Master Backlog MB-FABRIC-146):
 - after the true-up statement closes (the 2nd of the true-up month), the credit headroom and credit

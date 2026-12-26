@@ -10,6 +10,7 @@ import signal
 import time
 
 from . import __version__
+from . import power_now
 from .contracts import mark_idle, sample, validate_bindings, timestamp
 from .store import Store, encode
 from .forecast import hourly, evaluate, seasonal_many, predict
@@ -84,6 +85,7 @@ class Runtime:
         self.weather_rows=[]
         self.reviewed={}
         self.status={"state":"STARTING","physical_actions":False}
+        self.power_steps=power_now.Steps()
         self.paused=self.store.get("paused",False)
         self.held=False
         self.good_cycles=0
@@ -209,6 +211,12 @@ class Runtime:
             self.store.prune(now)
             self.last_prune=now
         diagnostics={"baseload":baseload(hours.get("load",[]))}
+        # 0.1.12: the live screen. A fault in it must never stop the cycle it only describes.
+        try:
+            diagnostics["power_now"]={**power_now.view(states,values,self.tariff,now),
+                                      "changes":self.power_steps.observe(states,values,now)}
+        except (ValueError,KeyError,TypeError,AttributeError):
+            diagnostics["power_now"]={"status":"SCREEN_FAULT","physical_actions":False}
         if now-self.last_review>=3600:
             self.reviewed=evaluate_private_inputs(self.data_dir, self.billing_policy, self.identity_register, self.retained_bill)
             self.last_review=now

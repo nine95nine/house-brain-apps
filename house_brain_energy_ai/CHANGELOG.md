@@ -2,6 +2,12 @@
 
 Plain-words notes for each version of this App, newest first. Home Assistant shows them on the Update screen.
 
+## 0.1.12 — 2026-12-26
+
+**What changed:** A new first section on the App's page, "Using power right now": the whole house in watts and cents per hour, each device that is running, and how each one is known (the appliance reports it, or it is Sense's guess). The part nobody can explain is always shown. Below it, "What just changed" lists jumps of 150 W or more and what moved with them.
+**Why it helps:** You can see at a glance what is on, what it costs and how much of it is really known, instead of guesses that look like facts.
+**Anything to watch:** Readings come about once a minute, so short or overlapping changes can be missed or not recognised. A large "Not explained" number is expected: only meters on the circuits can shrink it. "What just changed" starts empty after each restart. Advice only, no control of any device. Rollback: update back to 0.1.11.
+
 ## 0.1.11 — 2026-12-23
 
 **What changed:** Fixes from the full review of 0.1.10. After the yearly true-up bill closes, the credit lines say "true-up closed on <date>" instead of offering credit that is already settled. Every line built from your power bills says which bills it rests on ("bills through 2026-07"), and when those bills are more than two months old the bank and credit projections are withheld and say a newer bill packet is needed. The panel-cleaning dollar figure uses the low true-up payout price while you have spare credit, and says it is a hint, not a measurement. Solar going quiet just after sunrise or before sunset no longer shows as a fault. The App remembers its last short "DEGRADED" spells and names the last one on the status sensor. The memory safety hold now looks at memory in use now and lifts itself after 10 good minutes, instead of staying on until a restart. It writes its saved status once an hour or on a change instead of every minute.
