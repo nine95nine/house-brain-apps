@@ -27,6 +27,14 @@ own model back. A version its own review withdrew (1.1-R5, which told the time i
 from the repository are kept only while that one request runs, so going back from a repository version is a request
 of the same kind (v2) naming the older version, for example 1.1-R4.
 
+## Dell AI instructions: withdrawn versions and reviews (from 0.3.76)
+
+The list in the repository (`dell_instructions_catalogue.v2.json`) can now also say that a version is withdrawn, which
+models passed its test, and which review record covers it. The Deployer reads this from `main` as it is at that moment,
+so a withdrawn version is refused even when a request names an older commit. The list can only narrow what the App
+allows. A version without a full review of exactly that text is refused before you are asked; the approval names the
+review. The versions built into the App (1.1-R2 to 1.1-R4) and 1.1-R6 keep the reviews they have.
+
 ## Dell AI instructions from the repository (source v0.3.72)
 
 Newer instruction versions for the Dell's AI no longer need a Deployer release. They are kept in the House Brain
@@ -318,8 +326,11 @@ old the journal was and whether Home Assistant had restarted.
 
 When nothing is waiting, the Deployer page lists recent installs with **Undo this install**.
 
-1. Tap it. Only your login and the current page work. The Deployer prepares the undo within about 5 minutes.
-2. It then asks **Approve restart?** as usual. Reject, or no answer, leaves the install as it is.
+1. Tap it. From 0.3.76 this only opens a question: the install's name, when it was installed and what happens to each
+   file. Nothing has happened yet. **Keep it, change nothing** closes the question.
+2. Tap **Undo it**. Only your login and the current page work; the question can be answered for 10 minutes. The Deployer
+   prepares the undo within about 5 minutes.
+3. It then asks **Undo: approve restart?** and names the install. Reject, or no answer, leaves the install as it is.
 
 What Undo does and does not do:
 - It puts back exactly the files that install replaced or retired, from the `.bak` copies.
@@ -500,6 +511,20 @@ the key and will hold with `DIRECTORY_REPLACED:inode` again. 0.3.71 and 0.3.72 s
 next start asks you once on your phone to recover it. That ask has **no approval on the page** (from 0.3.49 the page is
 up and says "Starting" while it waits): press and hold the notification, or drag it down, and tap **Approve**. The Deployer reads the original request, puts the old
 files back and stops. Press **Start** once more and it runs normally. Ask the chat that filed the install to file it again.
+
+## Already done, not asked again — from 0.3.76
+
+A power cut can take the Deployer's newest notes while the work itself is done. Before it asks you about a request it
+does not know, the Deployer looks for its own earlier result on that request's GitHub issue. If it finds one, it asks
+nothing and tells you once: "already done, not asked again". Only results posted by the Deployer itself count, never
+what a person or another program writes. If GitHub cannot be read, you are asked as before. If the change is missing in
+the house after all, ask an AI chat to file it again under a new request id.
+
+## How full the Deployer's own history is — from 0.3.76
+
+The Deployer keeps a line for everything it does and never deletes one. At 20,000 lines or 8 MB it would stop
+installing. Every result on GitHub now shows how full it is ("History size"), and so does
+`sensor.house_brain_deployer_status` (`history_size`). At 80 percent, and at each 5 after that, you get one message.
 
 ## Install history size — from 0.3.16
 

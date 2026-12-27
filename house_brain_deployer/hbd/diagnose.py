@@ -226,6 +226,24 @@ def id_reused(request_id: str) -> Reason:
                   "Ask the AI to file the change under a new request id.", request_id)
 
 
+def already_reported(request_id: str, outcome: str, at: str) -> Reason:
+    """0.3.76 (MB-FABRIC-121): the Deployer's own earlier result for this id is on GitHub, but not in its history."""
+    return Reason("ALREADY_REPORTED", HOLD,
+                  f"{request_id} was already handled: the Deployer posted its result ({outcome}, {at[:10]}) on GitHub, "
+                  "and only its own notes were lost (a power cut can do that). You are not asked again.",
+                  "If that change is missing in the house, ask an AI to file it again under a new request id.",
+                  request_id)
+
+
+def history_size(usage: dict) -> Reason:
+    """0.3.76 (MB-FABRIC-81): the history nears a cap that would stop installs. Nothing is stopped yet."""
+    return Reason("HISTORY_NEARLY_FULL", INFO,
+                  f"The Deployer's history is {usage['percent']}% full ({usage['audit_lines']:,} of "
+                  f"{usage['max_lines']:,} lines, {usage['bytes'] / 1048576:.1f} of {usage['max_bytes'] / 1048576:.0f} "
+                  "MB). At 100% it stops installing. Nothing is stopped now and nothing is deleted.",
+                  "Tell an AI chat about this line; it is backlog item MB-FABRIC-81.")
+
+
 def reask_refused(code: str, request_id: str, reask_of: str, detail: str = "") -> Reason:
     """0.3.8 (owner pop-up 2026-10-08): why a re-ask request was refused. Final for that re-ask id."""
     new_request = "Nothing. If the change is still wanted, the AI files it as a new request (new id)."

@@ -164,6 +164,29 @@ class Journal:
             self._audit_cache = (after, out)
         return copy.deepcopy([r for r in out if request_id is None or r.get("request_id") == request_id])
 
+    def usage(self) -> dict:
+        """0.3.76 (MB-FABRIC-81): how full the history is against the two caps that stop the Deployer: audit lines, and
+        bytes of all history files together. Reads only; nothing here ever deletes or rewrites history."""
+        from .history import FILES, MAX_BYTES, MAX_EVENTS
+        self._check_files()
+        lines = total = 0
+        for name in FILES:
+            if self._files is not None:
+                raw = self._files.read(name) or b""
+                total += len(raw)
+                lines += raw.count(b"\n") if name == "audit.jsonl" else 0
+                continue
+            try:
+                with open(os.path.join(self.dir, name), "rb") as fh:
+                    while chunk := fh.read(65_536):
+                        total += len(chunk)
+                        lines += chunk.count(b"\n") if name == "audit.jsonl" else 0
+            except FileNotFoundError:
+                continue
+        percent = max(lines * 100 // MAX_EVENTS, total * 100 // MAX_BYTES)
+        return {"audit_lines": lines, "max_lines": MAX_EVENTS, "bytes": total, "max_bytes": MAX_BYTES,
+                "percent": percent}
+
     # -- transaction -----------------------------------------------------------
     def load_txn(self) -> dict | None:
         return self._read_state('txn.json', None)

@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.3.76 — 2026-12-26: asks once more before an Undo
+
+**What changed.** "Undo this install" now opens a question first. It names the install, says when it was installed and
+what happens to each file. Nothing starts until you tap "Undo it". The restart question that follows starts with "Undo"
+and names the install too. After a power cut, the Deployer first looks for its own result on GitHub, so it does not ask
+you again for something it already did. Every result now says how full the Deployer's own history is, and you get one
+message when it reaches 80 percent.
+
+**Why it helps you.** One wrong tap can no longer take an update off the house. You are asked less after a power cut.
+The history can no longer fill up and stop an install without a warning.
+
+**Anything to watch.** An Undo is now two taps on the page, then the restart question on your phone as before. If you
+ever see "already done, not asked again" but the change is missing in the house, tell an AI chat to file it again.
+New instructions for the Dell's AI are now refused, before you are asked, when they have no full review.
+
+<details><summary>Technical details</summary>
+
+- MB-FABRIC-227: `POST /undo` `choice=undo` only returns the question; `choice=confirm` needs the question's own
+  single-use code (one install, 10 minutes, dropped when that install is no longer offered); `choice=keep` closes it.
+- MB-FABRIC-121 (`hbd/reported.py`): for an id the ledger does not know, up to 5 pages of the tracking issue's comments
+  are read. Only unedited comments of this Deployer's own GitHub App count (bot name and App number), only their fixed
+  first lines. Found: ledger `REFUSED` (never the earlier outcome), audit `ALREADY_REPORTED`, one push. Any doubt or
+  failed read: asked as before. Not in practice mode.
+- MB-FABRIC-81: `Journal.usage()`; "History size" on each result, `history_size` on `sensor.house_brain_deployer_status`,
+  a push at 80, 85, 90 and 95 percent of 20,000 lines or 8 MiB. The caps are unchanged; nothing is ever deleted.
+- MB-FABRIC-120 and 122: `dell_instructions_catalogue.v2.json` may mark a version `withdrawn`, name its
+  `eligible_models` and its `review`. These are read from `main` as it is now, not at the request's commit, and can only
+  narrow the App's own lists. The review record must name the version, hold the text's SHA-256 and have all twelve
+  sections; 1.1-R6 keeps its older record for exactly its bytes. The v1 list is still read where v2 does not exist.
+- No new ledger outcome or field, so 0.3.75 reads everything this version writes. No new option, port or permission.
+  Record `docs/validation/DEPLOYER_0_3_76_DESIGN_REVIEW_2026-12-26.md`. Built on 0.3.75.
+
+</details>
+
 ## 0.3.75 — 2026-12-24: updates for the MacBook server with one Approve tap
 
 **What changed.** The Deployer can now ask you about an update for three services on your Sessions MacBook: research,

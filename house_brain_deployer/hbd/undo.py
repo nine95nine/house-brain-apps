@@ -9,7 +9,8 @@ Rules (all enforced here or by the engine's state checks):
 * only the newest install of each file is offered, and only while every file is still exactly as
   that install left it (no out-of-order or stale undo);
 * the owner's authenticated single-use tap on the page is the deploy approval; the restart still
-  needs its own approval;
+  needs its own approval. 0.3.76 (MB-FABRIC-227): that tap is the second one. The first tap on "Undo this
+  install" only opens a question naming the install and what happens to each file;
 * nothing an AI files can start an undo; undo never counts against the daily limit;
 * the undone version is kept as ``<file>.undone_<tag>.bak``; a retired file is re-created from its
   ``.bak``; a created file is retired (renamed), never deleted.
@@ -101,6 +102,21 @@ def _claims(rec: dict) -> set[str]:
     return {f["target"] for f in rec.get("files", [])} | {r["path"] for r in rec.get("retire", [])}
 
 
+def actions(rec: dict) -> list[str]:
+    """0.3.76 (MB-FABRIC-227): what an Undo of this install does to each file, in plain words, for the question."""
+    out = []
+    for f in rec.get("files", []):
+        name = str(f["target"]).rsplit("/", 1)[-1]
+        if f.get("mode") == "replace":
+            kept = str(f.get("backup_as") or "").rsplit("/", 1)[-1]
+            out.append(f"{name}: goes back to the version from before this install" + (f" (kept as {kept})" if kept else ""))
+        else:
+            out.append(f"{name}: is taken away, because this install added it (a copy is kept)")
+    for r in rec.get("retire", []):
+        out.append(f"{str(r['path']).rsplit('/', 1)[-1]}: comes back, because this install took it away")
+    return out
+
+
 def offers(journal, packages) -> list[dict]:
     """Newest-first installs the owner may undo right now (at most MAX_OFFERS)."""
     out: list[dict] = []
@@ -121,5 +137,6 @@ def offers(journal, packages) -> list[dict]:
         ok = ok and all(live[f["backup_as"]] == f["pre"] for f in rec["files"] if f.get("backup_as"))
         ok = ok and all(live[r["path"]] is None and live[r["rename_to"]] == r["sha"] for r in rec["retire"])
         if ok:
-            out.append({"request_id": rec["request_id"], "title": rec.get("title", ""), "at": rec.get("at", 0)})
+            out.append({"request_id": rec["request_id"], "title": rec.get("title", ""), "at": rec.get("at", 0),
+                        "actions": actions(rec)})
     return out

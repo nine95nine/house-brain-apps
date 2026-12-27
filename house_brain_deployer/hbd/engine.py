@@ -630,6 +630,8 @@ class Engine:
             after = {"RESTART": "the new files were taken out again and the previous ones put back",
                      "ROLLBACK": "see the result below for what was done",
                      "LOOKUP": "nothing was read or changed"}.get(stage, "nothing was changed")
+            if stage == "RESTART" and self._is_undo(rid):
+                after = "the install you had before this Undo stays in place"
             self.notes.append(f"No answer to the {stage.lower()} approval before it expired. That counts as "
                               f"Reject: {after}.")
         return decision.outcome
@@ -742,13 +744,29 @@ class Engine:
 
         txn["phase"] = "AWAITING_RESTART"
         self.j.save_txn(txn)
-        outcome = self._ask(m, "RESTART", "House Brain Deployer: approve restart?",
-                            f"{m.request_id}: files installed, config check clean.\n"
-                            "Approve restarts Home Assistant now. Reject/no answer restores the old files.",
+        outcome = self._ask(m, "RESTART", self._restart_title(m.request_id), self._restart_text(m),
                             t.restart_approval_timeout)
         if outcome != approval.APPROVE:
             return self._restart_refused(txn, outcome, [])
         return self._restart_after_approval(txn, m)
+
+    # 0.3.76 (MB-FABRIC-227): an Undo's restart question starts with "Undo" and names the install, so it can never be
+    # taken for the restart of a new install.
+    @staticmethod
+    def _is_undo(request_id: str) -> bool:
+        return str(request_id).endswith(undo.SUFFIX)
+
+    @classmethod
+    def _restart_title(cls, request_id: str) -> str:
+        return "Undo: approve restart?" if cls._is_undo(request_id) else "House Brain Deployer: approve restart?"
+
+    @classmethod
+    def _restart_text(cls, m: Manifest, extra: str = "") -> str:
+        if cls._is_undo(m.request_id):
+            return (f"{m.title}\n{m.request_id}: the earlier files are back in place, config check clean.{extra}\n"
+                    "Approve restarts Home Assistant now. Reject/no answer keeps the install you have now.")
+        return (f"{m.request_id}: files installed, config check clean.{extra}\n"
+                "Approve restarts Home Assistant now. Reject/no answer restores the old files.")
 
     def _finish_tidy(self, txn: dict, m: Manifest) -> Result:
         """0.3.24: a package tidy renames inert .bak files only, so it ends after the config check, with no
@@ -873,7 +891,8 @@ class Engine:
         reasons = reasons + ["Home Assistant restarted during the deployment; old files restored on disk"]
         txn["phase"] = "AWAITING_ROLLBACK_RESTART"
         self.j.save_txn(txn)
-        outcome = self._ask(txn["request_id"], "ROLLBACK", "House Brain Deployer: restart to finish rollback?",
+        who = "Undo: " if self._is_undo(txn["request_id"]) else "House Brain Deployer: "
+        outcome = self._ask(txn["request_id"], "ROLLBACK", who + "restart to finish rollback?",
                             f"{txn['request_id']}: Home Assistant restarted while new files were installed. "
                             "Old files are restored. Approve restarts Home Assistant on the old files.",
                             self.s.timing.restart_approval_timeout)
@@ -980,10 +999,8 @@ class Engine:
         reasons = ["recovered after crash: Home Assistant was not restarted", note]
         if m is None or m.digest != txn["digest"]:
             return self._rollback_files(txn, reasons + ["manifest unavailable"])
-        outcome = self._ask(m, "RESTART", "House Brain Deployer: approve restart?",
-                            f"{rid}: files installed, config check clean. The Deployer stopped before it could "
-                            "restart Home Assistant.\n"
-                            "Approve restarts Home Assistant now. Reject/no answer restores the old files.",
+        outcome = self._ask(m, "RESTART", self._restart_title(rid), self._restart_text(m, " The Deployer stopped "
+                            "before it could restart Home Assistant."),
                             self.s.timing.restart_approval_timeout)
         if outcome != approval.APPROVE:
             return self._restart_refused(txn, outcome, reasons)

@@ -44,6 +44,23 @@ CATALOGUE_SCHEMA = "house_brain_dell_instructions_catalogue.v1"
 RE_CATALOGUE_FILE = re.compile(r"^production/candidates/companion-offline/house_brain_offline_instructions_v1_1_R([0-9]{1,3})\.jinja$")
 RE_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 MAX_CATALOGUE_ENTRIES = 12
+# 0.3.76 (MB-FABRIC-120, MB-FABRIC-122; DEPLOYER_0_3_76_DESIGN_REVIEW_2026-12-26.md): the v2 list also says which
+# versions are withdrawn, which models each one's graded test passed, and which review record covers it. What it says
+# about that is always read from main as it is NOW, never at the request's commit (an older commit would hide a
+# withdrawal). It can only narrow: ha.DELL_WITHDRAWN and ha.DELL_SELECTABLE_MODELS still apply first (parse()).
+CATALOGUE_V2_PATH = "production/candidates/companion-offline/dell_instructions_catalogue.v2.json"
+CATALOGUE_V2_SCHEMA = "house_brain_dell_instructions_catalogue.v2"
+CATALOGUE_V2_OPTIONAL = frozenset({"withdrawn", "eligible_models", "review"})
+RE_REVIEW_FILE = re.compile(r"^docs/validation/[A-Z0-9_]{1,100}_DESIGN_REVIEW_[0-9]{4}-[0-9]{2}-[0-9]{2}\.md$")
+RE_REVIEW_HEADER = re.compile(r"^\*\*Reviewed Dell instructions:\*\*(.*)$", re.MULTILINE)
+MAX_REVIEW_BYTES = 512 * 1024
+REVIEW_SECTIONS = 12
+# 1.1-R6 was reviewed and approved by the owner on 2026-12-22, before the rule that a record needs every section of the
+# full prompt. This one version, with exactly these bytes, keeps its record. Nothing may be added here.
+REVIEWED_BEFORE_RULE = {
+    "1.1-R6": ("docs/validation/DELL_INSTRUCTIONS_1_1_R6_DESIGN_REVIEW_2026-12-22.md",
+               "25b1bd6dcc7179005f2d8216aa9a9a0ff80c6694a0f13ec934fcea6d584582ee"),
+}
 UPDATE_DONE = "DELL_AI_UPDATE_DONE"
 UPDATE_FAILED = "DELL_AI_UPDATE_FAILED"
 ALREADY_CURRENT = "DELL_AI_ALREADY_CURRENT"
@@ -128,14 +145,15 @@ def parse(raw_bytes: bytes) -> UpdateRequest:
                          data["instructions"])
 
 
-def load_catalogue(gh, commit: str) -> dict:
-    """0.3.72: read the catalogue and every text it lists at ``commit`` (which must be on main), check each, and
-    register them for this run. Returns {label: (path, sha256, lines)}. Any mismatch refuses; nothing is registered."""
-    if not RE_COMMIT.fullmatch(commit or ""):
-        raise SetupError("CATALOGUE_COMMIT")
-    if not gh.is_ancestor(commit, "main"):
-        raise SetupError("CATALOGUE_NOT_ON_MAIN", "the catalogue commit is not on main")
-    raw = gh.read_file(CATALOGUE_PATH, commit)
+def _read_catalogue(gh, commit: str) -> list[dict]:
+    """The checked entries of the list at ``commit``: the v2 file, or the v1 file where v2 does not exist (yet)."""
+    v2 = True
+    try:
+        raw = gh.read_file(CATALOGUE_V2_PATH, commit)
+    except net.NetError as err:
+        if err.status != 404:
+            raise
+        v2, raw = False, gh.read_file(CATALOGUE_PATH, commit)
     if not isinstance(raw, bytes) or len(raw) > 16384:
         raise SetupError("CATALOGUE_SIZE")
     try:
@@ -143,20 +161,95 @@ def load_catalogue(gh, commit: str) -> dict:
     except (UnicodeDecodeError, ValueError) as err:
         raise SetupError("CATALOGUE_JSON") from err
     entries = data.get("entries") if isinstance(data, dict) else None
-    if (not isinstance(data, dict) or set(data) != {"schema", "entries"} or data["schema"] != CATALOGUE_SCHEMA
+    if (not isinstance(data, dict) or set(data) != {"schema", "entries"}
+            or data["schema"] != (CATALOGUE_V2_SCHEMA if v2 else CATALOGUE_SCHEMA)
             or not isinstance(entries, list) or not 1 <= len(entries) <= MAX_CATALOGUE_ENTRIES):
         raise SetupError("CATALOGUE_SHAPE")
-    texts: dict[str, str] = {}
-    shown: dict[str, tuple] = {}
+    seen: set[str] = set()
     for e in entries:
-        if not isinstance(e, dict) or set(e) != {"label", "path", "sha256"}:
+        keys = set(e) if isinstance(e, dict) else set()
+        if not {"label", "path", "sha256"} <= keys or keys - {"label", "path", "sha256"} - (CATALOGUE_V2_OPTIONAL if v2 else set()):
             raise SetupError("CATALOGUE_ENTRY")
         label, path, sha = e["label"], e["path"], e["sha256"]
         m = RE_CATALOGUE_FILE.fullmatch(path) if isinstance(path, str) else None
         if (not isinstance(label, str) or not RE_DELL_LABEL.fullmatch(label) or m is None
                 or label != f"1.1-R{m.group(1)}" or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha)
-                or label in texts):
+                or label in seen):
             raise SetupError("CATALOGUE_ENTRY", str(label)[:20])
+        seen.add(label)
+        why, models, review = e.get("withdrawn"), e.get("eligible_models"), e.get("review")
+        if ("withdrawn" in e and (not isinstance(why, str) or not 0 < len(why.strip()) <= 300)
+                or "eligible_models" in e and (not isinstance(models, list) or not all(isinstance(x, str) for x in models))
+                or "review" in e and (not isinstance(review, str) or not RE_REVIEW_FILE.fullmatch(review))):
+            raise SetupError("CATALOGUE_ENTRY", label)
+    return entries
+
+
+def check_policy(gh, req: UpdateRequest, sha: str) -> str:
+    """0.3.76: everything the list on main says NOW about the version and model asked for. Refuses with SetupError;
+    returns the approval line that names the review ("" for a version pinned in this App, which has its own)."""
+    head = gh.branch_head("main")
+    entry = next((e for e in _read_catalogue(gh, head) if e["label"] == req.instructions), None)
+    if entry is not None:
+        if entry.get("withdrawn"):
+            raise SetupError("VERSION_WITHDRAWN", f"{req.instructions}: {net.redact(entry['withdrawn'])[:120]}")
+        if entry["sha256"] != sha:
+            raise SetupError("TEXT_CHANGED_ON_MAIN", f"{req.instructions} on main is not the text of that commit")
+        if "eligible_models" in entry and req.model not in entry["eligible_models"]:
+            raise SetupError("MODEL_NOT_ELIGIBLE", f"{req.model} did not pass the graded test for {req.instructions}")
+    if req.instructions in DELL_INSTRUCTIONS:
+        return ""
+    if entry is None:
+        raise SetupError("NOT_ON_MAIN_NOW", f"{req.instructions} is no longer in the list on main")
+    return check_review(gh, head, req.instructions, sha, entry.get("review"))
+
+
+def check_review(gh, head: str, label: str, sha: str, path: str | None) -> str:
+    """0.3.76 (MB-FABRIC-122): the owner's improvement prompt was run on exactly this text. The record on main names
+    the version (title or header line), holds the text's SHA-256 and has every section of the full prompt."""
+    fix = f"run the full improvement prompt on {label} and name its record in the list"
+    older = REVIEWED_BEFORE_RULE.get(label)
+    before_rule = older is not None and older[1] == sha and path in (None, older[0])
+    if before_rule:
+        path = older[0]
+    if not path:
+        raise SetupError("NO_REVIEW", f"{label} has no review record: {fix}")
+    try:
+        raw = gh.read_file(path, head)
+    except net.NetError as err:
+        if err.status != 404:
+            raise
+        raise SetupError("NO_REVIEW", f"the review record of {label} is not on main: {fix}") from err
+    if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_REVIEW_BYTES:
+        raise SetupError("REVIEW_SIZE", label)
+    text = raw.decode("utf-8", errors="replace")
+    title = next((line for line in text.splitlines() if line.startswith("# ")), "")
+    named = " ".join([title] + RE_REVIEW_HEADER.findall(text))
+    if not re.search(rf"(?<![0-9A-Za-z.\-]){re.escape(label)}(?![0-9A-Za-z\-]|\.[0-9])", named):
+        raise SetupError("REVIEW_NOT_FOR_IT", f"the record does not name {label}: {fix}")
+    if sha not in text:
+        raise SetupError("REVIEW_OTHER_TEXT", f"the record does not hold the fingerprint of this text: {fix}")
+    name = path.rsplit("/", 1)[-1]
+    if before_rule:
+        return f"- reviewed: {name} (before the full-review rule)"
+    missing = [n for n in range(REVIEW_SECTIONS) if not re.search(rf"^##+\s+{n}\.\s+\S", text, re.MULTILINE)]
+    if missing:
+        raise SetupError("REVIEW_NOT_FULL", f"section(s) {', '.join(map(str, missing))} missing: {fix}")
+    return f"- reviewed: {name}"
+
+
+def load_catalogue(gh, commit: str) -> dict:
+    """0.3.72: read the catalogue and every text it lists at ``commit`` (which must be on main), check each, and
+    register them for this run. Returns {label: (path, sha256, lines)}. Any mismatch refuses; nothing is registered."""
+    if not RE_COMMIT.fullmatch(commit or ""):
+        raise SetupError("CATALOGUE_COMMIT")
+    if not gh.is_ancestor(commit, "main"):
+        raise SetupError("CATALOGUE_NOT_ON_MAIN", "the catalogue commit is not on main")
+    entries = _read_catalogue(gh, commit)
+    texts: dict[str, str] = {}
+    shown: dict[str, tuple] = {}
+    for e in entries:
+        label, path, sha = e["label"], e["path"], e["sha256"]
         body = gh.read_file(path, commit)
         if not isinstance(body, bytes) or not 0 < len(body) <= DELL_MAX_TEXT:
             raise SetupError("CATALOGUE_TEXT_SIZE", label)
@@ -304,7 +397,7 @@ def _run(engine, req: UpdateRequest, dry_run: bool):
 
     engine.j.audit(req.request_id, "RECEIVED", digest=req.digest, requested_by=req.requested_by,
                    kind="dell_ai_update")
-    source = "pinned in this App"
+    source, review_line = "pinned in this App", ""
     try:
         if req.catalogue_commit:
             shown = load_catalogue(engine.gh, req.catalogue_commit)
@@ -315,6 +408,7 @@ def _run(engine, req: UpdateRequest, dry_run: bool):
                 source = f"{path.rsplit('/', 1)[-1]}, {lines} lines, from main at {req.catalogue_commit[:10]}"
             else:
                 sha = DELL_INSTRUCTIONS[req.instructions][1]
+            review_line = check_policy(engine.gh, req, sha)
         else:
             sha = DELL_INSTRUCTIONS[req.instructions][1]
         dell_reconfigure_body(req.instructions, req.model)
@@ -324,6 +418,7 @@ def _run(engine, req: UpdateRequest, dry_run: bool):
     model_line = f"- model {req.model} (passed the Dell's graded test)"   # 0.3.73 F1: only an eligible model
     message = (f"{req.request_id} from {req.requested_by}\nChange the instructions of the Dell's AI "
                f"(\"{DELL_AGENT_NAME}\") to version {req.instructions} (SHA-256 {sha[:12]}; {source}).\n"
+               + (f"{review_line}\n" if review_line else "") +
                f"{model_line}, still NO device control\n- nothing is downloaded\n- ask it one test question; "
                "if it does not answer, the old instructions are put back\nNo files, no restart.")
     outcome = engine._ask(req.request_id, "DEPLOY", "House Brain Deployer: update the Dell's AI instructions?",

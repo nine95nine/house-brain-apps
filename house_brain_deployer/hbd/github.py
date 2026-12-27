@@ -105,6 +105,22 @@ class GitHub:
         status = (data or {}).get("status")
         return status in ("ahead", "identical")
 
+    def issue_comments(self, issue: int, *, since: str, page: int, per_page: int = 100) -> list[dict]:
+        """0.3.76: one page of an issue's comments changed since ``since``, oldest first."""
+        data = self._get(f"issues/{int(issue)}/comments", since=since, per_page=str(int(per_page)), page=str(int(page)))
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+    def app_identity(self) -> tuple[str, int] | None:
+        """0.3.76: (slug, App id) of the GitHub App this Deployer signs in as; None without one."""
+        provider = getattr(self.auth, "provider", None)
+        if provider is None:
+            return None
+        app = provider.status()
+        slug, app_id = app.get("slug"), app.get("app_id")
+        if not app.get("connected") or not slug or isinstance(app_id, bool) or not isinstance(app_id, int):
+            return None
+        return str(slug), app_id
+
     def comment(self, issue: int, body: str) -> None:
         self.calls += 1
         try:

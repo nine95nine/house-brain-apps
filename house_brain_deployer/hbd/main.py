@@ -40,6 +40,7 @@ from . import (
     mac_install,
     net,
     release_status,
+    reported,
     selfreport,
     undo,
     writer_enroll,
@@ -219,7 +220,21 @@ def _clear(value) -> str:
     return value
 
 
-def report_markdown(request_id: str, result: Result, dry_run: bool) -> str:
+HISTORY_WARN_PERCENT = 80            # 0.3.76 (MB-FABRIC-81): then a line on every result and one push per 5 percent
+
+
+def history_lines(usage: dict | None) -> list[str]:
+    """0.3.76 (MB-FABRIC-81): how full the Deployer's own history is, on every result."""
+    if not usage:
+        return ["- **History size:** not measured this time"]
+    lines = [f"- **History size:** {usage['percent']}% full ({usage['audit_lines']:,} of {usage['max_lines']:,} lines, "
+             f"{usage['bytes']:,} of {usage['max_bytes']:,} bytes)"]
+    if usage["percent"] >= HISTORY_WARN_PERCENT:
+        lines.append("- **Warning:** the history nears the size at which the Deployer stops installing (MB-FABRIC-81)")
+    return lines
+
+
+def report_markdown(request_id: str, result: Result, dry_run: bool, usage: dict | None = None) -> str:
     lines = [
         "### House Brain Deployer result",
         "",
@@ -235,6 +250,7 @@ def report_markdown(request_id: str, result: Result, dry_run: bool) -> str:
                      f"({check.get('live_files_read')} live files read, {check.get('live_files_unread')} not read, "
                      f"{check.get('entities_judged')} entities judged"
                      + ("; first check since the App started" if check.get("loaded_checker") else "") + ")")
+    lines += history_lines(usage)
     for reason in result.reasons[:10]:
         lines.append(f"- Reason: {net.redact(str(reason))[:400]}")
     if "lookup_output" in result.facts:
@@ -288,6 +304,7 @@ class Service:
         self.stop = False
         self.diag = diagnose.Tracker(LOG)
         self.last_result = ""
+        self._not_reported: set[str] = set()   # 0.3.76: ids whose result is certainly not on GitHub (this run)
         self.in_standby = False          # 0.3.7: another Deployer is active (see standby_reason)
         # 0.3.5 (P1): one id per App start and the host boot it runs in, for "why was it interrupted"
         self.run_id = uuid.uuid4().hex[:16]
@@ -451,9 +468,59 @@ class Service:
                         f"{request_id}\n" + "\n".join(str(r)[:300] for r in result.reasons[:3]))
         if issue:
             try:
-                self.gh.comment(issue, report_markdown(request_id, result, self.o.dry_run))
+                self.gh.comment(issue, report_markdown(request_id, result, self.o.dry_run, self._usage()))
             except net.NetError as err:
                 self.j.audit(request_id, "REPORT_FAILED", error=str(err)[:200])
+
+    def _usage(self) -> dict | None:
+        """0.3.76: the history's size; None when it cannot be measured (never a reason to change a result)."""
+        try:
+            return self.j.usage()
+        except Exception as err:  # noqa: BLE001 - information only
+            LOG.info("history size not measured: %s", type(err).__name__)
+            return None
+
+    def _check_history_size(self) -> dict | None:
+        """0.3.76 (MB-FABRIC-81): the size for the status; from 80 percent a reason, and one push per 5 percent."""
+        usage = self._usage()
+        if usage is None or usage["percent"] < HISTORY_WARN_PERCENT:
+            return usage
+        reason = diagnose.history_size(usage)
+        self.diag.add(reason)
+        key = f"{reason.code}:{min(usage['percent'], 100) // 5 * 5}"
+        try:
+            if not self.j.noted(key):
+                with self._writer_operation():
+                    self.j.note("", key)
+                approval.inform(self.ha, self.o.notify_service, "House Brain Deployer: history nearly full",
+                                reason.line())
+        except Exception as err:  # noqa: BLE001 - a full history must not break the poll that reports it
+            LOG.warning("history size notice not recorded: %s", type(err).__name__)
+        return usage
+
+    def _already_reported(self, request_id: str, raw: bytes, digest: str, key: str) -> bool:
+        """0.3.76 (MB-FABRIC-121): True when this id's result is on GitHub from this Deployer itself but not in its
+        history. Nothing is asked. The ledger gets REFUSED, never the earlier outcome: that word proves dashboard
+        ownership and allows a re-ask, and a comment must not grant either. Any doubt: False, the owner is asked."""
+        if self.o.dry_run or request_id in self._not_reported:
+            return False
+        try:
+            known, earlier = reported.find(self.gh, _issue_of(raw), request_id)
+        except Exception as err:  # noqa: BLE001 - a failed read asks as before
+            LOG.info("earlier result of %s not readable (%s): asking as usual", request_id, type(err).__name__)
+            return False
+        if earlier is None:
+            if known:
+                self._not_reported.add(request_id)
+            return False
+        reason = diagnose.already_reported(request_id, earlier.outcome, earlier.at)
+        with self._writer_operation():
+            self.j.record(key, digest, REFUSED)
+            self.j.audit(request_id, "ALREADY_REPORTED", earlier_outcome=earlier.outcome, reported_at=earlier.at)
+        self.last_result = f"{request_id}: already handled on {earlier.at[:10]}"
+        self.diag.add(reason)
+        approval.inform(self.ha, self.o.notify_service, "Deployer: already done, not asked again", reason.line())
+        return True
 
     @_writer_guarded
     def recover(self, head: str) -> None:
@@ -1379,8 +1446,11 @@ class Service:
 
     def _close_poll(self) -> None:
         self.beat(force=True)       # 0.3.49: the page snapshot reflects the poll that just ended
+        usage = self._check_history_size() if not self.writer_busy else None
         due = self.diag.end(time.time())
         h = self.health()
+        h["history_size"] = ({k: usage[k] for k in ("audit_lines", "max_lines", "bytes", "max_bytes", "percent")}
+                             if usage else None)      # 0.3.76 (MB-FABRIC-81)
         if self.writer_busy:
             # The other instance may own the shared status marker. A contended
             # poll must not overwrite it, offer Undo or send a second push.
@@ -1547,6 +1617,8 @@ class Service:
                     self._announce_hold(reason, _issue_of(raw))
                 continue
             self.diag.checked_requests += 1
+            if self._already_reported(request_id, raw, digest, key):
+                continue   # 0.3.76: nothing is asked; the next request can run in this poll
             if integration:
                 self._integration(request_id, raw, digest, key)
                 return  # at most one request per poll

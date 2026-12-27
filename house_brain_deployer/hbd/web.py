@@ -33,6 +33,7 @@ MAX_BODY = 2048
 MAX_QUEUED_SHOWN = 10                # 0.3.40: requests listed under "Coming up"
 LOOP_STALE_SECONDS = 900             # 0.3.49: the page says so when the loop has been silent this long
 HANDLER_TIMEOUT = 30                 # 0.3.49: seconds; a stalled connection no longer keeps a thread for ever
+UNDO_QUESTION_SECONDS = 600           # 0.3.76: how long the "Undo this install?" question can be answered
 RE_INGRESS_PATH = re.compile(r"/api/hassio_ingress/[A-Za-z0-9_\-]{1,200}")
 
 
@@ -66,6 +67,7 @@ class ApprovalBoard:
         self._undo_owner = ""
         self._undo_offers: list[dict] = []
         self._undo_req: str | None = None
+        self._undo_question: tuple[str, str, float] | None = None    # 0.3.76: (code, request id, deadline)
         # 0.3.24 (#985): which history is in use, and an owner-only "Go back" (sets the moved history aside)
         self._history_line = ""
         self._mac_words = ""         # 0.3.75: the four words of the MacBook signing key (public)
@@ -222,24 +224,61 @@ class ApprovalBoard:
                 self._undo_nonce = secrets.token_hex(12) if offers else ""
             self._undo_owner = owner_user_id
             self._undo_offers = list(offers)
+            if self._undo_question is not None and self._undo_question[1] not in ids:
+                self._undo_question = None      # 0.3.76: that install can no longer be undone
 
     def undo_state(self) -> tuple[str, list[dict]]:
         with self._lock:
             return self._undo_nonce, list(self._undo_offers)
 
-    def accept_undo(self, nonce: str, user_id: str, request_id: str) -> int:
-        """Owner tapped Undo: same rules as a decision (owner id, single-use code, offered id only)."""
+    def ask_undo(self, nonce: str, user_id: str, request_id: str) -> tuple[int, str, dict]:
+        """0.3.76 (MB-FABRIC-227): the first tap on "Undo this install". Same checks as a decision, but it starts
+        nothing: it returns a fresh code for the question about this one install. (status, code, offer)."""
         with self._lock:
             if not self._undo_nonce or not nonce or nonce != self._undo_nonce:
-                return 409
+                return 409, "", {}
             if not self._undo_owner or user_id != self._undo_owner:
-                return 403
+                return 403, "", {}
+            offer = next((o for o in self._undo_offers if o["request_id"] == request_id), None)
+            if offer is None:
+                return 409, "", {}
+            code = secrets.token_hex(12)
+            self._undo_question = (code, request_id, time.monotonic() + UNDO_QUESTION_SECONDS)
+            return 200, code, dict(offer)
+
+    def _question_status(self, code: str, user_id: str, request_id: str) -> int:
+        """Lock held. May this answer to the question count? Only the question's own code, its own install, in time."""
+        question = self._undo_question
+        if question is None or not code or code != question[0] or request_id != question[1]:
+            return 409
+        if not self._undo_owner or user_id != self._undo_owner:
+            return 403
+        if time.monotonic() > question[2]:
+            self._undo_question = None
+            return 409
+        return 200
+
+    def accept_undo(self, nonce: str, user_id: str, request_id: str) -> int:
+        """Owner answered the question with Undo: owner id, the question's single-use code, offered id only."""
+        with self._lock:
+            status = self._question_status(nonce, user_id, request_id)
+            if status != 200:
+                return status
             if request_id not in [o["request_id"] for o in self._undo_offers]:
                 return 409
+            self._undo_question = None
             self._undo_nonce = ""
             self._undo_offers = []
             self._undo_req = request_id
             return 200
+
+    def keep_install(self, nonce: str, user_id: str, request_id: str) -> int:
+        """Owner answered the question with Keep it: the question is closed, nothing else happens."""
+        with self._lock:
+            status = self._question_status(nonce, user_id, request_id)
+            if status == 200:
+                self._undo_question = None
+            return status
 
     def take_undo(self) -> str | None:
         with self._lock:
@@ -453,8 +492,9 @@ def render(pending: Pending | None, last: str, action: str, note: str = "",
                          '<button class="a" name="choice" value="again">Try again</button></form>')
         if undo_nonce and undo_items:
             target = action.rsplit("/", 1)[0] + "/undo"
-            body += ('<h2>Recent installs</h2><p class="m">Undo puts back the files that install replaced '
-                     '(your tap approves it; the restart still asks you). The undone version is kept as a .bak.</p>')
+            body += ('<h2>Recent installs</h2><p class="m">Undo puts back the files that install replaced. '
+                     'The button asks you once more first; the restart still asks you too. The undone version is kept '
+                     'as a .bak.</p>')
             for item in undo_items:
                 when = time.strftime("%b %d %I:%M %p", time.localtime(float(item.get("at") or 0)))
                 body += (f'<form method="post" action="{html.escape(target)}">'
@@ -491,6 +531,28 @@ def render(pending: Pending | None, last: str, action: str, note: str = "",
         '<button class="r" name="choice" value="reject">Reject</button></form>'
     )
     return PAGE.format(body=body + coming + release)
+
+
+def render_undo_question(offer: dict, code: str, action: str, busy: bool = False) -> str:
+    """0.3.76 (MB-FABRIC-227): the second question. Names the install, when it was made and what happens to each file.
+    "Keep it" comes first, so a quick double tap on "Undo this install" cannot land on the button that starts it."""
+    rid = str(offer.get("request_id") or "")
+    when = time.strftime("%b %d %I:%M %p", time.localtime(float(offer.get("at") or 0)))
+    target = action.rsplit("/", 1)[0] + "/undo"
+    hidden = (f'<input type="hidden" name="nonce" value="{html.escape(code)}">'
+              f'<input type="hidden" name="request_id" value="{html.escape(rid)}">')
+    body = (BUSY_BANNER if busy else "") + (
+        f'<h1>Undo this install?</h1><p><b>{html.escape(offer.get("title") or rid)}</b><br>'
+        f'<span class="m">{html.escape(rid)} · installed {html.escape(when)}</span></p>'
+        '<p>Nothing has happened yet. If you undo it:</p><ul>'
+        + "".join(f"<li>{html.escape(line)}</li>" for line in offer.get("actions") or [])
+        + "</ul><p>Then your phone asks before Home Assistant restarts.</p>"
+        f'<form method="post" action="{html.escape(target)}">{hidden}'
+        '<button class="a" name="choice" value="keep">Keep it, change nothing</button></form>'
+        f'<form method="post" action="{html.escape(target)}">{hidden}'
+        '<button class="r" name="choice" value="confirm">Undo it</button></form>'
+        f'<p class="m">This question can be answered for {UNDO_QUESTION_SECONDS // 60} minutes.</p>')
+    return PAGE.format(body=body)
 
 
 def make_handler(board: ApprovalBoard, allowed_peer: str, connector=None):
@@ -612,9 +674,19 @@ def make_handler(board: ApprovalBoard, allowed_peer: str, connector=None):
             user = self.headers.get("X-Remote-User-Id", "")
             if route == "/undo":
                 rid = (form.get("request_id") or [""])[0]
-                status = board.accept_undo(nonce, user, rid) if choice == "undo" else 400
+                if choice == "undo":            # 0.3.76: the first tap only opens the question
+                    status, code, offer = board.ask_undo(nonce, user, rid)
+                    if status == 200:
+                        return self._send(200, render_undo_question(offer, code, self._action(), busy=board.busy()))
+                elif choice == "confirm":
+                    status = board.accept_undo(nonce, user, rid)
+                elif choice == "keep":
+                    status = board.keep_install(nonce, user, rid)
+                else:
+                    status = 400
                 pending, last = board.snapshot()
-                notes = {200: f"Undo of {rid} accepted. The Deployer prepares it within about 5 minutes, then asks "
+                notes = {200: "Kept as it is. Nothing was changed." if choice == "keep" else
+                              f"Undo of {rid} accepted. The Deployer prepares it within about 5 minutes, then asks "
                               "you to approve the restart.",
                          403: "Only the owner account can undo an install.", 409: "This Undo button has expired; "
                          "reload the page.", 400: "Unknown choice."}
