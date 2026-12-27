@@ -30,8 +30,10 @@ def _title(text) -> str:
 
 
 def decision_lines(items: list[dict] | None, limit: int = MAX_LINES) -> tuple[int, list[str]]:
-    """(how many wait, up to ``limit`` lines). An item the owner already decided (waiting to run) is not listed."""
+    """(how many wait, up to ``limit`` lines). An item the owner already decided (waiting to run) is not listed, nor
+    (0.9.79, MB-FABRIC-254) one that needs no answer: the weekly update ask and the updates on its list."""
     rows = [r for r in (items or []) if isinstance(r, dict) and not r.get("decision")]
+    rows = [r for r in rows if not r.get("no_answer")]
     lines = []
     for r in rows[:limit]:
         verdict = str(r.get("ai_verdict") or "").strip()

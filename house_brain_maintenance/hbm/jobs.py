@@ -97,6 +97,21 @@ def checked_inventory_url(url: str | None) -> str:
     return f"https://{host}{INVENTORY_PATH}"
 
 
+def is_own_broker(url: str | None) -> bool:
+    """0.9.79 (MB-FABRIC-255): an ``https`` address on the owner's pinned Broker host, whatever its path. The moves to
+    the store copy (Observer, Inspector, Scout) hand a key on together with this address, so it is checked first: a
+    worker of the same name on another Cloudflare account is refused."""
+    if not isinstance(url, str) or url != url.strip():
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        return False
+    return (parsed.scheme == "https" and not (parsed.username or parsed.password or parsed.query or parsed.fragment)
+            and port in (None, 443) and bool(host) and BROKER_HOST_RE.fullmatch(host) is not None)
+
+
 def parse_scout_result(logs: str) -> tuple[str, dict]:
     """(outcome, safe facts) from the Scout's latest-run log; never returns raw log text."""
     lines = [m.group(0).strip() for m in SCOUT_RESULT_RE.finditer(logs)]

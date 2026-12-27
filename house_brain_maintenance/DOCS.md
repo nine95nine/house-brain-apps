@@ -590,6 +590,7 @@ Worker then tells two faults apart:
 | Home Assistant restarts and is back within 15 minutes | nothing |
 | An update or a restore of Home Assistant is running (started here or anywhere else) | nothing for up to 90 minutes; after that the same message, 15 to 25 minutes later |
 | The Supervisor does not answer either | nothing for 15 minutes (it may be updating itself), then as for a hang |
+| Home Assistant keeps crashing and coming back (from 0.9.79) | the same message, once, about an hour after it began; "responding again" after 10 minutes without a break |
 
 While it says nothing about Home Assistant, the App sends the old form of the ping, which has no yes or no in it. If the
 Worker is an older one that refuses the new form, the App sends the old form for a day and then tries again, so "home
@@ -1015,6 +1016,10 @@ If the store Observer is not accepted in time, everything is put back automatica
 stopped, and the local one is set to start at boot and started again (its data is untouched). If this App
 restarts in the middle, it finishes the check first and undoes only when no report was accepted. Reject is final.
 
+From 0.9.79 all three moves (Observer, Inspector, Inventory Scout) first check that the Broker address in the settings is
+your own Broker, the exact host, over `https`. With any other address no key is copied and nothing is switched; the result
+says so.
+
 ## Inventory Scout from the store — from 0.9.3
 
 The Inventory Scout is now published in the House Brain store. Before, each new Scout version needed an assistant's
@@ -1308,6 +1313,14 @@ Any problem puts the old Deployer back automatically. It never runs while the De
 days later it asks separately whether to remove the stopped old Deployer. From 0.8.1 it keeps the old Deployer and does not ask while `keep_old_deployer` is on (the default; owner decision 2026-10-11). Then connect the store Deployer to GitHub
 on its page (3 taps).
 
+**A crash loop (from 0.9.79).** Once a minute the App notes whether Home Assistant answers. Three or more pieces of silence
+that add up to about half an hour within the last hour count as "does not answer", also in the moments when it does. Ten
+minutes of answers without a break end it, and the count starts again from nothing. Not counted: an update or a restore, a
+restart, stop, start or rebuild that somebody asked for (you, the Deployer, this App), and minutes in which the Supervisor
+itself does not answer. The Supervisor's own rescue of a crashed Home Assistant does count. When Home Assistant answered
+between two pings, the Worker's 15 minutes start again, so two short restarts are not one long silence. If this App cannot
+judge (for example because a file of its own is damaged), that counts as "not known" and ends after 15 minutes.
+
 ## History archive — from 0.9.54
 
 Home Assistant keeps detailed history for 40 days. From 0.9.54 this App saves every day before it is deleted, compressed,
@@ -1343,9 +1356,30 @@ night is more than 48 hours old. A night when Home Assistant's current values co
   the first value of the whole house comes more than an hour later, its history database was new that day. The day's
   record gets `partial_day` (first value, hours covered, days before it without any copy), `index.json` gets
   `"partial": true`, and one warning stands in the problem list until the next whole night. No steady sensor is copied from
-  the day before on such a day: "no history" then means "not known". What it does not see: a gap in the middle of a day.
+  the day before on such a day: "no history" then means "not known". What 0.9.78 does not see: a gap in the middle of a
+  day (0.9.79 does, below).
 - **Cost:** about 20 more reads a night for the copy and 20 for the check, and well under 1 MB a day (measured on this
   Pi on 2026-10-24: 1,001 series, 19,717 hourly rows, against 232,805 five-minute rows already kept).
+
+**From 0.9.79, what the copy does not know:**
+
+- **Left out on purpose.** Three small packages tell Home Assistant not to save some sensors. The App has a copy of these
+  lists (`hbm/leftout.py`: "busy v1.4-R5", "climate v1.0-R1", "cooling v1.1-R2"). In the day file such a sensor's line is
+  marked `left_out` (list and version) and `left_out_from` (seconds); the day's record counts them
+  (`left_out_on_purpose`), and `gone_since_previous_day` names one that disappears under `left_out_ids`, not as
+  unexplained. The summary for the AIs gives no average and no series for the hours in which it was not saved. If a
+  sensor on a list has a new saved value after all, the App believes the value, treats it like any other sensor and says
+  in the night's result that the list is not true for it. **When a list changes on the house, this App needs a release
+  with the new list**; until then a newly left-out sensor gives the old "missing" warning once.
+- **Only a starting value.** A line with `start_only` holds just the value from before the day. Home Assistant does not
+  say how old it is. For a sensor that is saved this means "it did not change".
+- **A hole.** More than an hour in which the whole house saved nothing gives `holes` in the day's record (start and end in
+  seconds, to the minute), `"partial": true` in `index.json` and the same one warning as a partial day. It cannot tell a
+  Home Assistant that was off from a database put back from an older copy; for the history both mean "not known". Nothing
+  is copied from the day before on such a day, and the summaries do not draw a value through the hole.
+- **The upload** copies all of this, puts `not_known` (from, to), `start_only` and `left_out` into each sensor's
+  summary, and no longer calls a day marked partial an unexplained drop. The README of the data repository explains the
+  marks and goes out once with the next day. Days already stored are not changed.
 
 ## Reading this App's own audit record (AUDIT_LOOKUP) and the summary timing line — from 0.9.63
 
@@ -1413,7 +1447,8 @@ Your phone no longer asks about each item. Anything the Maintenance page can dec
 **Needs your decision** (approve or decline it there). At the summary hour (`digest_hour`, noon in this house) one
 push says **"Maintenance: N to decide"** and opens the page; the summary on the tracking issue lists the same items
 with their AI review verdict, and one line counts phone asks in 24 hours, page decisions in 7 days (median wait) and
-how many still wait.
+how many still wait. From 0.9.79 the number leaves out what needs no answer: the weekly update ask and the updates on its
+list, which install as planned without one. They stay on the page.
 
 Your phone still asks at once for: a Core update that fixes a security advisory in the installed version, a safe fix
 for a **critical** problem (from 0.9.67: until 3 of those asks in a row for the same problem go unanswered; then it

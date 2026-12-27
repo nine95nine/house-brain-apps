@@ -157,8 +157,36 @@ def _r(x: float) -> float:
     return round(x, 4)
 
 
-def summarize(rows: list) -> dict:
-    """One entity's day: ``rows`` as in the day file (``[t, state, changed attributes]``)."""
+def merge_spans(spans) -> list[list[float]]:
+    """0.9.79: [from, to] stretches of a day, in order and without overlap; what is no such stretch is dropped."""
+    good = sorted([max(0.0, float(a)), min(float(DAY_S), float(b))] for a, b in
+                  (s for s in spans or [] if isinstance(s, (list, tuple)) and len(s) == 2
+                   and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in s)))
+    out: list[list[float]] = []
+    for a, b in good:
+        if b <= a:
+            continue
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def _held_until(t0: float, t1: float, not_known: list) -> float:
+    """A value recorded at ``t0`` holds until the next one (``t1``), but not into a stretch nobody recorded, and not
+    past it: what it was afterwards only its next own row says."""
+    for a, b in not_known:
+        if b > t0:
+            return min(t1, max(a, t0))
+    return t1
+
+
+def summarize(rows: list, not_known: list | None = None) -> dict:
+    """One entity's day: ``rows`` as in the day file (``[t, state, changed attributes]``). 0.9.79 (MB-FABRIC-246, -257):
+    ``not_known`` are the stretches nobody recorded; the value before one is not drawn on through it (``_held_until``), and
+    a sensor of which nothing is known that day gets no numbers at all."""
+    spans = merge_spans(not_known)
     pts = sorted(((min(max(float(r[0]), 0.0), float(DAY_S)), r[1]) for r in rows
                   if isinstance(r, list) and len(r) >= 2 and isinstance(r[0], (int, float))
                   and not isinstance(r[0], bool)), key=lambda p: p[0])
@@ -166,9 +194,15 @@ def summarize(rows: list) -> dict:
     if not pts:
         return out
     out["first_t"], out["last_t"] = _r(pts[0][0]), _r(pts[-1][0])
-    present = [s for _, s in pts if s not in MISSING]
+    if spans:
+        out["not_known"] = [[round(a, 1), round(b, 1)] for a, b in spans]
+        if not any(_held_until(t, float(DAY_S), spans) > t for t, _ in pts):
+            return {**out, "kind": "not_known"}
+    present = [s for t, s in pts if s not in MISSING and not any(a <= t < b for a, b in spans)]
     numeric = bool(present) and all(_num(s) is not None for s in present)
     segs = [(t, pts[i + 1][0] if i + 1 < len(pts) else float(DAY_S), s) for i, (t, s) in enumerate(pts)]
+    if spans:
+        segs = [(t0, end, s) for t0, t1, s in segs if (end := _held_until(t0, t1, spans)) > t0]
     if numeric:
         values = [_num(s) for s in present]
         out.update(kind="numeric", min=_r(min(values)), max=_r(max(values)), mean=_r(sum(values) / len(values)))
@@ -203,7 +237,26 @@ def summarize(rows: list) -> dict:
 
 
 # -- the copy ------------------------------------------------------------------------------------------------------------
-def build_copy(local_path: str) -> tuple[bytes, dict, dict]:
+def day_not_known(local_meta: dict) -> list:
+    """0.9.79: the stretches of this day that nobody recorded, for every sensor: before a new database began, and holes."""
+    part, holes = local_meta.get("partial_day"), local_meta.get("holes")
+    first = part.get("first_row_s") if isinstance(part, dict) else None
+    began = [[0.0, math.floor(first)]] if isinstance(first, (int, float)) else []     # down: its first row is known
+    return merge_spans([*began, *(holes if isinstance(holes, list) else [])])
+
+
+def entity_summary(obj: dict, rows: list, day_spans: list) -> dict:
+    """0.9.79: one sensor's summary with the marks of its line in the day file (``histarchive.marks``)."""
+    since = obj.get("left_out_from")
+    out = summarize(rows, [*day_spans, *([[since, DAY_S]] if since is not None else [])])
+    if obj.get("start_only") is True:
+        out["start_only"] = True
+    if isinstance(obj.get("left_out"), str):
+        out["left_out"] = obj["left_out"][:60]
+    return out
+
+
+def build_copy(local_path: str, day_spans: list | None = None) -> tuple[bytes, dict, dict]:
     """Re-encode one archived day: (scrubbed xz bytes, summary document, counts)."""
     counts = {"lines": 0, "entities": 0, "rows": 0, "statistics_ids": 0, "statistics_rows": 0,
               "hourly_ids": 0, "hourly_rows": 0, "dropped_attribute_keys": 0, "redacted_values": 0}
@@ -226,7 +279,7 @@ def build_copy(local_path: str) -> tuple[bytes, dict, dict]:
                 obj = {**obj, "r": rows}
                 counts["entities"] += 1
                 counts["rows"] += len(rows)
-                entities[str(obj["e"])] = summarize(rows)
+                entities[str(obj["e"])] = entity_summary(obj, rows, day_spans or [])
             elif isinstance(obj, dict) and "st" in obj:
                 obj = {**obj, "r": clean(obj.get("r") or [], counts)}
                 kind = "hourly" if obj.get("p") == HOUR_PERIOD else "statistics"      # 0.9.78
@@ -403,7 +456,10 @@ def local_days(root: str) -> list[str]:
 
 # -- one day -------------------------------------------------------------------------------------------------------------
 def entity_drop(local_meta: dict, entities: int, prev_day: str | None, prev_entities) -> dict | None:
-    """Whether this day lost entities that nothing explains (0.9.72, MB-EXT-18); None when it did not."""
+    """Whether this day lost entities that nothing explains (0.9.72, MB-EXT-18); None when it did not. 0.9.79: a day
+    marked partial or with a hole is explained, also when the archive had no day before it to compare with."""
+    if local_meta.get("partial_day") or local_meta.get("holes"):
+        return None
     gone = local_meta.get("gone_since_previous_day")
     if isinstance(gone, dict):
         n = gone.get("unexplained")
@@ -431,7 +487,7 @@ def prepare_day(root: str, day: str, prev_day: str | None = None,
     local_sha = _file_sha(final)
     if local_sha != local_meta.get("sha256"):
         raise SkipDay("LOCAL_SHA_MISMATCH")
-    data, summary, counts = build_copy(final)
+    data, summary, counts = build_copy(final, day_not_known(local_meta))
     shards, shard_index = shard_files(summary)
     shard_index_bytes = json.dumps(shard_index, indent=1, sort_keys=True).encode()
     summary_bytes = sum(len(b) for b in shards.values()) + len(shard_index_bytes)
@@ -447,6 +503,8 @@ def prepare_day(root: str, day: str, prev_day: str | None = None,
             "carried_forward": local_meta.get("carried_forward"),
             "gone_since_previous_day": local_meta.get("gone_since_previous_day"), "entity_drop": drop,
             "partial_day": local_meta.get("partial_day"), "hourly_check": local_meta.get("hourly_check"),
+            "holes": local_meta.get("holes"), "start_only": local_meta.get("start_only"),
+            "left_out_on_purpose": local_meta.get("left_out_on_purpose"),
             "scrub": {"marker": MARKER, "dropped_keys": sorted(DROP_KEYS) + ["*" + s for s in DROP_SUFFIXES]},
             "uploaded_at": _iso(), "control_authority": "NONE"}
     meta_bytes = json.dumps(meta, indent=1, sort_keys=True).encode()
@@ -459,7 +517,7 @@ def prepare_day(root: str, day: str, prev_day: str | None = None,
             "rows": counts["rows"], "entities": counts["entities"], "at": meta["uploaded_at"]}
     if drop:
         info["entity_drop"] = {"kind": drop["kind"], "count": drop["count"]}
-    if meta["partial_day"]:
+    if meta["partial_day"] or meta["holes"]:
         info["partial"] = True
     return files, info
 
@@ -506,19 +564,30 @@ controls the house. Each day arrives as one commit.
     usually the better average), `covered_s` (seconds with a number) and `series5m`, a list of
     `[seconds since day start, mean of those 5 minutes]`. Other entities (`kind: state`): `state_seconds` (the 20
     states with the most time), `states_distinct` and `transitions` (how often the state changed).
+  - what is not known (days written by version 0.9.79 or later): `not_known`, a list of `[from, to]` in seconds in which
+    nobody recorded this entity; averages, series and state times leave these stretches out. `start_only`: its only row
+    is the value from before the day (how old is not known). `left_out` (list and version): Home Assistant does not
+    record this entity on purpose. When the whole day is not known, `kind` is `not_known` and there are no numbers: the
+    old value in the day file is not a value of that day.
 - `days/YYYY/MM/YYYY-MM-DD.jsonl.xz`: the full day, xz compressed JSON Lines (one JSON object per line):
   - line 1: a header (`schema`, `day_utc`, `window_utc`, `start_epoch`, `row` = the column names, `upload_copy`).
   - entity lines: `{"e": entity_id, "r": [[seconds since window start, state, changed attributes only], ...]}`.
     The first row of an entity carries all its attributes; later rows carry only what changed (`null` = removed).
     A line with `carried_from` is an entity whose value did not change all day: Home Assistant had already deleted
-    its only saved row (it keeps 40 days), so its value from the day before is repeated at second 0.
+    its only saved row (it keeps 40 days), so its value from the day before is repeated at second 0. `start_only`,
+    `left_out` and `left_out_from` (seconds) mean the same as in the summary.
   - statistics lines: `{"st": statistic_id, "p": "5minute", "r": [rows as Home Assistant returns them]}` and, for
     days written by version 0.9.78 or later, the same with `"p": "hour"` (the hourly long-term statistics). Always
     look at `p`: the two are the same measurements at two sizes, never to be added together.
 - A day marked `"partial": true` in `index.json` (`partial_day` in its meta) is not a whole day: Home Assistant's
-  history database began during it. What came before is not known; it is not "unchanged" and not zero.
+  history database began during it, or it has `holes` in its meta: more than an hour in which nothing in the whole house
+  was recorded, because Home Assistant was off or its database was put back from an older copy. Those hours are not
+  known; they are not "unchanged" and not zero.
   `2026-12-21` is such a day too, but was written before days were marked: it begins at about 23:08 UTC, and its
   lines with `carried_from` are not proof that a value stayed the same.
+- Days before 2026-12-22 can show a sensor that Home Assistant had stopped recording as one flat value for the whole day,
+  for up to 40 days (from 2026-10-19 on: mostly names ending in `_bill_energy`, `_weekly_energy` or `_yearly_energy`, and
+  fast-changing diagnostics). A single row at second 0 in such a day is an old value, not a measurement of that day.
 - `days/YYYY/MM/YYYY-MM-DD.meta.json`: counts and both checksums: `local_sha256` (the file kept on the Pi) and
   `sha256` (this copy).
 

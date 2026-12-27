@@ -16,6 +16,8 @@ A background thread runs ``tick()`` every ``HEARTBEAT_SECONDS``:
   that stays in ATTENTION pushes to every ``safety_notify_services`` phone, once;
 * optionally sends a signed "still alive" ping to the owner's liveness Worker (off by default). 0.9.78 (MB-FABRIC-252):
   it also says whether Home Assistant answers, so a hang on a healthy Pi reaches the owner's phone (``_core_word``).
+  0.9.79 (MB-FABRIC-272): so does a Home Assistant that keeps crashing and coming back (``_note_piece``), and a fault in
+  the judging ends as "it does not answer" after ``UNKNOWN_LIMIT``.
 
 0.5.2 (owner "All of the above", 2026-10-05), still read-only:
 
@@ -102,6 +104,16 @@ PLANNED_LIMIT = 5400.0           # an update or restore may stay silent this lon
 UNKNOWN_LIMIT = 900.0            # the Supervisor does not answer either: a restart of it takes a few minutes
 TOLD_AFTER = 840.0               # from here on the Worker may have sent its message (15 minutes): never take it back
 OLD_PING_FOR = 86400.0           # the Worker refused the new ping: send the old one this long, then try again
+# 0.9.79 (MB-FABRIC-272): a crash loop. One good answer starts the Worker's 15 minutes again, so a Home Assistant that is
+# away 4 minutes of every 5 was never told. Counted at every check (once a minute), not at the ping, which could hit the
+# same moment of the loop each time. A silence somebody asked for is not counted, or a few restarts in a row would ring.
+LOOP_WINDOW = 3600.0             # the pieces of silence in the last hour
+LOOP_DOWN = 1740.0               # together half an hour, less one check
+LOOP_PIECES = 3                  # a hang repaired by a restart is two; a loop is three
+LOOP_CALM = 600.0                # answering this long without a break ends it (under the Worker's 15 minutes on purpose)
+RESCUE_JOB = "home_assistant_core_restart_after_problem"         # the Supervisor's own, for a Home Assistant that crashed
+ASKED_JOBS = frozenset({"home_assistant_core_restart", "home_assistant_core_start", "home_assistant_core_stop",
+                        "home_assistant_core_rebuild"})
 
 
 @dataclass(frozen=True)
@@ -414,6 +426,9 @@ class Recovery:
         self._ping_seq = int(self.st.get("ping_seq", 0))
         self._ping_failed_logged = 0.0
         self._ping_word: bool | None = True     # 0.9.78: what the last ping said about Home Assistant
+        self._purpose: tuple[float, bool | None] | None = None      # 0.9.79: (check, answer) of _silent_on_purpose
+        self._unasked = False                   # 0.9.79: the Supervisor answers and nobody asked for this silence
+        self._fault_since: float | None = None  # 0.9.79: the judging fails and Home Assistant does not answer since then
         self.ack_nonce = secrets.token_hex(12)
         self._ack_requested = False
         self._ack_lock = threading.Lock()      # short lock for the page thread (never held during I/O)
@@ -452,6 +467,11 @@ class Recovery:
         st.setdefault("ping_no_since", None)    # pings say "Home Assistant does not answer" since then
         st.setdefault("ping_planned", False)    # an update or restore was seen in this silence
         st.setdefault("ping_old_until", None)   # the Worker refused the new ping: the old one until then
+        # 0.9.79: the crash loop (kept for the same reason)
+        st.setdefault("down_pieces", [])        # [first missed check, last missed or first good one] in the last hour
+        st.setdefault("up_since", None)         # Home Assistant answers without a break since then
+        st.setdefault("gone_since", None)       # or: it does not answer without a break since then
+        st.setdefault("loop_since", None)       # it keeps stopping since then: every ping says no
         return st
 
     def _save(self) -> None:
@@ -539,6 +559,7 @@ class Recovery:
             if self.st.get("ledger_since") is None:
                 self.st["ledger_since"] = now           # 0.5.2: MTBF counts observed time from here
             alive = self.ha.core_alive()
+            self._note_piece(now, alive)
             if not alive:
                 self._down_count += 1
                 if self._down_count == 1:
@@ -962,38 +983,120 @@ class Recovery:
         """0.9.78: is an update or a restore of Home Assistant running? None: the Supervisor does not answer.
 
         Only those two. A plain restart fits inside the Worker's 15 minutes, and the Supervisor's own rescue of a
-        Home Assistant that crashed uses the same start and restart jobs: calling those "on purpose" would hide a crash."""
-        txn = self.j.load_txn() or {}
-        if txn.get("kind") == "system" and txn.get("system") == "core" and txn.get("stage") in ("UPDATING", "RESTORING"):
-            return True                          # this App is working on it, also between two Supervisor jobs
+        Home Assistant that crashed uses the same start and restart jobs: calling those "on purpose" would hide a crash.
+        0.9.79: this App's own record cannot be read: the Supervisor is still asked, and its "no" is then "not known"."""
+        self._unasked = True
+        try:
+            txn, unread = self.j.load_txn() or {}, False
+            if txn.get("kind") == "system" and txn.get("system") == "core" and txn.get("stage") in ("UPDATING", "RESTORING"):
+                return True                          # this App is working on it, also between two Supervisor jobs
+        except Exception as err:  # noqa: BLE001 - damaged: whatever is wrong with it, it is no reason to be silent
+            LOG.warning("outage ping: this App's own record cannot be read: %s", type(err).__name__)
+            unread = True
         try:
             jobs = self.ha.core_jobs()
         except net.NetError as err:
+            self._unasked = 400 <= err.status < 500 and err.status not in (401, 403)
             return False if 400 <= err.status < 500 and err.status not in (401, 403) else None
         except HAError:
             return False                         # it answers, without a job list
-        return any(j == CORE_UPDATE_JOB or j in CORE_RESTORE_JOBS for j in jobs)
+        self._unasked = RESCUE_JOB in jobs or not any(j in ASKED_JOBS for j in jobs)
+        if any(j == CORE_UPDATE_JOB or j in CORE_RESTORE_JOBS for j in jobs):
+            return True
+        return None if unread else False
+
+    def _purpose_now(self, now: float) -> bool | None:
+        """0.9.79: ``_silent_on_purpose``, asked once per check."""
+        if self._purpose is None or self._purpose[0] != now:
+            self._purpose = (now, self._silent_on_purpose())
+        return self._purpose[1]
+
+    def _note_piece(self, now: float, alive: bool) -> None:
+        """0.9.79 (MB-FABRIC-272): count the pieces of silence; ``loop_since`` is set while Home Assistant keeps stopping.
+
+        Only a silence nobody asked for counts: not an update or restore, not a restart that a person, the Deployer or
+        this App started, and not one while the Supervisor is silent too (Home Assistant is reached through it). Told
+        once: the end forgets the pieces, and so does an update or a restore."""
+        if not self.s.liveness_url:
+            return                               # no outside watch: nobody would be told
+        try:
+            self._count_piece(now, alive)
+        except Exception as err:  # noqa: BLE001 - a damaged count starts again; the plain "it does not answer" stands
+            LOG.warning("outage ping: the pieces of silence are counted anew: %s", type(err).__name__)
+            self.st.update(down_pieces=[], up_since=None, gone_since=None, loop_since=None)
+
+    def _count_piece(self, now: float, alive: bool) -> None:
+        st, scale = self.st, self.s.scale
+        window = LOOP_WINDOW * scale
+        pieces = [[float(a), float(b)] for a, b in st["down_pieces"] if now - window < float(b) <= now]
+        going_on = st["up_since"] is None and bool(pieces) and now - pieces[-1][1] <= APP_RESTART_GAP
+        if alive:
+            if going_on:
+                pieces[-1][1] = now
+            st["gone_since"] = None
+            if st["up_since"] is None or float(st["up_since"]) > now:
+                st["up_since"] = now
+            if st["loop_since"] is not None and now - float(st["up_since"]) >= LOOP_CALM * scale:
+                st["loop_since"], pieces = None, []
+        else:
+            st["up_since"] = None
+            if st["gone_since"] is None:
+                st["gone_since"] = now
+            on_purpose = self._purpose_now(now)
+            if on_purpose:
+                st["loop_since"], pieces = None, []
+            elif self._unasked:
+                if going_on:
+                    pieces[-1][1] = now
+                else:
+                    pieces.append([now, now])
+        down = sum(b - max(a, now - window) for a, b in pieces)
+        if st["loop_since"] is None and len(pieces) >= LOOP_PIECES and down >= LOOP_DOWN * scale:
+            st["loop_since"] = now
+        st["down_pieces"] = pieces
 
     def _core_word(self, now: float, alive: bool) -> bool | None:
         """0.9.78: what this ping says about Home Assistant. True: it answers. False: it does not. None: say nothing
         (the old ping), because it is silent on purpose or it is not known; never for longer than the limits."""
-        if alive:
+        looping = self.st.get("loop_since") is not None
+        if alive and not looping:
             self.st["ping_no_since"], self.st["ping_planned"] = None, False
             return True
+        if alive:                                # 0.9.79: it answers now, but it keeps stopping
+            if self.st.get("ping_no_since") is None:
+                self.st["ping_no_since"] = now
+            return False
         said = self.st.get("ping_no_since")
-        silent = now - float(self.st.get("core_down_since") or now)
+        # 0.9.79: the report keeps the first missed check of a loop; the limits count this silence, without a break
+        gone = float(self.st.get("gone_since") or 0.0)
+        silent = now - max(float(self.st.get("core_down_since") or now), gone)
+        if said is not None and not looping and gone > float(said) and now - float(said) < TOLD_AFTER * self.s.scale:
+            self.st["ping_no_since"] = None      # 0.9.79: it answered between two pings: the Worker counts from here again,
+            return None                          # or two short restarts would read as one long silence
         if said is None or now - float(said) < TOLD_AFTER * self.s.scale:
-            planned = self._silent_on_purpose()
+            planned = self._purpose_now(now)
             if planned is None and self.st.get("ping_planned"):
                 planned = True                   # a busy Supervisor misses answers in the middle of a restore
             self.st["ping_planned"] = bool(planned)
             limit = PLANNED_LIMIT if planned else UNKNOWN_LIMIT if planned is None else 0.0
+            if planned is None and looping:
+                limit = 0.0                      # 0.9.79: it kept stopping before the Supervisor fell silent too
             if 0 <= silent < limit * self.s.scale:
                 self.st["ping_no_since"] = None
                 return None
         if said is None:
             self.st["ping_no_since"] = now
         return False
+
+    def _word_after_fault(self, now: float, alive: bool) -> bool | None:
+        """0.9.79 (MB-FABRIC-272): the judging itself failed. Home Assistant answers: say so (the old ping would make the
+        Worker forget a message it has sent). It does not: "not known", for ``UNKNOWN_LIMIT`` and no longer."""
+        if alive:
+            self._fault_since = None
+            return True
+        if self._fault_since is None:
+            self._fault_since = now
+        return None if 0 <= now - self._fault_since < UNKNOWN_LIMIT * self.s.scale else False
 
     def _ping_body(self, now: float, word: bool | None) -> bytes:
         doc: dict[str, Any] = {"v": 1, "seq": self._ping_seq, "ts": int(now)}
@@ -1017,7 +1120,9 @@ class Recovery:
             word = self._core_word(now, alive)
         except Exception as err:  # noqa: BLE001 - the ping itself must always go out
             LOG.warning("outage ping: could not judge Home Assistant: %s", net.redact(f"{type(err).__name__}: {err}")[:200])
-            word = None
+            word = self._word_after_fault(now, alive)
+        else:
+            self._fault_since = None
         until = self.st.get("ping_old_until")
         if until is not None and 0 < float(until) - now <= OLD_PING_FOR:
             word = None
@@ -1028,7 +1133,8 @@ class Recovery:
         if word is not self._ping_word:
             self._ping_word = word
             self.j.audit("recovery", "outage ping changed", home_assistant={True: "answers", False: "does not answer"}.get(
-                word, "not said"))
+                word, "not said"), **({"why": "it keeps stopping and coming back"}
+                                      if word is False and self.st.get("loop_since") is not None else {}))
 
     def _ping_out(self, now: float, word: bool | None) -> bool:
         """Send one ping. True: the Worker refused the new form and got the old one."""

@@ -874,6 +874,14 @@ def _detail(slug: str, data: Any, *, installed: bool) -> AppDetail:
                                        if isinstance(data.get("update_available"), bool) else None))
 
 
+def _only_own_broker(url: str, code: str) -> None:
+    """0.9.79 (MB-FABRIC-255): before a key is handed on to the store copy of an App: its address is the owner's own
+    Broker, by the one rule in ``jobs`` (imported here, because ``jobs`` imports this module)."""
+    from .jobs import is_own_broker
+    if not is_own_broker(url):
+        raise HAError(code, "its Broker address is not your own Broker; the key was not copied")
+
+
 def fingerprint(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
@@ -1593,6 +1601,7 @@ class HomeAssistant:
                 or not isinstance(every, int) or isinstance(every, bool) or not 60 <= every <= 300:
             raise HAError("OBSERVER_OPTIONS")
         net.register_secret(key)
+        _only_own_broker(url, "OBSERVER_OPTIONS")
         self._supervisor("POST", f"/addons/{om['new']}/options",
                          body={"options": {"broker_url": url, "broker_write_key": key,
                                            "publish_interval_seconds": every}}, timeout=60)
@@ -1663,6 +1672,7 @@ class HomeAssistant:
                 or not isinstance(key, str) or not key:
             raise HAError("INSPECTOR_OPTIONS")
         net.register_secret(key)
+        _only_own_broker(url, "INSPECTOR_OPTIONS")
         self._supervisor("POST", f"/addons/{im['new']}/options",
                          body={"options": {"broker_entity_url": url, "entity_snapshot_mode": "export",
                                            "entity_write_key": key}}, timeout=60)
@@ -1824,6 +1834,7 @@ class HomeAssistant:
         if not isinstance(url, str) or not isinstance(key, str) or not key or len(url) > 300:
             raise HAError("SCOUT_OPTIONS")
         net.register_secret(key)
+        _only_own_broker(url, "SCOUT_OPTIONS")
         self._scout_move = new
         try:
             self._supervisor("POST", f"/addons/{new}/options",

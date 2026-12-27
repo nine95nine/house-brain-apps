@@ -42,6 +42,7 @@ from .leak import INVENTORY_PATH, LeakResponse
 from .stage import PENDING_DOC as STAGE_PENDING_DOC, StagePolicy, Stager
 from .holds import Holds
 from .aireview import AiReviews, item_app
+from .batch import INSTALLS as BATCH_INSTALLS
 from .inbox import Inbox
 from .outbox import Outbox
 from . import settingsline as SL
@@ -1299,7 +1300,8 @@ class Service:
                              "detail": "Status: " + (state or "checked at the next update check")
                              + (f"\nThis App's review: {row.get('verdict')}" if row.get("verdict") else ""),
                              "ai": ai, "ai_url": (review or {}).get("url", ""),
-                             "ai_verdict": (review or {}).get("verdict", "")})
+                             "ai_verdict": (review or {}).get("verdict", ""),
+                             "no_answer": state.startswith(BATCH_INSTALLS)})   # 0.9.79: as planned without an answer
         if self.watcher is not None and not self.o.dry_run:   # 0.9.23: "Fix it" for problems with a built-in fix
             try:
                 rows += self.watcher.fix_rows()

@@ -35,6 +35,7 @@ WINDOW_HOURS = 3.0           # 03:00 .. 06:00
 REMIND_WEEKDAY = 4           # Friday
 REMIND_HOUR = 19
 STAGE = "BATCH"
+INSTALLS = "weekly batch: installs "         # 0.9.79: how the note of a row begins that needs no answer
 MAX_ITEMS = 30
 MAX_SETTLED = 60
 RE_ITEM = __import__("re").compile(r"^(?:app:|entity:)?[a-z0-9][a-z0-9_.:-]{0,120}@[0-9A-Za-z][0-9A-Za-z._+:-]{0,39}$")
@@ -206,7 +207,7 @@ class Batch:
         if item not in doc["items"]:            # 0.9.78 (MB-FABRIC-241): never a date for what is not on the list
             return ("tried in the weekly batch; not installed by itself again; decide it on the Maintenance page"
                     if item in doc["done"] else "not on this week's list; decide it on the Maintenance page")
-        return (f"weekly batch: installs {when(doc['install_at'], self.localtime)} unless you tap Hold, or decide it "
+        return (f"{INSTALLS}{when(doc['install_at'], self.localtime)} unless you tap Hold, or decide it "
                 "now on the Maintenance page")
 
     # -- the tick ----------------------------------------------------------------------------------------------------

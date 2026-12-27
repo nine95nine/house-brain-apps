@@ -1100,6 +1100,10 @@ def from_partial_days(days: list[dict]) -> list[Finding]:
         p = d["partial"]
         hours, sensors, before = p.get("hours"), int(p.get("sensors") or 0), p.get("days_before") or []
         text = f"{d.get('day')}: Home Assistant's history database began during this day (UTC)"
+        if p.get("holes"):                         # 0.9.79 (MB-FABRIC-257): hours in which the whole house recorded nothing
+            gap = f"nothing was recorded {' and '.join(str(h) for h in p['holes'])} (UTC)"
+            text = f"{text}; {gap}" if hours is not None else \
+                f"{d.get('day')}: {gap}: Home Assistant was off, or its history database was put back from an older copy"
         if hours is not None:
             text += f"; the copy covers its last {hours} hours of 24"
         if sensors:
@@ -1108,7 +1112,9 @@ def from_partial_days(days: list[dict]) -> list[Finding]:
             text += f"; no copy at all for {len(before)} day{'' if len(before) == 1 else 's'} before it (first: {before[0]})"
         detail.append(scrub(text, 400))
     return [Finding(HISTORY_PARTIAL_KEY, "history", WARNING,
-                    f"Nightly history copy {when} is not a whole day: the history database was new that day",
+                    f"Nightly history copy {when} is not a whole day: "
+                    + ("hours are missing in it" if any(d["partial"].get("holes") for d in rows)
+                       else "the history database was new that day"),
                     detail=tuple(detail),
                     steps=("Keep the Home Assistant backup from before that day: the missing hours may still be in it. "
                            "Do not delete it until they are filled in.",),

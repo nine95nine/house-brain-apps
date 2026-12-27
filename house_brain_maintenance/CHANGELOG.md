@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.9.79
+
+If you come from 0.9.77, this one install brings both this version and 0.9.78. Its notes are right below.
+
+**What changed:**
+
+- **Your phone is also told when Home Assistant keeps crashing and coming back.** The new "Home Assistant not
+  responding" message (see 0.9.78) needed 15 minutes of silence in one piece. If Home Assistant was away for four minutes
+  of every five, you would never have heard of it. Now three crashes that add up to about half an hour within one hour
+  count too. You get one message, and one more when it has answered for ten minutes without a break. Restarts that you or
+  the Deployer start, updates and restores do not count, so a busy evening of installs does not ring.
+- **A damaged file inside this App can no longer keep that message silent.** You are then told a quarter of an hour later
+  than usual, not never. Two short restarts close together are also no longer mistaken for one long silence.
+- **The history copy knows which sensors are left out on purpose.** To keep the database small, Home Assistant does not
+  save about 40 kinds of fast or double readings. The nightly copy did not know that: it showed their last old number as
+  if it had stood still all day, for up to 40 days, and then warned that they were missing. Now it says "left out on
+  purpose", names the list, and shows no number where there is none.
+- **A gap in the middle of a day is marked.** If nothing at all was saved for more than an hour, because Home Assistant
+  was off or its history was put back from an older copy, that day is marked as not whole. You get one quiet line in the
+  problem list, and no graph draws a line through the gap.
+- **The noon message counts only what needs your decision.** The weekly list of updates, and the updates on it, install as
+  planned without an answer. They stay on the Maintenance page, but they no longer make the number bigger.
+- **A key can only be handed to your own Broker.** Three rare "move to the store version" steps now check the exact
+  address first, as the Inventory Scout's own steps do since 0.9.78.
+
+**Why it helps you:** you hear about a Home Assistant that is really in trouble, and not about things that are fine. The
+AIs that read your history can tell "it did not change" from "nobody knows".
+
+**Anything to watch:** nothing to set up. The "not responding" message has been tested against the real program of the
+outside watch, but it has not been tried on your phone yet; one test in daytime is planned after the install. History days
+that are already saved stay as they are. Smoke and CO messages work exactly as before.
+
 ## 0.9.78
 
 **What changed:**

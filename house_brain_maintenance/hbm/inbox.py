@@ -37,6 +37,9 @@ RE_REQUEST = re.compile(r"(?m)^Request: ([A-Za-z0-9][A-Za-z0-9._:@/-]{0,119})\s*
 RESUMABLE = frozenset({"UPDATE", "SYSTEM", "OSBOOT", "OSBACK", "PIFW", "FIX", "AFTER", "MIGRATE", "MIGRATE_REMOVE",
                        "KEYS", "SCOUTMOVE", "COREBACK",             # 0.9.77: keep or restore Home Assistant
                        "JOB"})   # 0.9.35: a chat-filed request whose phone ask was missed (owner 2026-10-26)
+# 0.9.79 (MB-FABRIC-254): asks that need no answer (the weekly list installs as planned without one). They stay on the
+# page; the noon summary and the health score do not count them as something to decide.
+NO_ANSWER_STAGES = frozenset({"BATCH"})
 LOG_MAX = 50                    # 0.9.35: page decisions not yet reported on the tracking issue
 DECISION_TTL = 24 * 3600.0
 MISSED_TTL = 7 * 86400.0
@@ -243,7 +246,8 @@ class Inbox:
                 offered = by_request.get(k.split("|", 1)[0], {})
                 out.append({"key": k, "stage": m["stage"], "title": m["title"], "detail": m["message"], "missed": True,
                             "resumable": m["resumable"], "ai": offered.get("ai", ""), "ai_url": offered.get("ai_url", ""),
-                            "ai_verdict": offered.get("ai_verdict", "")})
+                            "ai_verdict": offered.get("ai_verdict", ""),
+                            "no_answer": self._no_answer(m, offered)})
             missed_requests = {k.split("|", 1)[0] for k in self._missed}
             for k, r in self._offered.items():
                 if k.split("|", 1)[0] not in missed_requests:     # a missed ask of it is listed already
@@ -253,15 +257,25 @@ class Inbox:
                 row["decision"] = d["choice"] if d else ""
             return out[:MAX_ITEMS]
 
+    @staticmethod
+    def _no_answer(missed: dict, offered: dict) -> bool:
+        """0.9.79: nothing happens differently when nobody answers: a weekly ask, or an update that is on the weekly list
+        now (``no_answer`` of its row, set by the App that offers it)."""
+        return missed.get("stage") in NO_ANSWER_STAGES or bool(offered.get("no_answer"))
+
     def stats(self) -> dict:
-        """0.9.64 (S2 measures, R1 §5.6): items waiting, hours the oldest has waited, page decisions in 7 days and
+        """0.9.64 (S2 measures, R1 §5.6): items waiting for an answer, hours the oldest has waited, page decisions in 7 days and
         their median wait in hours (None when there were none)."""
         with self._lock:
             self._expire()
             now = self.clock()
-            firsts = [float(m.get("since") or m.get("at") or now) for m in self._missed.values()]
+            by_request = {k.split("|", 1)[0]: r for k, r in self._offered.items()}
+            missed = [m for k, m in self._missed.items()             # 0.9.79: only what needs an answer
+                      if not self._no_answer(m, by_request.get(k.split("|", 1)[0], {}))]
+            firsts = [float(m.get("since") or m.get("at") or now) for m in missed]
             missed_requests = {k.split("|", 1)[0] for k in self._missed}
-            waiting = len(self._missed) + sum(1 for k in self._offered if k.split("|", 1)[0] not in missed_requests)
+            waiting = len(missed) + sum(1 for k, r in self._offered.items()
+                                        if k.split("|", 1)[0] not in missed_requests and not r.get("no_answer"))
             week = sorted(w for at, w in self._waits if now - at < WEEK)
             median = None
             if week:

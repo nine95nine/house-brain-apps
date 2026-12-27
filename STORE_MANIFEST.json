@@ -69,12 +69,12 @@
       "version": "0.1.5"
     },
     "house_brain_maintenance": {
-      "files": 85,
-      "review_record": "docs/validation/MAINTENANCE_0_9_78_DESIGN_REVIEW_2026-12-27.md",
-      "review_record_blob": "6ea6624fcdab461a712f0f9068849c460b6f5649",
-      "source_commit": "afe3ded389c4fdabf4ffd283f9d691c07c3e495b",
-      "source_manifest_sha256": "b2d3f409a41171cebb7ce4cc0431e92faf2fd008dc18991a0f8c52e243a5925c",
-      "version": "0.9.78"
+      "files": 86,
+      "review_record": "docs/validation/MAINTENANCE_0_9_79_DESIGN_REVIEW_2026-12-27.md",
+      "review_record_blob": "3a6db8d0f217817ea6857a6fff488a4d8510779b",
+      "source_commit": "a5e3836346d9efeca9928cf9e6e75d544cc6f229",
+      "source_manifest_sha256": "1597dc687b3cb19f4d326f4c86715141d466049dad7835ed3067dc22fb2f1250",
+      "version": "0.9.79"
     },
     "house_brain_maintenance_inventory_scout": {
       "files": 7,
@@ -118,17 +118,9 @@
     }
   },
   "released_apps": [
-    "house_brain_cooling_ai",
-    "house_brain_deployer",
-    "house_brain_energy_ai",
-    "house_brain_engineering_inspector",
-    "house_brain_house_health_ai",
-    "house_brain_maintenance",
-    "house_brain_pool_ai",
-    "house_brain_systems_ai",
-    "house_brain_water_ai"
+    "house_brain_maintenance"
   ],
   "schema_version": "house_brain_apps_store_manifest.v1",
-  "source_commit": "afe3ded389c4fdabf4ffd283f9d691c07c3e495b",
+  "source_commit": "a5e3836346d9efeca9928cf9e6e75d544cc6f229",
   "source_repository": "private engineering repository"
 }

@@ -59,6 +59,19 @@ replaced at about 23:08Z. The hourly long-term statistics lived only in it, and 
   house is more than ``PARTIAL_AFTER`` later, its database began during that day. The meta says so (``partial_day``)
   and one warning is raised. On such a day nothing is carried: "no row" then means "not known", not "unchanged"
   (seen: the copy of 2026-12-21 says a sensor that changed all day was unchanged).
+
+0.9.79 (MB-FABRIC-246, MB-FABRIC-257), what the copy does not know:
+* **Left out on purpose:** a sensor on an installed recorder exclude list (``leftout.py``) has no history of its own from
+  the list's install on. Its line is marked ``"left_out"`` (list and version) and ``"left_out_from"`` (seconds), the meta
+  counts it (``left_out_on_purpose``), and its later absence is explained, not a warning. It is carried only when Core
+  says that its value is older than the day: "no row" proves nothing here. The data overrules the list: a row of its
+  own later than ``LEFT_OUT_GRACE`` after that time makes it an ordinary sensor, and the result says so.
+* **Only a starting value:** a line whose one row is the value from before the day is marked ``"start_only"``. Core does
+  not say how old it is.
+* **Hole:** more than ``PARTIAL_AFTER`` without one row from the whole house (``holes`` in the meta, to the minute): Home
+  Assistant was off, or its database was put back from an older copy. Handled like a partial day.
+* ``rebuilt_day`` joins such a day with rows from a backup, for the one-time rebuild of 2026-12-21 (MB-FABRIC-133). This
+  App never calls it.
 ``CONTROL_AUTHORITY=NONE``.
 """
 from __future__ import annotations
@@ -73,7 +86,7 @@ import shutil
 import time
 from datetime import datetime
 
-from . import issues as I
+from . import issues as I, leftout as LO
 from .histmeasure import WS_MAX_BYTES, archive_rows, day_window
 from .jobs import DONE, FAILED, REFUSED, Result
 
@@ -91,6 +104,8 @@ HOUR_PERIOD = "hour"                     # 0.9.78: Core keeps these for ever, bu
 STAT_CHUNK = 50
 MAX_HOUR_ROWS = 25                       # one day of hourly rows; more means Core answered another question
 PARTIAL_AFTER = 3600.0                   # the house's first row this long after 00:00Z: the database began that day
+HOLE_MIN_ENTITIES = 100                  # fewer sensors with a row of their own: an hour without one means nothing
+LEFT_OUT_GRACE = 900.0                   # the restart that starts a new exclude list
 MAX_RANGE_DAYS = 45
 MAX_NAMED = 50                           # ids named in the meta per list
 RECENT_SCAN_DAYS = KEEP_DAYS + 1         # 0.9.73 F1: day records read back for the newest night (a catch-up night
@@ -322,6 +337,68 @@ def partial_day(root: str, day: str, first_row_s: float | None) -> dict | None:
             "days_missing_before": sorted(before) if len(before) < KEEP_DAYS else []}
 
 
+def silent_spans(minutes: bytearray) -> list[list[float]]:
+    """0.9.79 (MB-FABRIC-257): stretches of more than ``PARTIAL_AFTER`` in which no minute has a row from any sensor, as
+    [from, to] in seconds since 00:00Z. The minute grid makes them a little short, never long."""
+    out: list[list[float]] = []
+    began = None
+    for i, seen in enumerate([*minutes, 1]):
+        if seen:
+            if began is not None and (i - began) * 60 >= PARTIAL_AFTER:
+                out.append([began * 60.0, i * 60.0])
+            began = None
+        elif began is None:
+            began = i
+    return out
+
+
+def not_saved(eid: str, kept: list, start_epoch: float) -> tuple[str, float] | bool | None:
+    """0.9.79 (MB-FABRIC-246): (list and version, second from which it is not saved) for a sensor left out on purpose that
+    day; False when it is on a list but has a row of its own after that; None when it is on no list."""
+    hit = LO.left_out(eid)
+    if hit is None or hit[1] >= start_epoch + 86400:
+        return None
+    since = max(0.0, hit[1] - start_epoch)
+    if any(r[0] is not None and r[0] > (since + LEFT_OUT_GRACE if since else 0.0) for r in kept):
+        return False
+    return hit[0], since
+
+
+def marks(kept: list, left) -> dict:
+    """0.9.79: what a reader must know about one sensor's line."""
+    out: dict = {}
+    if len(kept) == 1 and kept[0][0] is not None and kept[0][0] <= 0:
+        out["start_only"] = True
+    if left:
+        out["left_out"], out["left_out_from"] = left
+    return out
+
+
+def rebuilt_day(day: str, kept: list[dict], from_backup: dict[str, list]) -> tuple[list[dict], dict]:
+    """0.9.79 (MB-FABRIC-257, for the rebuild of 2026-12-21 in MB-FABRIC-133): the sensor lines of a day whose first hours
+    are only in a backup. ``kept``: the lines of the day's file. ``from_backup``: sensor -> rows of that day from the
+    backup, in the same form (seconds since 00:00Z, state, changed attributes). Returns the new lines and what is still
+    not known. A line with ``carried_from`` in such a file says "unchanged" where nobody looked: it is never used, and
+    without a row from the backup the sensor is named as not known. Rows Home Assistant kept itself are all kept."""
+    own = {str(x["e"]): x["r"] for x in kept if "e" in x and "carried_from" not in x}
+    carried = {str(x["e"]) for x in kept if "e" in x and "carried_from" in x}
+    lines, not_known = [], []
+    for eid in sorted({*own, *carried, *from_backup}):
+        rows = [list(r) for r in from_backup.get(eid) or []]
+        if not rows and eid in carried and eid not in own:
+            not_known.append(eid)
+            continue
+        end = carried_row(rows)
+        for i, r in enumerate(own.get(eid) or []):
+            attrs = dict(r[2]) if len(r) > 2 and isinstance(r[2], dict) else {}
+            if i == 0 and end is not None:                          # its first row lists every attribute: say the difference
+                attrs = {**{k: v for k, v in attrs.items() if end[2].get(k) != v}, **{k: None for k in end[2] if k not in attrs}}
+            rows.append([r[0], r[1], attrs])
+        lines.append({"e": eid, "r": rows, **({"from_backup": len(from_backup[eid])} if from_backup.get(eid) else {})})
+    return lines, {"day_utc": day, "carried_lines_not_used": len(carried), "not_known": len(not_known),
+                   "not_known_ids": not_known}
+
+
 def archive_day(ha, day: str, root: str, chunk: int, deadline: float, ids: list[str] | None = None,
                 snapshot: dict | None = None) -> dict:
     """Archive one UTC day. Returns a status dict: status in {WRITTEN, EXISTS, CAP, EMPTY}."""
@@ -340,6 +417,9 @@ def archive_day(ha, day: str, root: str, chunk: int, deadline: float, ids: list[
               "hourly_ids": 0, "hourly_rows": 0}
     first_row: float | None = None
     no_rows: list[str] = []
+    minutes, own_rows, start_only = bytearray(1440), 0, 0            # 0.9.79: a hole, and lines with only a start value
+    left: dict[str, tuple[str, float]] = {}
+    not_true: list[str] = []
     sock_holder = [ha.ws(max_size=WS_MAX_BYTES)]
     try:
         with lzma.open(tmp, "wb", preset=PRESET) as out:
@@ -349,22 +429,41 @@ def archive_day(ha, day: str, root: str, chunk: int, deadline: float, ids: list[
             lines = 1
 
             def on_rows(eid, rows):
-                nonlocal lines, first_row
+                nonlocal lines, first_row, own_rows, start_only
                 counts["entities"] += 1
                 if rows:
                     counts["entities_with_rows"] += 1
                     counts["rows"] += len(rows)
                     kept = archive_rows(rows, start_epoch)
-                    out.write(_line({"e": eid, "r": kept}))
+                    known = not_saved(eid, kept, start_epoch)
+                    mark = marks(kept, known)
+                    out.write(_line({"e": eid, "r": kept, **mark}))
                     lines += 1
+                    start_only += "start_only" in mark
+                    if known:
+                        left[eid] = known
+                    elif known is False:
+                        not_true.append(eid)
+                    own = [int(r[0] // 60) for r in kept if r[0] is not None and 0 < r[0] < 86400]
+                    own_rows += bool(own)
+                    for m in own:
+                        minutes[m] = 1
                     if kept and kept[0][0] is not None:
                         first_row = kept[0][0] if first_row is None else min(first_row, kept[0][0])
                 else:
                     no_rows.append(eid)
+                    known = not_saved(eid, [], start_epoch)
+                    if known:
+                        left[eid] = known
 
             unread = _read_entities(ha, sock_holder, start_iso, end_iso, keep, chunk, deadline, on_rows)
             partial = partial_day(root, day, first_row)
-            carried, gone = _carry(root, day, start_epoch, set(keep), set(no_rows), set(unread), snapshot, partial)
+            holes = silent_spans(minutes) if own_rows >= HOLE_MIN_ENTITIES else []
+            if partial is not None:
+                holes = [h for h in holes if h[0] > 0]                  # its start is told already
+            left = {e: v for e, v in left.items() if e not in set(unread)}
+            carried, gone = _carry(root, day, start_epoch, set(keep), set(no_rows), set(unread), snapshot,
+                                   partial or holes or None, set(left))
             for eid, row in carried:
                 counts["rows"] += 1
                 out.write(_line({"e": eid, "r": [row], "carried_from": previous_day(day)}))
@@ -416,6 +515,11 @@ def archive_day(ha, day: str, root: str, chunk: int, deadline: float, ids: list[
             "left_out_rules": ["restricted_ha_domains", "input_text", "owner_deny_prefixes"],
             "carried_forward": len(carried), "carried_ids": [I.scrub(e, 200) for e, _ in carried[:MAX_NAMED]],
             "gone_since_previous_day": gone, "partial_day": partial, "hourly_check": hourly,
+            "holes": holes, "start_only": start_only,
+            "left_out_on_purpose": {"lists": [li.label for li in LO.LISTS], "sensors": len(left),
+                                    "ids": [I.scrub(e, 200) for e in sorted(left)[:MAX_NAMED]],
+                                    "saved_after_all": len(not_true),
+                                    "saved_after_all_ids": [I.scrub(e, 200) for e in sorted(not_true)[:MAX_NAMED]]},
             "hourly_unread": len(hourly_unread), "hourly_unread_ids": [I.scrub(s, 200) for s in hourly_unread[:20]],
             "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(_now())), "control_authority": "NONE"}
     os.replace(tmp, final)
@@ -425,7 +529,8 @@ def archive_day(ha, day: str, root: str, chunk: int, deadline: float, ids: list[
     _update_index(root, meta)
     return {"day": day, "status": "WRITTEN", "bytes": size, "rows": counts["rows"], "unread": len(unread),
             "carried": len(carried), "unexplained": gone.get("unexplained") if gone else None, "partial": partial,
-            "hourly_rows": counts["hourly_rows"], "hourly_unread": len(hourly_unread), "hourly_check": hourly}
+            "hourly_rows": counts["hourly_rows"], "hourly_unread": len(hourly_unread), "hourly_check": hourly,
+            "holes": holes, "left_out": (gone or {}).get("left_out_on_purpose", 0), "saved_after_all": len(not_true)}
 
 
 def _safe_snapshot(ha) -> dict:
@@ -436,9 +541,10 @@ def _safe_snapshot(ha) -> dict:
 
 
 def _carry(root: str, day: str, start_epoch: float, keep: set[str], no_rows: set[str], unread: set[str],
-           snapshot: dict, partial: dict | None = None) -> tuple[list[tuple[str, list]], dict | None]:
+           snapshot: dict, partial: dict | list | None = None,
+           left_out: set[str] = frozenset()) -> tuple[list[tuple[str, list]], dict | None]:
     """(carried (id, row) pairs, the day-over-day comparison for the meta; None when the previous day is not
-    archived)."""
+    archived). ``partial``: the partial day or its holes, None for a whole day."""
     prev = previous_entities(root, day, no_rows)
     if prev is None:
         return [], None
@@ -453,15 +559,20 @@ def _carry(root: str, day: str, start_epoch: float, keep: set[str], no_rows: set
         state, updated = now
         if updated is None or start_epoch < updated < start_epoch + 86400 or state is None or str(row[1]) != state:
             continue                                   # changed during the day, or no proof it did not
+        if eid in left_out and updated > start_epoch:
+            continue                                   # 0.9.79: it is not saved, so "no row" is no proof either
         carried.append((eid, row))
         if updated >= start_epoch + 86400:
             after += 1
     carried_ids = {e for e, _ in carried}
     removed = sorted(prev_ids - keep)
     unexplained = sorted((prev_ids & no_rows) - carried_ids - unread)
+    planned = [e for e in unexplained if e in left_out]                          # 0.9.79: left out on purpose
+    unexplained = [e for e in unexplained if e not in left_out]
     gone = {"previous_day": previous_day(day), "previous_entities": len(prev_ids),
             "removed_from_core": len(removed), "removed_ids": [I.scrub(e, 200) for e in removed[:MAX_NAMED]],
             "unexplained": len(unexplained), "unexplained_ids": [I.scrub(e, 200) for e in unexplained[:MAX_NAMED]],
+            "left_out_on_purpose": len(planned), "left_out_ids": [I.scrub(e, 200) for e in planned[:MAX_NAMED]],
             "unread": len(prev_ids & unread), "core_states_read": bool(snapshot),
             "carried_core_updated_after_day": after}
     if partial is not None:                            # explained: the partial day has its own warning
@@ -503,6 +614,8 @@ def _update_index(root: str, meta: dict) -> None:
                                                              "statistics_rows", "hourly_rows", "unread")}
     if meta.get("partial_day"):
         idx["days"][meta["day_utc"]]["partial"] = True
+    if meta.get("holes"):                                               # 0.9.79: not a whole day either
+        idx["days"][meta["day_utc"]]["partial"] = True
     idx["days"] = dict(sorted(idx["days"].items()))
     idx["format"] = "see the day file's first line; rows are [seconds since window start, state, changed attributes]"
     with open(path + ".tmp", "w", encoding="utf-8") as fh:
@@ -518,6 +631,12 @@ def free_bytes(root: str) -> int:
             break
         probe = parent
     return shutil.disk_usage(probe).free
+
+
+def span_text(span: list) -> str:
+    """[seconds, seconds] of a day as "from 09:45 to 15:10"."""
+    a, b = (int(x) // 60 for x in span)
+    return f"from {a // 60:02d}:{a % 60:02d} to {b // 60:02d}:{b % 60:02d}"
 
 
 def _add_hourly(total: dict, day: str, st: dict) -> None:
@@ -553,6 +672,9 @@ def run_range(ha, root: str, first: str, last: str, chunk: int, minutes: int) ->
     carried: dict[str, int] = {}
     unexplained: dict[str, int] = {}
     partial: dict[str, dict] = {}
+    holes: dict[str, list] = {}
+    planned: dict[str, int] = {}
+    not_true: dict[str, int] = {}
     hourly: dict = {"rows": 0, "series": 0, "match": 0, "differ": {}, "unread": {}, "not_compared": []}
     total_bytes = 0
     for day in todo:
@@ -572,6 +694,9 @@ def run_range(ha, root: str, first: str, last: str, chunk: int, minutes: int) ->
                 unexplained[day] = st["unexplained"]
             if st["partial"]:
                 partial[day] = st["partial"]
+            for total, value in ((holes, st["holes"]), (planned, st["left_out"]), (not_true, st["saved_after_all"])):
+                if value:
+                    total[day] = value
             _add_hourly(hourly, day, st)
         elif st["status"] == "EXISTS":
             existing.append(day)
@@ -582,6 +707,9 @@ def run_range(ha, root: str, first: str, last: str, chunk: int, minutes: int) ->
     facts = {"range_utc": [first, last], "written": written, "already_archived": len(existing),
              "not_done_yet": capped, "empty": empty, "gone_before_archive": gone, "bytes_written": total_bytes,
              "carried_forward": carried, "unexplained_drops": unexplained, "partial_days": partial, "hourly": hourly,
+             **({"holes": dict(list(holes.items())[-10:])} if holes else {}),
+             **({"left_out_on_purpose": planned} if planned else {}),
+             **({"left_out_list_not_true": dict(list(not_true.items())[-3:])} if not_true else {}),
              "seconds": round(_monotonic() - began, 1), "root": root, "control_authority": "NONE"}
     reasons = [f"archived {len(written)} day(s) ({total_bytes / 1024 ** 2:.1f} MB compressed); "
                f"{len(existing)} already archived; {len(capped)} left for the next run"]
@@ -603,6 +731,16 @@ def run_range(ha, root: str, first: str, last: str, chunk: int, minutes: int) ->
                    for day, n in unexplained.items()]          # first: the nightly log line is cut at 400 chars
     reasons[:0] = [f"partial day {day}: Home Assistant's history database began during it; the copy covers its last "
                    f"{p['hours_covered']} hours" for day, p in partial.items()]
+    reasons[:0] = [f"hole in {day}: nothing was recorded {' and '.join(span_text(h) for h in spans[:3])} UTC (Home Assistant "
+                   "was off, or its history database was put back from an older copy)" for day, spans in list(holes.items())[-5:]]
+    if planned:
+        reasons.append("left out of Home Assistant's history on purpose, no value from here on: "
+                       + ", ".join(f"{d} {n} sensors" for d, n in planned.items())
+                       + f" (lists: {', '.join(li.label for li in LO.LISTS)})")
+    if not_true:
+        d, n = list(not_true.items())[-1]
+        reasons.append(f"the list of left-out sensors in this App is not true for {n} sensors on {d}: Home Assistant saves "
+                       "them (named in the day's meta); they were kept like any other")
     reasons.append("read-only toward Home Assistant; files only under the archive folder")
     if not written and not existing and todo and not capped:
         return Result(FAILED, reasons, facts)
@@ -622,6 +760,10 @@ def nightly(ha, root: str | None = None, minutes: int = 45, chunk: int = 25) -> 
 
 # -- 0.9.73 F1: the newest night's unexplained drops, read back from the archive folder ---------------------------------
 _recent_cache: dict = {}
+
+
+def _is_span(h) -> bool:
+    return isinstance(h, list) and len(h) == 2 and all(isinstance(x, (int, float)) and 0 <= x <= 86400 for x in h)
 
 
 def _scan_recent(root: str) -> dict:
@@ -651,6 +793,12 @@ def _scan_recent(root: str) -> dict:
         if newest - written > SAME_NIGHT_SECONDS:
             continue
         part = meta.get("partial_day")
+        gaps = [span_text(h) for h in meta.get("holes") or [] if _is_span(h)] if isinstance(meta.get("holes"), list) else []
+        if not isinstance(part, dict) and gaps:    # 0.9.79: a hole, in the same warning
+            missing = gone.get("not_known_partial_day") if isinstance(gone, dict) else 0
+            out.append({"day": day, "unexplained": 0, "partial": {
+                "hours": None, "sensors": missing if isinstance(missing, int) else 0, "days_before": [], "holes": gaps[:5]}})
+            continue
         if isinstance(part, dict):                 # 0.9.78: its missing sensors are part of the same warning
             missing = gone.get("not_known_partial_day") if isinstance(gone, dict) else 0
             before = part.get("days_missing_before")
@@ -658,7 +806,8 @@ def _scan_recent(root: str) -> dict:
             out.append({"day": day, "unexplained": 0,
                         "partial": {"hours": hours if isinstance(hours, (int, float)) else None,
                                     "sensors": missing if isinstance(missing, int) else 0,
-                                    "days_before": [str(d)[:10] for d in before] if isinstance(before, list) else []}})
+                                    "days_before": [str(d)[:10] for d in before] if isinstance(before, list) else [],
+                                    **({"holes": gaps[:5]} if gaps else {})}})
             continue
         if not isinstance(gone, dict):
             continue
