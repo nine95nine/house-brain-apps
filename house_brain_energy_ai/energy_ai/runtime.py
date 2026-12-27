@@ -213,8 +213,10 @@ class Runtime:
         diagnostics={"baseload":baseload(hours.get("load",[]))}
         # 0.1.12: the live screen. A fault in it must never stop the cycle it only describes.
         try:
-            diagnostics["power_now"]={**power_now.view(states,values,self.tariff,now),
-                                      "changes":self.power_steps.observe(states,values,now)}
+            changes=self.power_steps.observe(states,values,now)
+            screen=power_now.view(states,values,self.tariff,now,self.insights.get("always_on"))
+            diagnostics["power_now"]={**screen,"changes":changes,
+                                      "started_with_w":power_now.started_with(screen["on_without_watts"],changes)}
         except (ValueError,KeyError,TypeError,AttributeError):
             diagnostics["power_now"]={"status":"SCREEN_FAULT","physical_actions":False}
         if now-self.last_review>=3600:

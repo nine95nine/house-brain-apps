@@ -1,7 +1,7 @@
 # Setup and recovery
 
-Installed and running in SHADOW on the household Home Assistant (0.1.10 since
-2026-12-15; this source is 0.1.12, published and installed only on the owner's
+Installed and running in SHADOW on the household Home Assistant (0.1.12 since
+2026-12-26; this source is 0.1.13, published and installed only on the owner's
 yes). Source publication, app installation, restart and control commissioning
 are separate gates. Boot is manual; only SHADOW and BUILD/REPLAY are supported.
 
@@ -121,6 +121,10 @@ owners, not a recommendation. An optional private weather_reference adapter name
 outdoor-temperature entity. Hourly temperatures are kept with the other rollups, a temperature-aware
 daily load estimate is fitted on older days and scored on later ones, and monthly cooling degree-hours
 are shown. The forecast in use and its promotion rules are unchanged.
+
+0.1.13 (Master Backlog MB-HOME-14): the live section also shows the usual overnight level (the App's own
+always-on figure) and the difference to now; the house's jump when a pool or spa switch that is on last
+started (`started_with_w`, from the same 12-hour memory, not a meter); and the pool panel's freeze protection.
 
 0.1.12 (Master Backlog MB-HOME-14): the page opens with "Using power right now". It uses the states
 already read each minute, with no new request, setting or permission:

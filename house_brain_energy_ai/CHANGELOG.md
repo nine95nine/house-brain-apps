@@ -2,6 +2,12 @@
 
 Plain-words notes for each version of this App, newest first. Home Assistant shows them on the Update screen.
 
+## 0.1.13 — 2026-12-26
+
+**What changed:** "Using power right now" shows three more things. Your usual quiet overnight level and how far above or below it the house is now. How much the house jumped when the pool pump (or another pool switch) started. And a note when the pool's freeze protection is on.
+**Why it helps:** You can tell whether unexplained power is the normal always-on part or something new, and why the pump is running on a cold night.
+**Anything to watch:** The jump is not a meter: a pump that slows down uses less than it did at the start, and another device may have switched on at the same moment. It is forgotten after a restart or 12 hours. The overnight level appears up to an hour after the App first starts. Advice only, no control of any device. Rollback: update back to 0.1.12.
+
 ## 0.1.12 — 2026-12-26
 
 **What changed:** A new first section on the App's page, "Using power right now": the whole house in watts and cents per hour, each device that is running, and how each one is known (the appliance reports it, or it is Sense's guess). The part nobody can explain is always shown. Below it, "What just changed" lists jumps of 150 W or more and what moved with them.
