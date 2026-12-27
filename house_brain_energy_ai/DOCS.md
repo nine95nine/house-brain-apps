@@ -1,7 +1,7 @@
 # Setup and recovery
 
-Installed and running in SHADOW on the household Home Assistant (0.1.12 since
-2026-12-26; this source is 0.1.13, published and installed only on the owner's
+Installed and running in SHADOW on the household Home Assistant (0.1.13 since
+2026-12-27; this source is 0.1.14, published and installed only on the owner's
 yes). Source publication, app installation, restart and control commissioning
 are separate gates. Boot is manual; only SHADOW and BUILD/REPLAY are supported.
 
@@ -121,6 +121,12 @@ owners, not a recommendation. An optional private weather_reference adapter name
 outdoor-temperature entity. Hourly temperatures are kept with the other rollups, a temperature-aware
 daily load estimate is fitted on older days and scored on later ones, and monthly cooling degree-hours
 are shown. The forecast in use and its promotion rules are unchanged.
+
+0.1.14 (Master Backlog MB-FABRIC-216): readings are judged at the time Home Assistant's answer arrived, not
+the time just before the request, so a reading written in between is no longer refused as "future". Solar at
+or under 20 W with the sun down is idle whatever the house meter does. A kept DEGRADED spell also holds each
+input's age in seconds when it went bad (`ages`; below 0 means dated after the check), and `data_status` shows
+the house totals first with that age, then the Sense devices as one count.
 
 0.1.13 (Master Backlog MB-HOME-14): the live section also shows the usual overnight level (the App's own
 always-on figure) and the difference to now; the house's jump when a pool or spa switch that is on last

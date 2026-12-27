@@ -9,12 +9,19 @@ Two tables in the App's own SQLite (never the recorder):
 A timer's `_2` spelling (the replacement device) is stored under the original id, so a series runs on
 across the rename. The backfill reads one entity-day a minute, oldest day first, never today, for the
 listed series only; a failed read is retried at most 3 times and never filled in.
+
+0.2.4 (MB-FABRIC-223): both tables hold the last 120 whole local days for the learners. An older day is never just
+deleted: it goes into a sealed, checked copy kept for good (kept_days.py) and leaves the tables only after that copy
+reads back. What was stamped by a clock that was wrong is kept apart in `set_aside` and never read by a learner; when it
+is wrong is decided in pi_clock.py, never guessed here.
 """
 import bisect
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .entities import GAP, HISTORY, RO_PRESSURE, ZONES, changed_at, number, token, zone_ids
+from .kept_days import KeptDays
+from .pi_clock import PiClock
 
 ZONE = ZoneInfo('America/Phoenix')
 KEEP_DAYS = 120
@@ -132,7 +139,7 @@ def as_point(state):
 
 
 class Series:
-    def __init__(self, store):
+    def __init__(self, store, host=None):
         self.store = store
         self.db = store.db
         self.db.executescript('''
@@ -141,14 +148,60 @@ class Series:
                                           PRIMARY KEY (entity, t));
         ''')
         self.db.commit()
+        self.kept = KeptDays(store)
+        self.clock = PiClock(store, self.db.execute(
+            'SELECT MAX(t) FROM (SELECT MAX(t) AS t FROM psi UNION ALL SELECT MAX(t) FROM pts)').fetchone()[0], host)
+        self.until = float('inf')       # a learner never reads past the present time (set each cycle)
         self.days = store.get('history:days', {})
         self.last = store.get('series:last', {})
+
+    # -- the Pi's clock (pi_clock.py says what is wrong; this moves it) ------------------------
+    def look_at_clock(self, now):
+        """Put aside what a wrong clock stamped, or give back what a clock that was right all along did. Returns the
+        time after which everything noted is wrong, or None. Nothing is deleted: a row leaves one table for the other
+        in one transaction."""
+        c, self.until = self.clock, now
+        before = c.state.get('stretch')
+        c.check(now)
+        if c.give_back is not None:
+            self._give_back(c.give_back)
+        if c.wrong_after is not None:
+            self._put_aside(c.left, c.wrong_after)
+        if c.left is not None or (c.stretch != before and c.give_back is None):
+            # The next live reading is written again, even when it did not change: the last one is in a stretch kept apart
+            # (wrong, just begun, or left open by a start that ended before its clock was set).
+            self.last = {}
+            self.store.put('series:last', self.last)
+        return c.wrong_after
+
+    def _put_aside(self, stretch, now):
+        """Every row stamped later than now, and the backfill's notes of that time (those days are read again)."""
+        for recs in self.days.values():
+            for day in [d for d, rec in recs.items() if rec.get('at', 0) > now]:
+                recs.pop(day)
+        with self.db:
+            self.db.execute('INSERT OR IGNORE INTO set_aside SELECT ?, entity, t, v, s FROM pts WHERE t > ?', (stretch, now))
+            self.db.execute('INSERT OR IGNORE INTO set_aside SELECT ?, ?, t, v, NULL FROM psi WHERE t > ?',
+                            (stretch, RO_PRESSURE, now))
+            self.db.execute('DELETE FROM pts WHERE t > ?', (now,))
+            self.db.execute('DELETE FROM psi WHERE t > ?', (now,))
+        self.store.put('history:days', self.days)
+
+    def _give_back(self, stretch):
+        """The clock was right: these readings are real. One that meets a real reading of the same time stays aside."""
+        with self.db:
+            for table, columns, mine in (('pts', 'entity, t, v, s', 'entity != ?'), ('psi', 't, v', 'entity = ?')):
+                self.db.execute(f'INSERT OR IGNORE INTO {table} SELECT {columns} FROM set_aside WHERE stretch=? AND {mine}',
+                                (stretch, RO_PRESSURE))
+            self.db.execute('DELETE FROM set_aside AS a WHERE stretch=? AND (EXISTS (SELECT 1 FROM pts AS p WHERE '
+                            'p.entity=a.entity AND p.t=a.t AND p.v IS a.v AND p.s IS a.s) OR (a.entity=? AND EXISTS '
+                            '(SELECT 1 FROM psi AS p WHERE p.t=a.t AND p.v IS a.v)))', (stretch, RO_PRESSURE))
 
     # -- live -------------------------------------------------------------------------------
     def add_live(self, states, now):
         minute = int(now // 60 * 60)
         psi = number((states.get(RO_PRESSURE) or {}).get('state'), -5, 150)
-        rows = []
+        rows, marks = [], {}
         for key, spellings in sorted(SPELLINGS.items()):
             if key == RO_PRESSURE:
                 continue
@@ -162,13 +215,18 @@ class Series:
             value, word = as_point(state)
             mark = f'{value}|{word}'
             if self.last.get(key) != mark:
-                self.last[key] = mark
+                marks[key] = mark
                 rows.append((key, float(now), value, word))
         with self.db:
-            if psi is not None:
-                self.db.execute('INSERT OR REPLACE INTO psi VALUES (?,?)', (minute, psi))
-            self.db.executemany('INSERT OR REPLACE INTO pts VALUES (?,?,?,?)', rows)
-        if rows:
+            if self.clock.waiting:      # the time may be wrong: kept apart until the clock is known to be set
+                minutes_ = [] if psi is None else [(RO_PRESSURE, float(minute), psi, None)]
+                self.clock.aside(self.clock.stretch, rows + minutes_)
+            else:
+                if psi is not None:     # never over a reading already kept for that minute
+                    self.db.execute('INSERT OR IGNORE INTO psi VALUES (?,?)', (minute, psi))
+                self.db.executemany('INSERT OR REPLACE INTO pts VALUES (?,?,?,?)', rows)
+        if rows:            # noted only now: a change that could not be written is written the next minute
+            self.last.update(marks)
             self.store.put('series:last', self.last)
 
     # -- backfill -----------------------------------------------------------------------------
@@ -213,7 +271,7 @@ class Series:
                     raw = read(entity, start + n * step - LOOKBACK_S, start + (n + 1) * step)
                     if raw is None:
                         raise ValueError('READ_FAILED')
-                    got += changes(raw, entity)
+                    got += self.clock.right_only(changes(raw, entity))
                 per.append(sorted(set(got), key=lambda p: p[0]))
         except ValueError:
             for rec in recs:
@@ -243,14 +301,16 @@ class Series:
 
     # -- reading back ---------------------------------------------------------------------------
     def psi(self, since):
-        return [tuple(r) for r in self.db.execute('SELECT t, v FROM psi WHERE t >= ? ORDER BY t', (since,))]
+        return [tuple(r) for r in self.db.execute('SELECT t, v FROM psi WHERE t >= ? AND t <= ? ORDER BY t',
+                                                        (since, self.until))]
 
     def points(self, entity, since):
         """Change points of one series (by its original id), with the point held at `since` first."""
         key = CANONICAL.get(entity, entity)
         held = self.db.execute('SELECT t, v, s FROM pts WHERE entity=? AND t < ? ORDER BY t DESC LIMIT 1',
                                (key, since)).fetchall()
-        rows = self.db.execute('SELECT t, v, s FROM pts WHERE entity=? AND t >= ? ORDER BY t', (key, since)).fetchall()
+        rows = self.db.execute('SELECT t, v, s FROM pts WHERE entity=? AND t >= ? AND t <= ? ORDER BY t',
+                               (key, since, self.until)).fetchall()
         return [tuple(r) for r in held + rows]
 
     def report(self, now):
@@ -259,15 +319,28 @@ class Series:
                   for s in ('DONE', 'EMPTY', 'FAILED')}
         return {'status': 'BACKFILLING' if waiting else 'KEEPING', 'entity_days_waiting': waiting, **counts,
                 'psi_minutes': self.db.execute('SELECT COUNT(*) FROM psi').fetchone()[0],
-                'points': self.db.execute('SELECT COUNT(*) FROM pts').fetchone()[0]}
+                'points': self.db.execute('SELECT COUNT(*) FROM pts').fetchone()[0],
+                'clock': self.clock.report(), 'kept_days': self.kept.state}
+
+    def due(self, now):
+        """[(day, start, book)] for every whole local day older than KEEP_DAYS that still has rows here or an entry in
+        the backfill day book, oldest first."""
+        cutoff = local_midnight(local_day(now - KEEP_DAYS * 86400))
+        days = {local_day(t) for (t,) in self.db.execute('SELECT t FROM pts WHERE t < ? UNION SELECT t FROM psi WHERE t < ?',
+                                                         (cutoff, cutoff))}
+        days |= {day for recs in self.days.values() for day in recs if local_midnight(day) < cutoff}
+        return [(day, local_midnight(day), {e: recs[day] for e, recs in sorted(self.days.items()) if day in recs})
+                for day in sorted(days)]
 
     def prune(self, now):
-        cut = now - KEEP_DAYS * 86400
-        with self.db:
-            self.db.execute('DELETE FROM psi WHERE t < ?', (cut,))
-            self.db.execute('DELETE FROM pts WHERE t < ?', (cut,))
-        oldest = local_day(cut)
+        """Keep the days older than KEEP_DAYS for good, and only then clear them here (kept_days.py). A day that could
+        not be kept stays, rows and book entries both. After a jump of more than two days it waits a week: a clock far
+        ahead would take days away that are not old."""
+        if not self.clock.calm(now):
+            return
+        done = self.kept.run(self.due(now), now)
         for recs in self.days.values():
-            for day in [d for d in recs if d < oldest]:
-                recs.pop(day)
-        self.store.put('history:days', self.days)
+            for day in done:
+                recs.pop(day, None)
+        if done:
+            self.store.put('history:days', self.days)

@@ -273,19 +273,23 @@ being down, or a network or power outage ends, the **Maintenance** page (sidebar
 - how long it lasted;
 - the likely cause and how sure it is (planned update or restart, power cut with the UPS running
   out, unexpected reboot, crash with the last error lines, network only, or "could not tell");
-- a checklist (smoke/CO sensors first, UPS recharging, thermostat, Sense, solar);
+- a checklist (smoke/CO sensors first, UPS recharging, thermostat, Sense, solar). From 0.9.78 the smoke/CO line says
+  "a detector is not reporting (not an alarm)" when Home Assistant's own check (`binary_sensor.smoke_co_detector_not_reporting`)
+  says so, and "no answer yet about whether every detector reports" when that check itself cannot be read. Neither
+  ever sends an alarm or an urgent message;
 - what to do, and the earlier outages.
 
 You also get one notification on your phone once the internet is back. Short planned restarts,
 such as a Deployer install, are only shown on the page. If the smoke/CO sensors are still not
 back after 15 minutes, every phone in `safety_notify_services` gets an urgent notification.
 Tap **Got it** on the page when you have read it. It only reads; it never fixes or restarts anything.
+This report comes after the event. While Home Assistant is still silent, the off-site ping below tells you (from 0.9.78).
 
 **Scout jobs** (proposed by the House Brain AI, each needs your approval):
 
 | Job | What happens |
 |---|---|
-| Run the Scout once | The Inventory Scout lists your Apps and sends the list to the Maintenance Broker. |
+| Run the Scout once | The Inventory Scout lists your Apps (short ids, versions, state; no names and no settings) and sends the list to your own Maintenance Broker. From 0.9.78 only the exact address of your Broker is accepted. |
 | Rotate the Scout key | A new key is made here (only its fingerprint leaves this Home Assistant). The Scout switches to it only after the Broker already accepts it, so it never stops working. |
 | Check the Broker (0.5.3, no approval) | Reads the Broker's public health page and reports its version. Nothing is sent, started or changed. |
 | Install a House Brain App source (0.7.4, one approval) | See "One-tap install of a House Brain App" below. |
@@ -576,6 +580,21 @@ Assistant notification:
 | `liveness_url`, `liveness_key` | Optional off-site "still alive" ping to your own liveness Worker (both or neither; empty = off). The key is a password field. |
 | `liveness_interval_minutes` | How often the ping is sent (2–30, default 2; the Worker's free tier allows about 1,000 writes a day). |
 
+**What the "still alive" ping says (from 0.9.78).** A time, a counter and one yes or no: does Home Assistant answer. The
+Worker then tells two faults apart:
+
+| What happens | What reaches your phone |
+|---|---|
+| The Pi, the power or the internet is gone | "Home not reachable" after 10 to 20 minutes (as before) |
+| The Pi runs, Home Assistant does not answer | "Home Assistant not responding" after about 15 to 25 minutes, once; "responding again" when it is back |
+| Home Assistant restarts and is back within 15 minutes | nothing |
+| An update or a restore of Home Assistant is running (started here or anywhere else) | nothing for up to 90 minutes; after that the same message, 15 to 25 minutes later |
+| The Supervisor does not answer either | nothing for 15 minutes (it may be updating itself), then as for a hang |
+
+While it says nothing about Home Assistant, the App sends the old form of the ping, which has no yes or no in it. If the
+Worker is an older one that refuses the new form, the App sends the old form for a day and then tries again, so "home
+not reachable" always keeps working. The message about a long update cannot say yet that an update is the reason.
+
 To pause everything: set `update_mode` to `ask` and simply do not approve, or stop this App.
 
 ## Approvals
@@ -676,7 +695,9 @@ Your decision of 2026-11-08: updates should not freeze when the paid AI chats ar
 - **Tier B, the weekly batch (from 0.9.57):** minor and major App updates, HACS integrations, Core x.y.1+ and the
   OS join one batch that **installs Saturday 03:00 unless you tap Hold**. You get one phone message when the batch
   forms (Approve = fine, Reject = Hold one week) and one reminder Friday evening; the Maintenance page lists each
-  item with its install day, and you can still Approve or Decline any single item there. On Saturday each item is
+  item with its install day, and you can still Approve or Decline any single item there. From 0.9.78 an unanswered
+  weekly message on the page always lists what will really install: an update that failed here before, that you
+  declined or that is on hold leaves it at the next check (about a minute). On Saturday each item is
   installed only on a clean evidence card checked right then; one that is not clean waits for the next batch.
 - **Tier C, your tap only, never automatic:** device firmware, radio Apps (Z-Wave, Zigbee, Matter, Thread, Bluetooth,
   ESPHome), Apps that control equipment, Core `.0` releases and every beta or pre-release. A pre-release never rings
@@ -740,7 +761,9 @@ problem (10 compared, 80 %). Each tier has its own share of the free daily allow
 the Companion refuses or a share is spent, the rules keep working alone for the rest of the day. Whatever the model
 cannot settle goes on a short "Needs you" list in the morning summary instead of waiting as a stalled review; the
 reviewer watchdog speaks up when a problem has had no review of any kind for 26 hours, or when the internal reviewer
-has not answered for 6 hours while problems waited.
+has not answered for 6 hours while problems waited. From 0.9.78 that message names the true reason and what fixes it
+(the allowance is used up, the Companion refuses the house's data, the kill switch, the key, no answer, or a code
+nobody has explained yet), and it changes when the reason changes.
 
 
 - **Closed rules answer the obvious problems at once, for free.** An internet blip and its parts, several devices of
@@ -1122,6 +1145,21 @@ The status sensor `sensor.house_brain_maintenance_status` carries the same list:
 `waiting_updates` (up to 10: kind `app`/`core`/`os`, slug for Apps, version, `asked_at`, `next_reask_at` in UTC,
 state). Until 0.6.6 `pending_updates` was always 0.
 
+From 0.9.78 it also carries eight small values for a session that can only read (counts, times and codes, never a log
+message or an App name; a value that is not known is empty):
+
+| Attribute | Meaning |
+|---|---|
+| `log_moves_open`, `log_moves_other` | Open problems, and entries in the other lists, moved to their lasting name since 0.9.74 (counted from this App's own audit file) |
+| `log_lines_known` | Log lines the name memory holds now |
+| `log_moves_last` | When the last move was (UTC) |
+| `scout_last_result` | `pass` or `failed`: the Inventory Scout's last run, whoever started it |
+| `scout_last_count` | How many Apps it listed (only after a pass) |
+| `scout_last_reason` | Its reason code (only after a failure) |
+| `scout_last_at` | When it ran (UTC) |
+
+The Scout's result is read from its own log at most once an hour, and only for the time since the Pi last started.
+
 ## GitHub connection (no token to renew) — from 0.6.3
 
 Open the Maintenance page and tap **GitHub connection** at the bottom. From 0.6.6 it takes three taps, also on
@@ -1293,6 +1331,21 @@ morning summary (no phone message of its own; the usual one push after 7 days op
 archive folder's own records (`index.json` and the last 40 days' `.meta.json`, re-read only when `index.json`
 changes), lists the first 5 names per day, and leaves by itself after the next night with no gap or once the newest
 night is more than 48 hours old. A night when Home Assistant's current values could not be read has its own title.
+
+**From 0.9.78:**
+
+- **Hourly statistics are kept too.** Each day's file also holds that day's hourly long-term statistics (lines with
+  `"p": "hour"`, next to the 5-minute lines with `"p": "5minute"`). Home Assistant keeps those for ever, but only in its
+  one database. Before the day is finished, the App rebuilds the hourly series from the file alone and compares them with
+  a second read from Home Assistant; the day's `.meta.json` has the result (`hourly_check`) and the night's log line says
+  how many series match. Day files from before 0.9.78 stay as they are; they have no hourly lines.
+- **A partial day is marked.** Home Assistant answers a full day with every sensor's value at the start of the day. If
+  the first value of the whole house comes more than an hour later, its history database was new that day. The day's
+  record gets `partial_day` (first value, hours covered, days before it without any copy), `index.json` gets
+  `"partial": true`, and one warning stands in the problem list until the next whole night. No steady sensor is copied from
+  the day before on such a day: "no history" then means "not known". What it does not see: a gap in the middle of a day.
+- **Cost:** about 20 more reads a night for the copy and 20 for the check, and well under 1 MB a day (measured on this
+  Pi on 2026-10-24: 1,001 series, 19,717 hourly rows, against 232,805 five-minute rows already kept).
 
 ## Reading this App's own audit record (AUDIT_LOOKUP) and the summary timing line — from 0.9.63
 

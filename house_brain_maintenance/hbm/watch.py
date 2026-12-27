@@ -32,6 +32,7 @@ from . import digest as DG
 from . import autofix as AF
 from . import devicekeys as DK
 from . import logkeys as LK                             # 0.9.74: stable log error keys
+from . import readback as RB                            # 0.9.78: counts a read-only session can see
 from . import retired as RT
 from . import reauth as RA
 from . import problems as PR
@@ -360,6 +361,10 @@ class Watcher:
         if moved or others:
             self.j.audit("log", "LOG_KEYS_MIGRATED", open=moved, other=others,
                          examples=[f"{o[:80]} -> {n[:80]}" for o, n in list(aliases.items())[:3]])
+            try:                                         # 0.9.78 (MB-FABRIC-47): the counts for the status sensor
+                RB.note_moves(self.j, moved, others, time.time())
+            except (OSError, ValueError):                # visibility only: the move itself is done and audited
+                pass
         return moved
 
     def _device_findings(self, st: dict, now: float, failed: list[str]) -> list[I.Finding]:
@@ -586,6 +591,11 @@ class Watcher:
                 # The cause was just found, or changed: tell the owner again with the new steps
                 # (at most once per REDIAGNOSE_SECONDS, so a flapping cause cannot spam the phone).
                 rec.update(diagnosis=diagnosis, diagnosed_at=now, alerted=False)
+            if f.key == PR.STALL_KEY:           # 0.9.78 (MB-FABRIC-240): the kept message names the reason of now
+                why = str(f.facts.get("reviewer_reason") or "")
+                if rec["alerted"] and rec.get("reviewer_reason") != why and self.messenger is not None:
+                    self.messenger.store.reword(self._parts(f))
+                rec["reviewer_reason"] = why
             if rec["alerted"] or (rec["polls"] < CONFIRM_POLLS and f.source not in FIRST_SIGHT_SOURCES):
                 continue
             if I.supervisor_busy(f):            # 0.9.41 F7: "Supervisor busy" is re-read after 10 min, then alerted
@@ -774,7 +784,11 @@ class Watcher:
             if since is not None:
                 waiting = len([k for k, r in st["open"].items() if isinstance(r, dict) and r.get("alerted") and not r.get("parent")
                                and self.problem_ai.get(k) is None and k not in self.free_lane.needs_you_keys()])
-                out = PR.internal_stalled(since, now, waiting)
+                try:
+                    why = self.free_lane.stall_reason()                      # 0.9.78 (MB-FABRIC-240): the true reason
+                except Exception:  # noqa: BLE001 - not known: the page says so
+                    why = ""
+                out = PR.internal_stalled(since, now, waiting, why)
         return out
 
     def _systems_ai_findings(self, findings: list[I.Finding], now: float, failed: list[str]) -> list[I.Finding]:

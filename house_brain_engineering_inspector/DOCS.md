@@ -1,6 +1,6 @@
 # House Brain Engineering Inspector
 
-Version 0.2.38. The house's read-only "eyes" for the owner's AI helpers.
+Version 0.2.39. The house's read-only "eyes" for the owner's AI helpers.
 
 ## What it does
 
@@ -16,6 +16,11 @@ read. The only thing it sends out is the snapshot, and only to the address in it
 - **Sensor values** (and a short, exact list of thermostat, weather, switch, light, helper and timer values). Which ones
   is decided by the owner-reviewed read rules, `contracts/house_brain_entity_read_policy.v1.json`. Never: people,
   phones, cameras, locks, alarms, presence, health data, location, or anything whose name or text looks private.
+- **Which House Brain Apps run** (from 0.2.39): `apps_running` and `apps_other` of `sensor.house_brain_family_status`. The
+  first names the Apps that run, the second every other App with one word (stopped, error, unknown and so on). Both come
+  from Systems AI's list, which Maintenance passes on at most every 30 minutes; `digest_at` says how old it is, and a
+  list older than two hours reads "not shown". Systems AI
+  itself, the Family Map and the pool bridge are not on that list.
 - **Up to 24 hours of changes** for a short list of sensors (at most 40).
 - **Bluetooth health:** the name, type and free slots of each scanner. No device addresses.
 - **Storage health** (read once an hour): operating system version, disk space, and whether Home Assistant calls the

@@ -59,7 +59,7 @@ import urllib.parse
 
 from . import issues as I, net
 from .github import RE_REPO
-from .histarchive import ARCHIVE_ROOT, PRESET, day_paths, days_between
+from .histarchive import ARCHIVE_ROOT, HOUR_PERIOD, PRESET, day_paths, days_between
 from .jobs import DONE, FAILED, REFUSED, Result
 
 SCHEMA = "house_brain_history_upload.v1"
@@ -206,7 +206,7 @@ def summarize(rows: list) -> dict:
 def build_copy(local_path: str) -> tuple[bytes, dict, dict]:
     """Re-encode one archived day: (scrubbed xz bytes, summary document, counts)."""
     counts = {"lines": 0, "entities": 0, "rows": 0, "statistics_ids": 0, "statistics_rows": 0,
-              "dropped_attribute_keys": 0, "redacted_values": 0}
+              "hourly_ids": 0, "hourly_rows": 0, "dropped_attribute_keys": 0, "redacted_values": 0}
     _SEEN.clear()                         # secrets registered since the last day count too
     comp = lzma.LZMACompressor(preset=PRESET)
     parts: list[bytes] = []
@@ -229,8 +229,9 @@ def build_copy(local_path: str) -> tuple[bytes, dict, dict]:
                 entities[str(obj["e"])] = summarize(rows)
             elif isinstance(obj, dict) and "st" in obj:
                 obj = {**obj, "r": clean(obj.get("r") or [], counts)}
-                counts["statistics_ids"] += 1
-                counts["statistics_rows"] += len(obj["r"])
+                kind = "hourly" if obj.get("p") == HOUR_PERIOD else "statistics"      # 0.9.78
+                counts[kind + "_ids"] += 1
+                counts[kind + "_rows"] += len(obj["r"])
             else:
                 obj = clean(obj, counts)
             counts["lines"] += 1
@@ -445,6 +446,7 @@ def prepare_day(root: str, day: str, prev_day: str | None = None,
             "left_out_private": local_meta.get("left_out_private"), "left_out_rules": local_meta.get("left_out_rules"),
             "carried_forward": local_meta.get("carried_forward"),
             "gone_since_previous_day": local_meta.get("gone_since_previous_day"), "entity_drop": drop,
+            "partial_day": local_meta.get("partial_day"), "hourly_check": local_meta.get("hourly_check"),
             "scrub": {"marker": MARKER, "dropped_keys": sorted(DROP_KEYS) + ["*" + s for s in DROP_SUFFIXES]},
             "uploaded_at": _iso(), "control_authority": "NONE"}
     meta_bytes = json.dumps(meta, indent=1, sort_keys=True).encode()
@@ -457,6 +459,8 @@ def prepare_day(root: str, day: str, prev_day: str | None = None,
             "rows": counts["rows"], "entities": counts["entities"], "at": meta["uploaded_at"]}
     if drop:
         info["entity_drop"] = {"kind": drop["kind"], "count": drop["count"]}
+    if meta["partial_day"]:
+        info["partial"] = True
     return files, info
 
 
@@ -468,7 +472,8 @@ def repo_index(rs: dict) -> dict:
                      "summary_dir": p["summary_dir"], "summary_index": p["summary_index"],
                      "summary_bytes": info.get("summary_bytes"), "summary_index_sha256": info.get("summary_index_sha256"),
                      "local_sha256": info.get("local_sha256"), "rows": info.get("rows"),
-                     "entities": info.get("entities"), "commit": info.get("commit")}
+                     "entities": info.get("entities"), "commit": info.get("commit"),
+                     **({"partial": True} if info.get("partial") else {})}
     return {"schema": SCHEMA + ".index", "days": days,
             "skipped": {d: v.get("reason") for d, v in sorted(rs["skipped"].items())},
             "summary_shards": SHARDS, "shard_rule": SHARD_RULE,
@@ -507,7 +512,13 @@ controls the house. Each day arrives as one commit.
     The first row of an entity carries all its attributes; later rows carry only what changed (`null` = removed).
     A line with `carried_from` is an entity whose value did not change all day: Home Assistant had already deleted
     its only saved row (it keeps 40 days), so its value from the day before is repeated at second 0.
-  - statistics lines: `{"st": statistic_id, "p": "5minute", "r": [rows as Home Assistant returns them]}`.
+  - statistics lines: `{"st": statistic_id, "p": "5minute", "r": [rows as Home Assistant returns them]}` and, for
+    days written by version 0.9.78 or later, the same with `"p": "hour"` (the hourly long-term statistics). Always
+    look at `p`: the two are the same measurements at two sizes, never to be added together.
+- A day marked `"partial": true` in `index.json` (`partial_day` in its meta) is not a whole day: Home Assistant's
+  history database began during it. What came before is not known; it is not "unchanged" and not zero.
+  `2026-12-21` is such a day too, but was written before days were marked: it begins at about 23:08 UTC, and its
+  lines with `carried_from` are not proof that a value stayed the same.
 - `days/YYYY/MM/YYYY-MM-DD.meta.json`: counts and both checksums: `local_sha256` (the file kept on the Pi) and
   `sha256` (this copy).
 
@@ -521,6 +532,9 @@ replaced by `[redacted]`. Every other value is exactly what Home Assistant recor
 Read in Python: `import lzma, json; [json.loads(l) for l in lzma.open(path)]` and
 `import gzip, json; json.load(gzip.open(path))`.
 """
+
+
+README_SHA = _sha(README.encode())       # 0.9.78: a changed README goes out with the next day's commit
 
 
 # -- runs ----------------------------------------------------------------------------------------------------------------
@@ -556,11 +570,11 @@ def run_upload(client: DataRepo, root: str, days: list[str] | None, max_days: in
             continue
         trial = {**rs, "days": {**rs["days"], day: info}}
         files["index.json"] = _index_bytes(trial)
-        if not rs["readme"]:
+        if rs["readme"] != README_SHA:
             files["README.md"] = README.encode()
         info["commit"] = client.commit_files(files, f"history: {day}")
         rs["days"][day] = info
-        rs["readme"] = True
+        rs["readme"] = README_SHA
         rs["index_dirty"] = False
         save_state(root, doc)
         uploaded.append(day)
@@ -569,11 +583,11 @@ def run_upload(client: DataRepo, root: str, days: list[str] | None, max_days: in
         total += sum(len(b) for b in files.values())
     if rs["index_dirty"]:                              # only skips since the last commit: one index-only commit
         files = {"index.json": _index_bytes(rs)}
-        if not rs["readme"]:
+        if rs["readme"] != README_SHA:
             files["README.md"] = README.encode()
         client.commit_files(files, "history: index")
         rs["index_dirty"] = False
-        rs["readme"] = True
+        rs["readme"] = README_SHA
         save_state(root, doc)
     facts = {"repo": client.repo, "uploaded": uploaded, "already_uploaded": len([d for d in wanted if d in rs["days"]])
              - len(uploaded), "skipped": skipped, "left_for_next_run": left, "not_archived": not_archived[:45],

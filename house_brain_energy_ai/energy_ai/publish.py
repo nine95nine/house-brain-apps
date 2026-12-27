@@ -38,6 +38,23 @@ def _cut(text):
     return text if len(text) <= MAX_CHARS else text[:MAX_CHARS - 1] + '…'
 
 
+def _causes(flip):
+    """0.1.14 (MB-FABRIC-216): the three house totals first, with each reading's age, then the devices as one count.
+    Nine names in a row were cut off at 255 characters, and the solar line was the part that went missing."""
+    causes = [str(c) for c in flip.get('causes') or []]
+    devices = [c for c in causes if c.startswith('detection:')]
+    ages = flip.get('ages') if isinstance(flip.get('ages'), dict) else {}
+    parts = []
+    for cause in sorted(c for c in causes if c not in devices):
+        age = ages.get(cause.split(' ')[0])
+        if isinstance(age, (int, float)) and not isinstance(age, bool):
+            cause += f' ({_num(age)} s old)' if age >= 0 else f' (dated {_num(-age)} s after the check)'
+        parts.append(cause)
+    if devices:
+        parts.append(f"{len(devices)} Sense device{'s' if len(devices) > 1 else ''} {devices[0].split(' ')[-1]}")
+    return ', '.join(parts) or 'cause not recorded'
+
+
 def _data_health(status):
     quality = status.get('data_quality') or {}
     issues = {k: v for k, v in quality.items() if k != 'status'} if isinstance(quality, dict) else {}
@@ -48,7 +65,7 @@ def _data_health(status):
     if done:
         last = done[-1]
         head += (f"; last flip {_clock(last['start'])} for {max(1, round((last['end'] - last['start']) / 60))} min: "
-                 + (', '.join(last.get('causes') or []) or 'cause not recorded'))
+                 + _causes(last))
     return head + (('; idle: ' + ', '.join(idle)) if idle else '')
 
 

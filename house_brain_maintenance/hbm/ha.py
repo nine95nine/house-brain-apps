@@ -205,6 +205,7 @@ RECOVERY_READ_ENTITIES = frozenset({
     "sensor.house_brain_network_wan_status", "sensor.ups_status_data", "sensor.ups_battery_charge",
     "binary_sensor.any_smoke_detected", "binary_sensor.any_co_detected", "climate.ecobee_thermostat",
     "sensor.sense_51446_l1_voltage", "sensor.enphase_solar_power_now",
+    "binary_sensor.smoke_co_detector_not_reporting",           # 0.9.78 (MB-HOME-44): shown, never an alarm
 })
 # 0.9.68 (owner improvement 4 of 2026-11-27, #454 7221878250): the weather inputs read before and after a GoveeLife
 # (Marketplace/HACS) update, read only, so a changed weather feed is reported next to the install result.

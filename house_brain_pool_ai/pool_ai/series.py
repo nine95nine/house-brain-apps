@@ -8,14 +8,20 @@ constant is idle, not missing. A gap (`unknown`/`unavailable`) is stored as a ga
 
 The backfill reads one series-day a minute, oldest day first, never today, for the listed series only;
 a failed read is retried at most 3 times (15, then 30 minutes apart) and never filled in.
+
+The learners read the last 45 days. An older day leaves `pts` only after a sealed copy of it, kept for good, was opened
+again (kept_days.py, 0.1.4).
 """
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .entities import GAP, HISTORY, number, token
+from .kept_days import KeptDays
+from .pi_clock import JUMP_S, PiClock
 
 ZONE = ZoneInfo('America/Phoenix')
 KEEP_DAYS = 45
+CLEAR_AFTER_S = KEEP_DAYS * 86400 + JUMP_S     # and as much later as a wrong clock may run ahead before `calm` sees it
 PURGE_DAYS = 40
 LOOKBACK_S = 3600
 MAX_TRIES = 3
@@ -91,7 +97,7 @@ def thin(rows):
 
 
 class Series:
-    def __init__(self, store):
+    def __init__(self, store, host=None):
         self.store = store
         self.db = store.db
         self.db.executescript('''
@@ -99,23 +105,57 @@ class Series:
                                           PRIMARY KEY (entity, t));
         ''')
         self.db.commit()
+        self.kept = KeptDays(store, 'house_brain_pool_ai', {'pts': ('entity', 't', 'v', 's')})
+        self.clock = PiClock(store, self.db.execute('SELECT MAX(t) FROM pts').fetchone()[0], host)
+        self.until = float('inf')       # a learner never reads past the present time (set each cycle)
         self.days = store.get('history:days', {})
         self.last = store.get('series:last', {})
 
+    # -- the Pi's clock (pi_clock.py says what is wrong; this moves it) ------------------------
+    def look_at_clock(self, now):
+        """Put aside what a wrong clock stamped, or give back what a clock that was right all along did (0.1.4,
+        MB-FABRIC-231). Nothing is deleted: a row leaves one table for the other in one transaction."""
+        c, self.until = self.clock, now
+        before = c.state.get('stretch')
+        c.check(now)
+        if c.give_back is not None:
+            with self.db:       # the clock was right: a reading that meets a real one of the same time stays aside
+                self.db.execute('INSERT OR IGNORE INTO pts SELECT entity, t, v, s FROM set_aside WHERE stretch=?', (c.give_back,))
+                self.db.execute('DELETE FROM set_aside AS a WHERE stretch=? AND EXISTS (SELECT 1 FROM pts AS p WHERE '
+                                'p.entity=a.entity AND p.t=a.t AND p.v IS a.v AND p.s IS a.s)', (c.give_back,))
+        if c.wrong_after is not None:
+            for recs in self.days.values():     # days read from the recorder on the wrong clock are read again
+                for day in [d for d, rec in recs.items() if rec.get('at', 0) > now]:
+                    recs.pop(day)
+            with self.db:
+                self.db.execute('INSERT OR IGNORE INTO set_aside SELECT ?, entity, t, v, s FROM pts WHERE t > ?', (c.left, now))
+                self.db.execute('DELETE FROM pts WHERE t > ?', (now,))
+            self.store.put('history:days', self.days)
+        if c.left is not None or (c.stretch != before and c.give_back is None):
+            # The next live reading is written again, even when it did not change: the last one is in a stretch kept apart
+            # (wrong, just begun, or left open by a start that ended before its clock was set).
+            self.last = {}
+            self.store.put('series:last', self.last)
+        c.save()
+
     # -- live -------------------------------------------------------------------------------
     def add_live(self, states, now):
-        rows = []
+        rows, marks = [], {}
         for entity in sorted(HISTORY):
             if entity not in states:
                 continue
             value, word = as_point(states[entity].get('state'))
             mark = f'{value}|{word}'
             if self.last.get(entity) != mark:
-                self.last[entity] = mark
+                marks[entity] = mark
                 rows.append((entity, float(now), value, word))
         with self.db:
-            self.db.executemany('INSERT OR REPLACE INTO pts VALUES (?,?,?,?)', rows)
-        if rows:
+            if self.clock.waiting:      # the time may be wrong: kept apart until the clock is known to be set
+                self.clock.aside(self.clock.stretch, rows)
+            else:
+                self.db.executemany('INSERT OR REPLACE INTO pts VALUES (?,?,?,?)', rows)
+        if rows:            # noted only now: a change that could not be written is written the next minute
+            self.last.update(marks)
             self.store.put('series:last', self.last)
 
     # -- backfill -----------------------------------------------------------------------------
@@ -151,7 +191,7 @@ class Series:
             raw = read(entity, start - LOOKBACK_S, end)
             if raw is None:
                 raise ValueError('READ_FAILED')
-            got = changes(raw, entity)
+            got = self.clock.right_only(changes(raw, entity))
         except ValueError:
             rec.update(status='FAILED', at=int(now))
             self.store.put('history:days', self.days)
@@ -176,7 +216,8 @@ class Series:
         """Change points (t, value, word) of one series, with the point held at `since` first."""
         held = self.db.execute('SELECT t, v, s FROM pts WHERE entity=? AND t < ? ORDER BY t DESC LIMIT 1',
                                (entity, since)).fetchall()
-        rows = self.db.execute('SELECT t, v, s FROM pts WHERE entity=? AND t >= ? ORDER BY t', (entity, since)).fetchall()
+        rows = self.db.execute('SELECT t, v, s FROM pts WHERE entity=? AND t >= ? AND t <= ? ORDER BY t',
+                               (entity, since, self.until)).fetchall()
         return [tuple(r) for r in held + rows]
 
     def between(self, entity, since, until):
@@ -184,7 +225,7 @@ class Series:
         held = self.db.execute('SELECT t, v, s FROM pts WHERE entity=? AND t < ? ORDER BY t DESC LIMIT 1',
                                (entity, since)).fetchall()
         rows = self.db.execute('SELECT t, v, s FROM pts WHERE entity=? AND t >= ? AND t < ? ORDER BY t',
-                               (entity, since, until)).fetchall()
+                               (entity, since, min(until, self.until))).fetchall()
         return [tuple(r) for r in held + rows]
 
     def report(self, now):
@@ -192,14 +233,21 @@ class Series:
         counts = {s: sum(r.get('status') == s for recs in self.days.values() for r in recs.values())
                   for s in ('DONE', 'EMPTY', 'FAILED')}
         return {'status': 'BACKFILLING' if waiting else 'KEEPING', 'entity_days_waiting': waiting, **counts,
-                'points': self.db.execute('SELECT COUNT(*) FROM pts').fetchone()[0]}
+                'points': self.db.execute('SELECT COUNT(*) FROM pts').fetchone()[0],
+                'clock': self.clock.report(), 'kept_days': self.kept.state}
 
     def prune(self, now):
-        cut = now - KEEP_DAYS * 86400
-        with self.db:
-            self.db.execute('DELETE FROM pts WHERE t < ?', (cut,))
-        oldest = local_day(cut)
+        """Keep the oldest day the learners no longer read for good, and only then clear it here (kept_days.py), one day
+        a run. A day that could not be kept stays, its rows and its entries in the backfill's day book both."""
+        if not self.clock.calm(now):
+            return          # the clock moved ahead by days: nothing is cleared by age until a week has shown it is right
+        books = {}
+        for entity, recs in sorted(self.days.items()):
+            for day, rec in recs.items():
+                books.setdefault(day, {})[entity] = rec
+        done = self.kept.run(now - CLEAR_AFTER_S, books, now)
         for recs in self.days.values():
-            for day in [d for d in recs if d < oldest]:
-                recs.pop(day)
-        self.store.put('history:days', self.days)
+            for day in done:
+                recs.pop(day, None)
+        if done:
+            self.store.put('history:days', self.days)

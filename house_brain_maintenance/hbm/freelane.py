@@ -158,7 +158,8 @@ def _doc(raw) -> dict:
            # 0.9.50: the tier split, the trust table, the needs_you list, the last success and the rules-only mark
            "neurons_easy": int(doc.get("neurons_easy") or 0), "neurons_hard": int(doc.get("neurons_hard") or 0),
            "trust": doc.get("trust") if isinstance(doc.get("trust"), dict) else {},
-           "needs_you": {}, "ok_at": float(doc.get("ok_at") or 0), "rules_only_since": float(doc.get("rules_only_since") or 0)}
+           "needs_you": {}, "ok_at": float(doc.get("ok_at") or 0), "rules_only_since": float(doc.get("rules_only_since") or 0),
+           "fail_why": re.sub(r"[^A-Za-z0-9_]", "", str(doc.get("fail_why") or ""))[:40]}   # 0.9.78 MB-FABRIC-240
     out["drafts"] = {k: v for k, v in out["drafts"].items() if isinstance(v, dict) and PR.RE_KEY.fullmatch(str(k))}
     raw_ny = doc.get("needs_you") if isinstance(doc.get("needs_you"), dict) else {}
     for k, v in list(raw_ny.items())[:MAX_NEEDS_YOU]:
@@ -541,7 +542,7 @@ class FreeLane:
                 continue                                                # 0.9.32: its last answer was unreadable; later
             earlier = self.reviews.cloud_before(key)                # the cloud's older word on this key, for context
             if not budget_left(doc, tier):
-                doc["last_reason"] = "daily_budget_used"
+                doc["last_reason"] = doc["fail_why"] = "daily_budget_used"
                 doc["rules_only_since"] = now                           # 0.9.50: spent means rules only today
                 self.j.audit("free_review", "FREE_REVIEW_RULES_ONLY", tier=tier, reason="daily_budget_used")
                 break
@@ -549,7 +550,7 @@ class FreeLane:
             out = self.ask(key, rec, earlier, tier, RU.episodes(recur, key, now))
             doc["last_at"] = now
             if "error" in out:
-                doc["last_reason"] = out["error"]
+                doc["last_reason"] = doc["fail_why"] = out["error"]
                 doc["last_shape"] = out.get("shape") or {}                 # 0.9.32: what came back, never the text
                 self.j.audit("free_review", "FREE_REVIEW_FAILED", key=key, reason=out["error"])
                 if out["error"].startswith("bad_answer") or out["error"] == "REVIEW_UNPARSED":
@@ -561,6 +562,7 @@ class FreeLane:
             doc["neurons"] += out["neurons"]
             doc["neurons_hard" if tier == "hard" else "neurons_easy"] += out["neurons"]
             doc["last_reason"] = "ok"
+            doc["fail_why"] = ""
             doc["last_shape"] = {}
             doc["ok_at"] = now
             family = family_of(key, rec)
@@ -603,6 +605,18 @@ class FreeLane:
         waiting = [k for k, rec, _ in candidates(open_recs, self.reviews, now) if self.reviews.get(k) is None
                    and k not in doc["needs_you"] and k not in doc["drafts"]]
         return since if waiting else None
+
+    def stall_reason(self) -> str:
+        """0.9.78 (MB-FABRIC-240): the last reason code the internal reviewer failed with ("" when none is known).
+        ``last_reason`` alone says "rules_only" from the next run on. Before this version stored it, the update
+        reviews' last reason names it (the same Companion, asked every hour)."""
+        doc = self._load()
+        if doc["fail_why"]:
+            return doc["fail_why"]
+        if doc["last_reason"] not in ("", "ok", "rules_only"):
+            return doc["last_reason"]
+        other = str(self.update_lane.status().get("last_reason") or "") if self.update_lane is not None else ""
+        return "" if other in ("ok", "no_source") else other
 
     def rule_drafts(self, open_recs: dict, doc: dict) -> list[tuple[str, dict, dict]]:
         """0.9.42: rule verdicts (``hbm/rules.py``, stored by the Watcher as reviews with ``source: rule``) of open

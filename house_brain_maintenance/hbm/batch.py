@@ -203,6 +203,9 @@ class Batch:
         doc = self._load()
         if item in doc["skipped"]:
             return "skipped by you (weekly batch); not asked again"
+        if item not in doc["items"]:            # 0.9.78 (MB-FABRIC-241): never a date for what is not on the list
+            return ("tried in the weekly batch; not installed by itself again; decide it on the Maintenance page"
+                    if item in doc["done"] else "not on this week's list; decide it on the Maintenance page")
         return (f"weekly batch: installs {when(doc['install_at'], self.localtime)} unless you tap Hold, or decide it "
                 "now on the Maintenance page")
 
@@ -235,15 +238,35 @@ class Batch:
     def _lines(self, doc: dict) -> list[str]:
         return [f"- {it['name']} {it['from']} -> {it['to']}" for it in list(doc["items"].values())[:MAX_ITEMS]]
 
-    def _announce(self, doc: dict, now: float, *, reminder: bool) -> None:
-        title = "Maintenance: weekly updates" + (" (reminder)" if reminder else "")
+    def _rid(self, doc: dict, reminder: bool) -> str:
+        return f"batch-{time.strftime('%Y-%m-%d', self.localtime(doc['install_at']))}" + ("-r" if reminder else "")
+
+    def _ask_text(self, doc: dict, rid: str) -> str:
+        """The phone ask, and (0.9.78) the same words on the Maintenance page while nobody has answered it."""
         lines = [f"{len(doc['items'])} update{'s' if len(doc['items']) != 1 else ''} install by themselves on "
                  f"{when(doc['install_at'], self.localtime)} unless you tap Hold:", *self._lines(doc), "",
                  "Each one is checked again right before it installs (release age, Home Assistant alerts, held "
                  "boards, new issues on GitHub, this house's own history); anything red waits.",
                  "Approve = as planned. Reject = Hold the whole batch one week. No answer = as planned.",
                  "On the Maintenance page you can Approve or Decline each one on its own."]
-        rid = f"batch-{time.strftime('%Y-%m-%d', self.localtime(doc['install_at']))}" + ("-r" if reminder else "")
+        return "\n".join(lines) + f"\n\nRequest: {rid}"
+
+    def page_asks(self) -> dict[str, str]:
+        """0.9.78 (MB-FABRIC-241): ``BATCH:<request id>`` -> the words an unanswered weekly ask may still show. Until
+        0.9.77 the page kept the words of the moment of the ask for a week: "installs by themselves on Saturday" for
+        Home Assistant 2026.12.3 long after its row was settled BLOCKED_HERE. The rows are settled first (blocked,
+        declined, installed, replaced), so the list is what would really install. Empty (nothing left, the week
+        held, the window over) means the ask leaves the page."""
+        if not self.s.dry_run:
+            self.reconcile()
+        doc = self._load()
+        if not doc["items"] or not doc["install_at"] or self.clock() >= doc["install_at"] + WINDOW_HOURS * 3600:
+            return {}
+        return {f"{STAGE}:{rid}": self._ask_text(doc, rid) for rid in (self._rid(doc, False), self._rid(doc, True))}
+
+    def _announce(self, doc: dict, now: float, *, reminder: bool) -> None:
+        title = "Maintenance: weekly updates" + (" (reminder)" if reminder else "")
+        rid = self._rid(doc, reminder)
         doc["reminded_at" if reminder else "announced_at"] = now
         self._save(doc)
         try:
@@ -253,7 +276,7 @@ class Batch:
         self.j.audit(rid, "BATCH_ANNOUNCED", items=len(doc["items"]), reminder=reminder, install_at=doc["install_at"])
         try:
             decision = self.ask(self.ha, self.s.notify_service, self.s.owner_user_id, stage=STAGE, title=title,
-                                message="\n".join(lines) + f"\n\nRequest: {rid}", timeout=self.s.approval_timeout,
+                                message=self._ask_text(doc, rid), timeout=self.s.approval_timeout,
                                 require_auth=self.s.require_auth, board=self.s.board, open_url=self.s.open_url,
                                 should_stop=getattr(self.s, "should_stop", None))
         except Exception:  # noqa: BLE001 - no phone: the batch stays as planned

@@ -88,6 +88,15 @@ class Ledger:
             self._prune(now)
             self.store.put('regret:index', self.index)
 
+    def clock_put_back(self, now, keep):
+        """0.3.2: days counted on a clock that ran ahead are kept apart (pi_clock.py) and leave the ledger."""
+        for day in [d for d in self.days if d > local_day(now)]:
+            keep('regret-day:' + day, now, self.days[day])
+            self.days.pop(day)
+            self.store.put('regret:day:' + day, {})
+        self.index = [d for d in self.index if d <= local_day(now)]
+        self.store.put('regret:index', self.index)
+
     def _prune(self, now):
         # Only days older than the window go; a clock that stepped back never removes newer days.
         # 0.3.1 (A5, A8): a day is emptied only after its sealed copy was read back, and never after a clock jump.

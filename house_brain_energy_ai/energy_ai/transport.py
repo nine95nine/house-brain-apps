@@ -21,6 +21,7 @@ class HAClient:
         self.token=token
         self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
         self.calls=0
+        self.read_at=None
 
     def request(self, path, payload=None):
         allowed=path=="/states" or re.fullmatch(r"/states/sensor\.house_brain_energy_ai_[a-z0-9_]+",path)
@@ -56,7 +57,9 @@ class HAClient:
         return rows
 
     def states(self):
+        self.read_at=None
         result=self.request("/states")
+        self.read_at=time.time()       # 0.1.14: every reading in the reply is older than this moment
         if not isinstance(result,list):
             raise ValueError("STATE_LIST_REQUIRED")
         return {r["entity_id"]:r for r in result if isinstance(r,dict) and "entity_id" in r}

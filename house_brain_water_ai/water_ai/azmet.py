@@ -22,6 +22,7 @@ import ssl
 import urllib.error
 import urllib.request
 
+from .pi_clock import elapsed
 from .series import ZONE
 
 HOST = 'api.azmet.arizona.edu'
@@ -202,7 +203,7 @@ class Weather:
                     continue
                 if self.state['tries'].get(station, 0) >= TRIES_PER_NIGHT:
                     continue
-                if now - self.state['tried_at'].get(station, 0) < RETRY_S:
+                if not elapsed(now, self.state['tried_at'].get(station, 0), RETRY_S):
                     continue
                 return station, first_recent, 'recent'
         target = today - timedelta(days=WINDOW_DAYS + CATCH_UP_DAYS)
@@ -213,7 +214,7 @@ class Weather:
             earliest = date.fromisoformat(reach.get(station, first_recent))
             if earliest <= target:
                 continue
-            if now - self.state['tried_at'].get('catch:' + station, 0) < RETRY_S:
+            if not elapsed(now, self.state['tried_at'].get('catch:' + station, 0), RETRY_S):
                 continue
             return station, (earliest - timedelta(days=WINDOW_DAYS)).isoformat(), 'catch_up'
         return None

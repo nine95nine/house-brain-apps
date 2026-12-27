@@ -155,6 +155,30 @@ class Inbox:
                 self._save()
         return dropped
 
+    def has_missed(self, stage: str) -> bool:
+        with self._lock:
+            self._expire()
+            return any(k.split(":", 1)[0] == stage for k in self._missed)
+
+    def refresh(self, stage: str, current: dict[str, str]) -> tuple[int, int]:
+        """0.9.78 (MB-FABRIC-241): unanswered asks of one ``stage`` say what is true now: one whose
+        ``<stage>:<request id>`` is in ``current`` gets those words, any other leaves the page. When it was asked,
+        since when it waits and when it expires stay as they are. Returns (left the page, words changed)."""
+        gone = changed = 0
+        with self._lock:
+            self._expire()
+            for k in [k for k in self._missed if k.split(":", 1)[0] == stage]:
+                text = current.get(k.split("|", 1)[0])
+                if text is None:
+                    del self._missed[k]
+                    gone += 1
+                elif self._missed[k].get("message") != text[:900]:
+                    self._missed[k]["message"] = text[:900]
+                    changed += 1
+            if gone or changed:
+                self._save()
+        return gone, changed
+
     def drain_log(self) -> list[dict]:
         """0.9.35: the page decisions made since the last drain (oldest first), consumed."""
         with self._lock:

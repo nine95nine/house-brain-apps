@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.3.77 — 2026-12-27: tells the truth after a power cut, and can tidy up old backups
+
+**What changed.** A power cut can take the Deployer's newest notes. It then looks for its own results on GitHub, and
+until now it read three of them wrong. A question you had simply missed was called "already done", although nothing was
+installed; now you are asked again. If a safety pause was on, it is back before anything else can run. And the message
+says in plain words what happened that time: installed, taken off again with Undo, refused, or you tapped Reject.
+There is also one new job for later: about 240 old backup copies in the packages folder can move into one dated archive
+folder. This update does not start it. It has to be filed first, and then it asks you once.
+
+**Why it helps you.** A missed update no longer disappears without a word, and a problem that needed your eyes cannot
+be skipped because the power went out. A missed question that you answered later with "Try again" is not asked, and not
+installed, a second time. The packages folder can become readable again, and no copy is lost.
+
+**Anything to watch.** Nothing on a normal day. If you ever get "paused again for safety", the message says which line
+to fill in under the app's Configuration after an AI chat has checked the files.
+The tidy-up copies and checks every file before the first old one is taken away, deletes nothing, restarts nothing, and
+leaves the backups that an Undo still needs where they are.
+
+<details><summary>Technical details</summary>
+
+- MB-FABRIC-236. `hbd/reported.py` reads all results of one change together: its own, those of its re-asks ("Re-ask of"
+  line) and of its Undo. Who may count is unchanged from 0.3.76: only unedited comments of this Deployer's own GitHub
+  App, only their fixed first lines. `TIMED_OUT` counts only when there is no other result; then the request is asked as
+  before. A read that stops half way after a missed ask is no answer: nothing is asked until the next check.
+- `FAILED_MANUAL` writes the freeze first and the ledger entry second. Every id the history does not know is looked up
+  before the first one is asked (25 per check), so no other request can run before a lost freeze is back. After a power
+  cut the ten newest known ids are looked up too, for a lost Undo or "Try again". A freeze that `clear_freeze_for`
+  already names is not set again.
+- `clear_freeze_for` with an install's id now also clears the freeze of that install's failed Undo. Before, that freeze
+  was named `<id>#undo`, which the Configuration page refuses, so it could not be cleared.
+- Every freeze is announced on the phone, not only the first one in the history's life.
+- A moved-history request is never looked up; its own path records what the restart applied.
+- MB-FABRIC-35, new closed request `house_brain_package_archive_request.v1` (`hbd/package_archive.py`). It names no path or
+  file. One name rule decides: a plain file directly in `/config/packages` ending in `.bak` or `.backup` plus at most four
+  digits. All are copied into `/config/.hbd_integrations/package_backups_<date>_<request id>` with an index of SHA-256
+  values and read back; only then are the originals removed. The approved list is kept in `/data`, so a power cut goes on
+  with the same list and no new ask. If Home Assistant's check complains afterwards, every file is put back.
+- For the lost results the ledger still gets only `REFUSED`; a comment never creates an approval, a success or a re-ask. No new option, port,
+  permission or stored field: 0.3.76 reads everything this version writes. Record
+  `docs/validation/DEPLOYER_0_3_77_DESIGN_REVIEW_2026-12-27.md`. Built on 0.3.76.
+
+</details>
+
 ## 0.3.76 — 2026-12-26: asks once more before an Undo
 
 **What changed.** "Undo this install" now opens a question first. It names the install, says when it was installed and

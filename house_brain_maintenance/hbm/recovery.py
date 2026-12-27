@@ -14,7 +14,8 @@ A background thread runs ``tick()`` every ``HEARTBEAT_SECONDS``:
 * shows the latest incidents on the Maintenance page and as a persistent notification, and pushes
   once when the internet is back. Short planned restarts are recorded but not pushed. A P0 check
   that stays in ATTENTION pushes to every ``safety_notify_services`` phone, once;
-* optionally sends a signed "still alive" ping to the owner's liveness Worker (off by default).
+* optionally sends a signed "still alive" ping to the owner's liveness Worker (off by default). 0.9.78 (MB-FABRIC-252):
+  it also says whether Home Assistant answers, so a hang on a healthy Pi reaches the owner's phone (``_core_word``).
 
 0.5.2 (owner "All of the above", 2026-10-05), still read-only:
 
@@ -45,7 +46,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import issues as I, net
-from .ha import (DEPLOYER_STATUS_ENTITY, FORENSICS_ENTITY, RECOVERY_NOTIFICATION_ID, RECOVERY_READ_ENTITIES,
+from .ha import (CORE_RESTORE_JOBS, DEPLOYER_STATUS_ENTITY, FORENSICS_ENTITY, RECOVERY_NOTIFICATION_ID, RECOVERY_READ_ENTITIES,
                  ForbiddenCall, HAError, HomeAssistant)
 
 LOG = logging.getLogger("hbm")
@@ -86,7 +87,21 @@ OUTAGE_CLASSES = frozenset({"ISP_OUTAGE", "UTILITY_POWER_OUTAGE", "LOCAL_LAN_FAU
 
 P0, P1, P2 = "P0", "P1", "P2"
 RECOVERED, PENDING, ATTENTION, NOT_OBSERVED = "RECOVERED", "PENDING", "ATTENTION", "NOT_OBSERVED"
+# 0.9.78 (MB-HOME-44): "a detector is not reporting" (binary_sensor.smoke_co_detector_not_reporting, MB-HOME-43). A
+# missing reading, never an alarm: both results are shown and recorded in plain words, and nothing acts on them (the
+# urgent push below asks for ATTENTION and nothing else). Home Assistant's own smoke/CO package sends its own message.
+NOT_REPORTING_ENTITY = "binary_sensor.smoke_co_detector_not_reporting"
+DETECTOR_SILENT = "a detector is not reporting"
+DETECTOR_UNKNOWN = "not known if every detector reports"
 LIVENESS_DOC = "liveness"           # read by the problem watch (0.5.1)
+# 0.9.78 (MB-FABRIC-252, issue #914): the ping's third fact, "does Home Assistant answer". The Worker sends its message
+# when every ping for 15 minutes said no (its default; its configuration sets no other). A silence on purpose therefore
+# sends the old ping, which says nothing about Home Assistant and starts the Worker's count again.
+CORE_UPDATE_JOB = "home_assistant_core_update"   # Supervisor job; its start/restart jobs are also its own rescue
+PLANNED_LIMIT = 5400.0           # an update or restore may stay silent this long (a restore took 40 minutes for 10 GB)
+UNKNOWN_LIMIT = 900.0            # the Supervisor does not answer either: a restart of it takes a few minutes
+TOLD_AFTER = 840.0               # from here on the Worker may have sent its message (15 minutes): never take it back
+OLD_PING_FOR = 86400.0           # the Worker refused the new ping: send the old one this long, then try again
 
 
 @dataclass(frozen=True)
@@ -97,12 +112,14 @@ class Check:
     deadline: float               # seconds after recovery before PENDING becomes ATTENTION
     label: str
     step: str
+    also: tuple[str, ...] = ()    # 0.9.78: read with it, judged by its own rule (eval_check)
 
 
 CHECKS: tuple[Check, ...] = (
     Check("SMOKE_CO_SENSORS", P0, ("binary_sensor.any_smoke_detected", "binary_sensor.any_co_detected"), 900,
           "Smoke/CO sensors reporting",
-          "Smoke/CO sensors are not reporting: open the Ring app and check the alarm base station is online."),
+          "Smoke/CO sensors are not reporting: open the Ring app and check the alarm base station is online.",
+          (NOT_REPORTING_ENTITY,)),
     Check("THERMOSTAT", P1, ("climate.ecobee_thermostat",), 900, "Thermostat online",
           "Thermostat offline: check its Wi-Fi. It keeps running its own schedule meanwhile."),
     Check("SENSE", P2, ("sensor.sense_51446_l1_voltage",), 900, "Sense energy monitor",
@@ -124,7 +141,7 @@ MESH_CHECKS: tuple[Check, ...] = (
 )
 MESH_PLATFORM = {"MESH_ZHA": "zha", "MESH_ZWAVE": "zwave_js", "MESH_MATTER": "matter"}
 READ_ENTITIES = frozenset({FORENSICS, DEPLOYER, NET_CLASS, NET_SUMMARY, NET_WAN, UPS_STATUS, UPS_CHARGE}
-                          | {e for c in CHECKS for e in c.entities})
+                          | {e for c in CHECKS for e in (*c.entities, *c.also)})
 assert READ_ENTITIES == RECOVERY_READ_ENTITIES  # noqa: S101 - the allowlist in ha.py is the single source
 
 RULE_TEXT = {
@@ -334,10 +351,17 @@ def eval_check(check: Check, states: dict[str, dict | None], since: float) -> st
             return NOT_OBSERVED
         return RECOVERED if "OL" in flags and pct >= 95.0 else PENDING
     rows = [states.get(e) for e in check.entities]
+    silent = (states.get(NOT_REPORTING_ENTITY) or {}).get("state") if NOT_REPORTING_ENTITY in check.also else "off"
     if all(r is None for r in rows):
-        return NOT_OBSERVED
+        return DETECTOR_SILENT if silent == "on" else NOT_OBSERVED
     if all(r is not None and r.get("state") not in ("unavailable", "unknown", None) for r in rows):
-        return RECOVERED
+        # 0.9.78 (MB-HOME-44): "no smoke, no CO" also reads clear while a detector is offline, so the check is only
+        # "back" when the house says every detector reports. The reporting sensor waits 10 minutes before it turns on.
+        if silent == "off":
+            return RECOVERED
+        if silent == "on":
+            return DETECTOR_SILENT
+        return DETECTOR_UNKNOWN if since > check.deadline else PENDING
     return ATTENTION if since > check.deadline else PENDING
 
 
@@ -351,6 +375,8 @@ def push_text(inc: dict) -> tuple[str, str]:
     cause = f"Likely: {inc['cause']} ({inc['confidence']} confidence)."
     need = [CHECK_LABELS.get(k, k) for k, v in inc.get("checks", {}).items() if v == ATTENTION]
     tail = f" {len(need)} check(s) need you: {', '.join(need)}." if need else ""
+    if DETECTOR_SILENT in inc.get("checks", {}).values():                      # 0.9.78 (MB-HOME-44): said, not acted on
+        tail += " A smoke/CO detector is not reporting (this is not an alarm)."
     return title, f"{head} {cause}{tail} Open Maintenance for details."[:900]
 
 
@@ -387,6 +413,7 @@ class Recovery:
         self._last_ping = 0.0
         self._ping_seq = int(self.st.get("ping_seq", 0))
         self._ping_failed_logged = 0.0
+        self._ping_word: bool | None = True     # 0.9.78: what the last ping said about Home Assistant
         self.ack_nonce = secrets.token_hex(12)
         self._ack_requested = False
         self._ack_lock = threading.Lock()      # short lock for the page thread (never held during I/O)
@@ -421,6 +448,10 @@ class Recovery:
         st.setdefault("mesh_baseline", None)    # mesh entities unavailable before the restart
         st.setdefault("ledger", [])
         st.setdefault("ledger_since", None)
+        # 0.9.78: the outage ping (kept, so an App restart in the middle of an outage changes nothing)
+        st.setdefault("ping_no_since", None)    # pings say "Home Assistant does not answer" since then
+        st.setdefault("ping_planned", False)    # an update or restore was seen in this silence
+        st.setdefault("ping_old_until", None)   # the Worker refused the new ping: the old one until then
         return st
 
     def _save(self) -> None:
@@ -519,6 +550,9 @@ class Recovery:
                     self.j.audit("recovery", "CORE_DOWN_SEEN")
                 # Core went away again while the report waited for this start's verdict: wait anew.
                 self.st["return_seen_at"] = None
+                # 0.9.78: before the reads below. On a hang each of them waits for its time limit, and a ping that
+                # comes too late would read as "home not reachable".
+                self._ping(now, False)
             else:
                 if self._down_count == 1 and self.st["core_down_since"] is not None \
                         and not self.st.get("startup_pending") and self._streak_opened:
@@ -539,7 +573,7 @@ class Recovery:
             self._save()
             if self._detected:
                 self._write_heartbeat(now, self._boot)
-            self._ping(now)
+            self._ping(now, alive)
 
     def _core_up(self, now: float) -> None:
         try:
@@ -839,7 +873,7 @@ class Recovery:
             if since > CHECK_WINDOW * self.s.scale and inc["checks"]:
                 continue
             checks = self._checks_for(inc)
-            states = self._states({e for c in checks for e in c.entities})
+            states = self._states({e for c in checks for e in (*c.entities, *c.also)})
             inc["checks"] = {c.check_id: eval_check(c, states, since / self.s.scale) for c in checks}
             inc["checks"].update(self._mesh_checks(inc))
 
@@ -924,18 +958,90 @@ class Recovery:
             return json.loads(json.dumps(self._view)), self.ack_nonce
 
     # -- off-site ping -----------------------------------------------------------------
-    def _ping(self, now: float) -> None:
+    def _silent_on_purpose(self) -> bool | None:
+        """0.9.78: is an update or a restore of Home Assistant running? None: the Supervisor does not answer.
+
+        Only those two. A plain restart fits inside the Worker's 15 minutes, and the Supervisor's own rescue of a
+        Home Assistant that crashed uses the same start and restart jobs: calling those "on purpose" would hide a crash."""
+        txn = self.j.load_txn() or {}
+        if txn.get("kind") == "system" and txn.get("system") == "core" and txn.get("stage") in ("UPDATING", "RESTORING"):
+            return True                          # this App is working on it, also between two Supervisor jobs
+        try:
+            jobs = self.ha.core_jobs()
+        except net.NetError as err:
+            return False if 400 <= err.status < 500 and err.status not in (401, 403) else None
+        except HAError:
+            return False                         # it answers, without a job list
+        return any(j == CORE_UPDATE_JOB or j in CORE_RESTORE_JOBS for j in jobs)
+
+    def _core_word(self, now: float, alive: bool) -> bool | None:
+        """0.9.78: what this ping says about Home Assistant. True: it answers. False: it does not. None: say nothing
+        (the old ping), because it is silent on purpose or it is not known; never for longer than the limits."""
+        if alive:
+            self.st["ping_no_since"], self.st["ping_planned"] = None, False
+            return True
+        said = self.st.get("ping_no_since")
+        silent = now - float(self.st.get("core_down_since") or now)
+        if said is None or now - float(said) < TOLD_AFTER * self.s.scale:
+            planned = self._silent_on_purpose()
+            if planned is None and self.st.get("ping_planned"):
+                planned = True                   # a busy Supervisor misses answers in the middle of a restore
+            self.st["ping_planned"] = bool(planned)
+            limit = PLANNED_LIMIT if planned else UNKNOWN_LIMIT if planned is None else 0.0
+            if 0 <= silent < limit * self.s.scale:
+                self.st["ping_no_since"] = None
+                return None
+        if said is None:
+            self.st["ping_no_since"] = now
+        return False
+
+    def _ping_body(self, now: float, word: bool | None) -> bytes:
+        doc: dict[str, Any] = {"v": 1, "seq": self._ping_seq, "ts": int(now)}
+        if word is not None:
+            doc.update(v=2, core_ok=word)
+        return json.dumps(doc, separators=(",", ":")).encode()
+
+    def _send_ping(self, body: bytes) -> None:
+        net.request("POST", self.s.liveness_url, {"Content-Type": "application/json",
+                                                   "X-Signature": sign(self.s.liveness_key, body)},
+                    raw_body=body, timeout=15)
+
+    def _ping(self, now: float, alive: bool) -> None:
         if not self.s.liveness_url or not self.s.liveness_key:
             return
         if self._last_ping and now - self._last_ping < self.s.liveness_interval:
             return
         self._last_ping = now
         self._ping_seq += 1
-        body = json.dumps({"v": 1, "seq": self._ping_seq, "ts": int(now)}, separators=(",", ":")).encode()
         try:
-            net.request("POST", self.s.liveness_url, {"Content-Type": "application/json",
-                                                       "X-Signature": sign(self.s.liveness_key, body)},
-                        raw_body=body, timeout=15)
+            word = self._core_word(now, alive)
+        except Exception as err:  # noqa: BLE001 - the ping itself must always go out
+            LOG.warning("outage ping: could not judge Home Assistant: %s", net.redact(f"{type(err).__name__}: {err}")[:200])
+            word = None
+        until = self.st.get("ping_old_until")
+        if until is not None and 0 < float(until) - now <= OLD_PING_FOR:
+            word = None
+        refused = self._ping_out(now, word)
+        self._save()                             # the next start must know what the Worker was told
+        if refused:
+            self.j.audit("recovery", "outage ping refused in its new form; the old form is used for a day")
+        if word is not self._ping_word:
+            self._ping_word = word
+            self.j.audit("recovery", "outage ping changed", home_assistant={True: "answers", False: "does not answer"}.get(
+                word, "not said"))
+
+    def _ping_out(self, now: float, word: bool | None) -> bool:
+        """Send one ping. True: the Worker refused the new form and got the old one."""
+        refused = False
+        try:
+            try:
+                self._send_ping(self._ping_body(now, word))
+            except net.NetError as err:
+                if err.status != 400 or word is None:
+                    raise
+                # An older Worker knows only the old ping. Sent again at once: a lost ping could read as an outage.
+                self.st["ping_old_until"], refused = now + OLD_PING_FOR, True
+                self._send_ping(self._ping_body(now, None))
         except net.NetError as err:
             if now - self._ping_failed_logged > 3600:
                 self._ping_failed_logged = now
@@ -946,9 +1052,10 @@ class Recovery:
                     or now - float(doc.get("written") or 0) >= 3600:
                 self.j.save_doc(LIVENESS_DOC, {"fail_since": doc.get("fail_since") or now, "status": err.status,
                                                "detail": net.redact(str(err))[:120], "written": now})
-            return
+            return refused
         if self.j.load_doc(LIVENESS_DOC, {}).get("fail_since") is not None:
             self.j.save_doc(LIVENESS_DOC, {"fail_since": None, "ok_at": now, "written": now})
+        return refused
 
 
 def run_forever(rec: Recovery, should_stop: Callable[[], bool], period: float) -> None:

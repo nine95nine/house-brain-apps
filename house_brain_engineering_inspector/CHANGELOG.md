@@ -4,6 +4,12 @@ Plain-words notes for each version of this App, newest first. Home Assistant sho
 
 The Engineering Inspector is a read-only helper. It reads the house's sensor values, removes private details, and sends a short summary so the AI helpers can see how the house is doing. It reads and reports; it does not control or switch anything.
 
+## 0.2.39 — 2026-12-27
+
+**What changed:** The AI helpers can now see which House Brain Apps are running and which are not, for example Water AI and House Health AI. Until now they saw only each App's version number, and a line that was cut off with "+6 more". Uses read rules version 1.20.0.
+**Why it helps:** After an update or a power cut, an AI can check that every App came back, without asking you for a screenshot.
+**Anything to watch:** Only App names and one plain word each are shared, such as "stopped". The list can be up to 30 minutes old, because Maintenance passes it on that often. If it cannot be read it says "not shown" or "unknown", never "running". Systems AI 0.3.44 makes the list say "unknown" when it is old, so install that one too. It still only reads and reports.
+
 ## 0.2.38 — 2026-12-24
 
 **What changed:** The last pool panel reading from a spa session is now kept on the Pi, so an update or restart no longer loses it. The AI helpers can also read: the House Health AI version, Home Assistant's own version number, the last 24 hours of the "smoke or CO detector is not reporting" sensor, and Ring's one-word link status ("ok" or "error") for the living room and master bedroom detectors. Pool panel names and Bluetooth names now go through the same privacy filter as every sensor. Two finished one-time checks (family sensors, cooling release 18) and their setting are gone, a damaged settings file is reported as exactly that, and only one send runs at a time.

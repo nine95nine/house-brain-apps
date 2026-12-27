@@ -3,6 +3,12 @@ freeze/score forecasts, and read at most one Systems AI archive day. Each hour: 
 
 Nothing here writes to Home Assistant. A kill-switch hold stops collection, learning and scoring;
 it is shown as HELD, never as a problem unless the switch itself is missing, stale or unknown.
+
+0.3.2 (MB-FABRIC-231): until the Pi's clock is known to be set after a start, the plan is shown but the 5-minute rows
+are kept apart, and nothing is learned, scored, forecast, read back or cleaned up. What a clock that ran ahead noted is
+set aside and never read as real (pi_clock.py), and work goes on at once when the clock is put back. A day of 5-minute
+rows the learners no longer read is kept for good before it leaves the grid (kept_days.py, MB-FABRIC-238); while that is
+not possible, nothing of it is cleared and the App's database is reported as a problem.
 """
 from datetime import datetime
 import hashlib
@@ -14,6 +20,8 @@ import time
 from . import __version__
 from .entities import ALL_NUMBERS, ALL_TEXTS, ARCHIVE_KEYS, CONTEXT, MODES, actual_mode, decision, number, token
 from .learn import LEARN_KEYS, Boost, Forecasts, Grid, Minutes, Overnight, archive_rows, learn
+from .kept_days import MAX_BYTES
+from .pi_clock import PiClock, elapsed
 from .plan import ZONE, Scorecard, compare, local_day, plan, precool_value, target_of
 from .regret import Ledger
 from .commissioning import Commissioning
@@ -28,6 +36,7 @@ ARCHIVE_FINAL_DAYS = 41          # the recorder has purged it: what Systems AI k
 ARCHIVE_MAX_TRIES = 6
 TERMINAL = frozenset({'DONE', 'FINAL', 'UNAVAILABLE', 'GAVE_UP'})
 KEEP_DAYS = 120
+DB_CAP_MB = 96 + MAX_BYTES // 1048576       # the 96 MB of 0.3.1, and the room for the kept days
 MANIFEST = Path(__file__).resolve().parents[1] / 'SOURCE_MANIFEST.sha256'
 REQUIRED = ('t_in', 'relay', 'ac', 'decision')
 ARCHIVE_ENTITIES = tuple(ARCHIVE_KEYS)
@@ -51,11 +60,12 @@ def reading(states):
 
 
 class Runtime:
-    def __init__(self, data_dir, client, gate, max_mb=96):
+    def __init__(self, data_dir, client, gate, max_mb=DB_CAP_MB, host=None):
         self.store = Store(Path(data_dir) / 'cooling_ai.sqlite', max_mb=max_mb)
         self.client, self.gate = client, gate
         self.grid = Grid(self.store)
         self.minutes = Minutes()
+        self.clock = PiClock(self.store, self.grid.newest(), host)
         # 0.3.1 (MB-FABRIC-145): scores are sealed before they leave (A5); no age-based delete after a clock jump (A8).
         self.sealed = Sealed(self.store)
         self.guard = PruneGuard(self.store)
@@ -83,7 +93,7 @@ class Runtime:
 
     # -- loop ---------------------------------------------------------------------------------
     def step(self, now):
-        if now - self.last['fast'] < FAST_S:
+        if not elapsed(now, self.last['fast'], FAST_S):
             return
         self.last['fast'] = now
         started = time.monotonic()
@@ -120,6 +130,8 @@ class Runtime:
         self.hold = self.gate(states, now)
         if self.hold is not None:
             return True
+        self.inputs['store'] = not self.grid.kept.stuck
+        self.look_at_clock(now)
         row = self.row = reading(states)
         self.context = {k: token((states.get(e) or {}).get('state')) for k, e in CONTEXT.items()}
         self.inputs['plant'] = all(row.get(k) is not None for k in REQUIRED)
@@ -127,18 +139,21 @@ class Runtime:
         power = (self.learned or {}).get('power', {})
         ai, why = plan(row, models, self.ai)
         code = compare(row, ai, now)
-        outcome = self.scorecard.add(row, ai, code, models, power, now)
-        d = decision(row.get('decision'))
-        self.ledger.add(d['reason'] if d else None, code, row, outcome, now)
         self.now = {'plan': ai, 'why': why, 'code': code, 'actual': actual_mode(row), 'target': target_of(row),
                     't_in': row.get('t_in'), 'phase': row.get('phase'), 'decision': row.get('decision')}
         self.ai = ai if ai in MODES else None
         self.store.put('ai:last', {'mode': self.ai})
+        if self.clock.waiting:          # the time may be wrong: nothing is scored, learned or read back on it
+            self.keep_apart(self.clock.stretch, self.minutes.add(row, now))
+            return True
+        outcome = self.scorecard.add(row, ai, code, models, power, now)
+        d = decision(row.get('decision'))
+        self.ledger.add(d['reason'] if d else None, code, row, outcome, now)
         done = self.minutes.add(row, now)
         if done is not None:
             self.grid.put(done[0], done[1], 'LIVE')
             self.recent = (self.recent + [done])[-400:]
-        if now - self.last['learn'] >= LEARN_S or self.learned is None:     # first cycle after a start too
+        if elapsed(now, self.last['learn'], LEARN_S) or self.learned is None:     # first cycle after a start too
             self.relearn(now)
             models = self.learned.get('models', {})
         self.forecasts.score(row, now)
@@ -148,6 +163,45 @@ class Runtime:
         self.overnight.freeze(row, self.recent, models, now)
         self.archive_step(now)
         return True
+
+    # -- the Pi's clock (pi_clock.py says what is wrong; this moves it) ------------------------
+    def keep_apart(self, stretch, done):
+        if done is not None:            # a bucket cut by a restart, or by the clock's move: joined, never dropped
+            old = self.store.db.execute("SELECT s FROM set_aside WHERE stretch=? AND entity='grid' AND t=?",
+                                        (stretch, done[0])).fetchone()
+            row = {**(json.loads(old[0]) if old else {}), **{k: v for k, v in done[1].items() if v is not None}}
+            with self.store.db:
+                self.store.db.execute("DELETE FROM set_aside WHERE stretch=? AND entity='grid' AND t=?", (stretch, done[0]))
+                self.clock.aside(stretch, [('grid', done[0], None, encode(row))])
+
+    def look_at_clock(self, now):
+        c = self.clock
+        c.check(now)
+        if c.wrong_after is not None:
+            self.clock_put_back(now)
+        if c.left is not None:          # the minutes in hand were read on the clock that has just been moved
+            self.keep_apart(c.left, self.minutes.close())
+        if c.give_back is not None:
+            self.grid.give_back(c.give_back)
+        c.save()
+
+    def clock_put_back(self, now):
+        """The clock had run ahead: everything noted for a time later than now is kept in `set_aside`, then leaves its book,
+        and nothing waits for that time to come."""
+        self.grid.put_aside(self.clock.left, now)
+
+        def keep(name, at, doc):
+            with self.store.db:
+                self.clock.aside(self.clock.left, [(name, at, None, encode(doc))])
+        for book in (self.scorecard, self.ledger, self.forecasts, self.overnight, self.boost, self.commissioning):
+            if book is not None:
+                book.clock_put_back(now, keep)
+        self.recent = [r for r in self.recent if r[0] <= now]
+        self.target, self.target_until, self.archive_wait = None, 0., 0.
+        for rec in self.archive.values():
+            if rec.get('next_try', 0) > now + ARCHIVE_TRY_S:
+                rec['next_try'] = now
+        self.store.put('archive:days', self.archive)
 
     # -- Systems AI archive: one day a minute while catching up -------------------------------
     def waiting(self, now):
@@ -207,7 +261,7 @@ class Runtime:
         if nothing:
             rec['status'] = 'UNAVAILABLE' if age_days > ARCHIVE_FINAL_DAYS else 'NOT_KEPT_YET'
         elif complete or age_days > ARCHIVE_FINAL_DAYS:
-            rows = archive_rows(doc)
+            rows = dict(self.clock.right_only(archive_rows(doc).items()))
             self.grid.put_many(rows, 'ARCHIVE')
             rec.update(status='DONE' if complete else 'FINAL', buckets=len(rows))
         else:
@@ -226,11 +280,12 @@ class Runtime:
     # -- hourly ---------------------------------------------------------------------------------
     def relearn(self, now):
         self.last['learn'] = now
-        self.grid.prune(now, self.guard)
-        if self.guard.allowed():
-            keep = {local_day(now - n * 86400) for n in range(KEEP_DAYS)}
-            self.archive = {d: r for d, r in self.archive.items() if d in keep}
-        rows = self.grid.rows(now - KEEP_DAYS * 86400, LEARN_KEYS)
+        done = self.grid.prune(now, self.guard, self.archive)
+        self.inputs['store'] = not self.grid.kept.stuck
+        if done:
+            self.archive = {d: r for d, r in self.archive.items() if d not in done}
+            self.store.put('archive:days', self.archive)
+        rows = self.grid.rows(now - KEEP_DAYS * 86400, LEARN_KEYS, now)
         self.recent = [r for r in rows if r[0] >= now - 26 * 3600]
         learned = learn(rows, self.sha)
         by_day = {}
@@ -270,9 +325,9 @@ class Runtime:
                 'archive': {'days_waiting': waiting,
                             'days': {s: sum(r.get('status') == s for r in self.archive.values())
                                      for s in sorted({r.get('status') for r in self.archive.values()} - {None})},
-                            'grid_rows': self.grid.count()},
+                            'grid_rows': self.grid.count(), 'kept_days': self.grid.kept.state},
                 'episodes': {'count': len(getattr(self, 'episodes', []) or [])},
-                'score_archive': self.sealed.report(), 'prune_guard': self.guard.report(),
+                'score_archive': self.sealed.report(), 'prune_guard': self.guard.report(), 'clock': self.clock.report(),
                 'cycle_error': self.cycle_error,
                 'resources': {'peak_rss_mb': round(peak, 1), 'db_bytes': db},
                 'physical_actions': False, 'control_authority': 'NONE', 'executed': False}
@@ -283,7 +338,9 @@ class Runtime:
 
     def close(self):
         last = self.minutes.close()
-        if last is not None:
+        if self.clock.waiting:
+            self.keep_apart(self.clock.stretch, last)
+        elif last is not None:
             self.grid.put(last[0], last[1], 'LIVE')
         self.store.close()
 

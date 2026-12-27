@@ -1083,6 +1083,39 @@ def from_step_errors(errors: dict[str, str]) -> list[Finding]:
 
 # -- 0.9.73 (MB-EXT-18 F1): sensors missing from the nightly history copy --------------------------------------------
 HISTORY_DROP_KEY = "history:entity_drop"
+HISTORY_PARTIAL_KEY = "history:partial-day"   # 0.9.78
+
+
+def from_partial_days(days: list[dict]) -> list[Finding]:
+    """0.9.78 (MB-FABRIC-133): the newest archive night wrote a day whose history begins hours late, because Home
+    Assistant's history database was new that day (``histarchive.partial_day``). One warning for the night, whatever
+    the number of missing sensors; it leaves by itself after the next night without one."""
+    rows = [d for d in (days or []) if isinstance(d, dict) and isinstance(d.get("partial"), dict)][:10]
+    if not rows:
+        return []
+    newest = str(rows[-1].get("day") or "")[:10]
+    when = f"for {newest}" if len(rows) == 1 else f"for {len(rows)} days (newest {newest})"
+    detail = []
+    for d in rows[-4:]:
+        p = d["partial"]
+        hours, sensors, before = p.get("hours"), int(p.get("sensors") or 0), p.get("days_before") or []
+        text = f"{d.get('day')}: Home Assistant's history database began during this day (UTC)"
+        if hours is not None:
+            text += f"; the copy covers its last {hours} hours of 24"
+        if sensors:
+            text += f"; {sensors} sensors from the day before have no value"
+        if before:
+            text += f"; no copy at all for {len(before)} day{'' if len(before) == 1 else 's'} before it (first: {before[0]})"
+        detail.append(scrub(text, 400))
+    return [Finding(HISTORY_PARTIAL_KEY, "history", WARNING,
+                    f"Nightly history copy {when} is not a whole day: the history database was new that day",
+                    detail=tuple(detail),
+                    steps=("Keep the Home Assistant backup from before that day: the missing hours may still be in it. "
+                           "Do not delete it until they are filled in.",),
+                    announce_clear=False, info_only=True,
+                    done="The day is marked as partial in its record and nothing was guessed for the missing hours.",
+                    if_ignored="Those hours stay missing from the long-term history once the old backups are gone.",
+                    facts={"days": [str(d.get("day"))[:10] for d in rows]})]
 
 
 def from_history_drops(drops: list[dict]) -> list[Finding]:

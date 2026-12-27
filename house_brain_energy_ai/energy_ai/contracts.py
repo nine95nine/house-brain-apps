@@ -84,6 +84,8 @@ Home Assistant moves a state's timestamps only when the value is written, and th
 device sensors are written when the reading changes, so a device that was switched off hours
 ago looks stale. Only when the same family's load reading is GOOD in this cycle, the device's
 last reading is exactly 0 W/kW and not from the future does STALE_OR_FUTURE become IDLE.
+Solar needs no load reading (0.1.14): the sun's own position says it is dark, so a missing minute of the house
+meter must not make the dark panels look missing too.
 No value is filled in: IDLE samples are never stored or used as measurements.
 """
     fresh = {v["family"] for v in values if v["role"] == "load" and v["quality"] == "GOOD"}
@@ -93,9 +95,8 @@ No value is filled in: IDLE samples are never stored or used as measurements.
     # just above the horizon, so below SOLAR_IDLE_ELEVATION degrees counts as night for the 20 W idle rule too.
     sun = states.get("sun.sun") or {}
     night = sun.get("state") == "below_horizon" or _low_sun(sun)
-    any_load = any(v["role"] == "load" and v["quality"] == "GOOD" for v in values)
     for v in values:
-        solar_night = v["role"] == "solar" and night and any_load
+        solar_night = v["role"] == "solar" and night
         if (v["quality"] != "STALE_OR_FUTURE" or not (v["role"].startswith("detection:") and v["family"] in fresh
                                                       or solar_night)
                 or v["source_at"] is None or v["source_at"] > v["observed_at"]):
@@ -110,6 +111,13 @@ No value is filled in: IDLE samples are never stored or used as measurements.
         except (ValueError, TypeError, OverflowError):
             continue
     return values
+
+
+def reading_ages(values):
+    """0.1.14 (MB-FABRIC-216): how old each unusable reading was, in seconds; below 0 means dated after the check.
+    It tells a meter that stopped from a reading that arrived while the App was still asking."""
+    return {v["role"]: round(v["observed_at"] - v["source_at"], 1) for v in values
+            if v["quality"] not in ("GOOD", "IDLE") and v["source_at"] is not None}
 
 
 def validate_bindings(rows):

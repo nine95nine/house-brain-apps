@@ -208,8 +208,8 @@ def frozen(request_id: str) -> Reason:
     return Reason("FROZEN", HOLD,
                   f"Paused for safety: request {request_id} could not be rolled back automatically, so no new "
                   "request is processed until you confirm the files were checked.",
-                  f"After the files are checked, set clear_freeze_for to {request_id} in the app's "
-                  "Configuration and Save.")
+                  f"After the files are checked, set clear_freeze_for to {_undo_of(request_id) or request_id} in the app's "
+                  "Configuration and Save.", request_id)   # 0.3.77: the id, so that every freeze is announced, not only the first
 
 
 def recovering(request_id: str) -> Reason:
@@ -226,13 +226,70 @@ def id_reused(request_id: str) -> Reason:
                   "Ask the AI to file the change under a new request id.", request_id)
 
 
-def already_reported(request_id: str, outcome: str, at: str) -> Reason:
+# 0.3.77 (MB-FABRIC-236): an earlier outcome in plain words; the fixed word follows in brackets for the AIs.
+EARLIER = {
+    "SUCCEEDED": "it was installed",
+    "ALREADY_APPLIED": "the house already had it, so nothing was changed",
+    "REFUSED": "a safety check refused it, so nothing was changed",
+    "REJECTED": "you tapped Reject, so nothing was changed",
+    "TIMED_OUT": "you were asked and nobody answered in time, so nothing was changed",
+    "ABORTED": "it stopped before anything was changed",
+    "ROLLED_BACK": "it was put in and taken out again; the old files are back",
+    "ROLLED_BACK_RESTARTED": "it was put in and taken out again; the old files are back and Home Assistant was restarted",
+    "FAILED_MANUAL": "it could not be put back by itself, and you confirmed in the settings that the files were checked",
+    "MAC_INSTALL_APPROVED": "you approved it, and the MacBook was given its signed note",
+    "LOOKUP_OK": "it was only a reading, and the answer was posted",
+    "LOOKUP_FAILED": "it was only a reading, and it did not work",
+}
+EARLIER_UNDO = {
+    "SUCCEEDED": "it was installed, and later taken off again with Undo",
+    "FAILED_MANUAL": "its Undo could not be finished by itself, and you confirmed in the settings that the files were checked",
+}
+EARLIER_DONE = ("SUCCEEDED", "ALREADY_APPLIED")
+
+
+def _undo_of(request_id: str) -> str:
+    return request_id[:-len("#undo")] if request_id.endswith("#undo") else ""
+
+
+def earlier_words(outcome: str, by: str = "") -> str:
+    if _undo_of(by):
+        return EARLIER_UNDO.get(outcome, "it was installed, and a later Undo did not take it off") + f" ({outcome})"
+    return EARLIER.get(outcome, "it was handled") + f" ({outcome})"
+
+
+def already_reported(request_id: str, outcome: str, at: str, by: str = "", complete: bool = True) -> Reason:
     """0.3.76 (MB-FABRIC-121): the Deployer's own earlier result for this id is on GitHub, but not in its history."""
+    text = f"{request_id} was already handled on {at[:10]}: {earlier_words(outcome, by)}. "
+    if outcome == "TIMED_OUT" and not complete:
+        text += "There are too many later notes on GitHub to be sure that this is still so. "
     return Reason("ALREADY_REPORTED", HOLD,
-                  f"{request_id} was already handled: the Deployer posted its result ({outcome}, {at[:10]}) on GitHub, "
-                  "and only its own notes were lost (a power cut can do that). You are not asked again.",
-                  "If that change is missing in the house, ask an AI to file it again under a new request id.",
+                  text + "The Deployer had lost its own notes (a power cut can do that) and found its result on GitHub. "
+                  "You are not asked again.",
+                  "If you want that change and it is not in the house, ask an AI to file it again under a new request id.",
                   request_id)
+
+
+def already_reported_title(outcome: str, by: str = "") -> str:
+    done = outcome in EARLIER_DONE and not _undo_of(by)
+    return f"Deployer: already {'done' if done else 'handled'}, not asked again"
+
+
+def frozen_again(request_id: str, at: str) -> Reason:
+    """0.3.77 (MB-FABRIC-236): the freeze that a lost history had taken away. Same code and clearing as ``frozen``."""
+    base = _undo_of(request_id)
+    what = f"the Undo of {base}" if base else request_id
+    return Reason("FROZEN", HOLD,
+                  f"Paused for safety again: on {at[:10]} {what} could not be put back by itself, and the Deployer had "
+                  "lost its own note about that (a power cut can do that). Nothing is installed until you confirm the "
+                  "files were checked.", frozen(request_id).fix, request_id)
+
+
+def reading_back(left: int) -> Reason:
+    return Reason("RECOVERING", HOLD,
+                  f"The Deployer lost some of its own notes and reads its earlier results on GitHub first: {left} "
+                  "requests are left. Nothing new is asked until that is done.",
+                  "Nothing; this goes on by itself at the next checks.")
 
 
 def history_size(usage: dict) -> Reason:
@@ -298,6 +355,12 @@ def mac_install_waiting(request_id: str, current: str, until: float) -> Reason:
 def unreadable(request_id: str, err: BaseException) -> Reason:
     return Reason("MANIFEST_UNREADABLE", HOLD, f"Could not download this request's manifest ({_detail(err)}).",
                   "Nothing if it clears on the next check.", request_id)
+
+
+def half_read(request_id: str, err: BaseException) -> Reason:
+    """0.3.77: GitHub stopped answering between a missed ask and what may have followed it."""
+    return Reason("MANIFEST_UNREADABLE", HOLD, "Could not read all of this request's earlier results on GitHub "
+                  f"({_detail(err)}), so it is not asked yet.", "Nothing if it clears on the next check.", request_id)
 
 
 def dry_run() -> Reason:

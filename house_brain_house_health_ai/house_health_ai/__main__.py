@@ -8,6 +8,7 @@ import signal
 from threading import Event, Thread
 import time
 
+from . import host_clock
 from .answers import answer
 from .health import build, digest, proposals
 from .interlock import safety_interlock
@@ -47,9 +48,11 @@ def main():
                     answer=lambda query: answer(runtime, query, time.time()))
     thread = Thread(target=server.run, daemon=True)
     thread.start()
+    boot = host_clock.boot()
     try:
         while not stop.is_set():
-            runtime.step(time.time())
+            runtime.host = (boot, host_clock.is_set())       # 0.1.5: asked before the time is read, never after
+            runtime.step(time.time(), time.monotonic())
             stop.wait(1)
     finally:
         server.stop()

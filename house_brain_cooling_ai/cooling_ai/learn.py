@@ -20,9 +20,12 @@ from datetime import datetime, timezone
 from .entities import ARCHIVE_KEYS, MODES, actual_mode, fan_speed, number, pump, token, ALL_NUMBERS
 from .plan import ZONE, local_day, predict
 from .archive import Sealed, trim_list
+from .kept_days import KeptDays
+from .pi_clock import JUMP_S
 
 BUCKET_S = 300
 KEEP_DAYS = 120
+CLEAR_AFTER_S = KEEP_DAYS * 86400 + JUMP_S     # and as much later as a wrong clock may run ahead before the guard sees it
 MIN_SEGMENT = 6            # 30 minutes in one clean mode
 SKIP_START = 2             # the first 10 minutes of a mode are transition, not response
 MIN_TRAIN = 36             # 3 hours of interior points ...
@@ -140,6 +143,7 @@ class Grid:
         self.db = store.db
         self.db.execute('CREATE TABLE IF NOT EXISTS grid (t INTEGER PRIMARY KEY, src TEXT NOT NULL, row TEXT NOT NULL)')
         self.db.commit()
+        self.kept = KeptDays(store, 'house_brain_cooling_ai', {'grid': ('t', 'src', 'row')})
 
     def put(self, t, row, src):
         verb = 'INSERT OR REPLACE' if src == 'LIVE' else 'INSERT OR IGNORE'
@@ -157,11 +161,34 @@ class Grid:
                                 [(int(t), src, json.dumps(r, allow_nan=False, separators=(',', ':')))
                                  for t, r in sorted(rows.items())])
 
-    def rows(self, since=0, keys=None):
+    def newest(self):
+        return self.db.execute('SELECT MAX(t) FROM grid').fetchone()[0]
+
+    def put_aside(self, stretch, now):
+        """Rows stamped later than now go to `set_aside` in one step (0.3.2, pi_clock.py); the source stands in the id."""
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO set_aside SELECT ?, CASE src WHEN 'LIVE' THEN 'grid' ELSE 'grid:'||src END, "
+                            't, NULL, row FROM grid WHERE t > ?', (stretch, now))
+            self.db.execute('DELETE FROM grid WHERE t > ?', (now,))
+
+    def give_back(self, stretch):
+        """The clock was right all along: these 5 minutes are real. A bucket that also has real minutes is joined, and
+        the real minutes win."""
+        rows = self.db.execute("SELECT t, s FROM set_aside WHERE stretch=? AND entity='grid' ORDER BY t", (stretch,)).fetchall()
+        with self.db:
+            for t, raw in rows:
+                old = self.db.execute('SELECT src, row FROM grid WHERE t=?', (int(t),)).fetchone()
+                row = {**json.loads(raw), **({k: v for k, v in json.loads(old[1]).items() if v is not None} if old else {})}
+                self.db.execute('INSERT OR REPLACE INTO grid VALUES (?,?,?)',
+                                (int(t), old[0] if old else 'LIVE', json.dumps(row, allow_nan=False, separators=(',', ':'))))
+                if old is None:         # where two rows were joined, the set-aside one stays as it was
+                    self.db.execute("DELETE FROM set_aside WHERE stretch=? AND entity='grid' AND t=?", (stretch, t))
+
+    def rows(self, since=0, keys=None, until=math.inf):
         """Rows in time order. With `keys`, only those keys are kept and words are interned, so 120 days
         of history stay small in memory (the App runs under a 256 MiB address cap)."""
         out = []
-        for t, raw in self.db.execute('SELECT t,row FROM grid WHERE t>=? ORDER BY t', (since,)):
+        for t, raw in self.db.execute('SELECT t,row FROM grid WHERE t>=? AND t<=? ORDER BY t', (since, until)):
             row = json.loads(raw)
             if keys is not None:
                 row = {k: sys.intern(v) if isinstance(v, str) else v for k, v in row.items() if k in keys}
@@ -171,12 +198,13 @@ class Grid:
     def count(self):
         return {src: n for src, n in self.db.execute('SELECT src,COUNT(*) FROM grid GROUP BY src')}
 
-    def prune(self, now, guard=None):
-        # The grid keeps its age limit (it is rebuilt from Systems AI's archive), but never after a clock jump (A8).
+    def prune(self, now, guard=None, books=None):
+        """Keep the oldest day the learners no longer read for good, and only then clear it here (kept_days.py), one day
+        a run; `books` is the archive reader's {day: entry}. Never after a clock jump (A8). Returns the days cleared.
+        Systems AI's archive does not make this needless: it holds 24 of a live row's 42 values, and as its own means."""
         if guard is not None and not guard.allowed():
-            return
-        with self.db:
-            self.db.execute('DELETE FROM grid WHERE t<?', (now - KEEP_DAYS * 86400,))
+            return []
+        return self.kept.run(now - CLEAR_AFTER_S, books or {}, now)
 
 
 # -- episodes ------------------------------------------------------------------------------------
@@ -366,6 +394,17 @@ def prices(rows):
 
 
 # -- frozen forecasts ----------------------------------------------------------------------------
+def not_yet(book, name, now, keep, settled):
+    """0.3.2: a forecast book after a clock that ran ahead was put back. What was frozen then is kept apart and leaves the
+    book; what was scored although its time has not come (and is not `settled` early) waits for its real score."""
+    for f in book:
+        if f['made_at'] > now:
+            keep(f"{name}:{f['made_at']}", f['made_at'], f)
+        elif f['due_at'] > now and not settled(f):
+            f['actual'] = None
+    return [f for f in book if f['made_at'] <= now]
+
+
 class Forecasts:
     """1-hour indoor temperature under the current mode, frozen hourly and scored beside "no change"."""
 
@@ -408,6 +447,10 @@ class Forecasts:
                 changed = True
         if changed:
             self.store.put('forecasts:1h', self.book)
+
+    def clock_put_back(self, now, keep):
+        self.book = not_yet(self.book, 'forecast-1h', now, keep, lambda f: f['actual'] == 'MODE_CHANGED')
+        self.store.put('forecasts:1h', self.book)
 
     def report(self):
         # Items waiting for the archive (A5) stay in the book but are not scored twice.
@@ -482,6 +525,10 @@ class Overnight:
         if changed:
             self.store.put('forecasts:overnight', self.book)
 
+    def clock_put_back(self, now, keep):
+        self.book = not_yet(self.book, 'forecast-overnight', now, keep, lambda f: False)
+        self.store.put('forecasts:overnight', self.book)
+
     def report(self):
         rows = [f for f in self.book[-KEEP_OVERNIGHT:] if isinstance(f['actual'], (int, float))]
         if not rows:
@@ -518,6 +565,16 @@ class Boost:
             self.state['open'] = None
         else:
             return
+        self.store.put('boost', self.state)
+
+    def clock_put_back(self, now, keep):
+        """Runs that ended on the wrong clock are kept apart; one still open counts from now."""
+        for run in self.state['runs']:
+            if run['ended'] > now:
+                keep(f"boost-run:{run['at']}", run['ended'], run)
+        self.state['runs'] = [r for r in self.state['runs'] if r['ended'] <= now]
+        if self.state['open'] is not None:
+            self.state['open']['at'] = min(self.state['open']['at'], now)
         self.store.put('boost', self.state)
 
     def report(self):

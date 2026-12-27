@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import ghpage
+from .recovery import DETECTOR_SILENT, DETECTOR_UNKNOWN
 
 INGRESS_PEER = "172.30.32.2"
 MAX_BODY = 2048
@@ -187,7 +188,8 @@ def render_waiting(items: list[dict], queued: dict | None, nonce: str, action: s
 STAGE_LABEL = {"UPDATE": "Update", "SYSTEM": "Home Assistant update", "OSBOOT": "OS restart", "OSBACK": "OS rollback",
                "PIFW": "Pi firmware", "FIX": "Fix", "AFTER": "After an update", "MIGRATE": "Deployer",
                "KEYS": "Broker keys", "JOB": "Request", "STAGE": "App install", "SCOUTMOVE": "Scout to the store",
-               "UNRETIRE": "Retired device", "COREBACK": "Home Assistant: keep or restore"}
+               "UNRETIRE": "Retired device", "COREBACK": "Home Assistant: keep or restore",
+               "BATCH": "Weekly updates"}                                                   # 0.9.78
 # 0.9.77: stages whose two answers are not "install" and "never again": (approve, decline) button, then what each does
 CHOICE_WORDS = {"COREBACK": (("Restore", "Keep running"),
                              ("The restore starts within seconds. Home Assistant is off until it ends. Do not unplug the Pi.",
@@ -214,6 +216,10 @@ def render_inbox(items: list[dict], nonce: str, action: str) -> str:
         out.append(f'<div class="card"><b>{e(head)}</b><pre>{e(i.get("detail", ""))}</pre>{ai}')
         if i.get("decision"):
             out.append(f'<p><b>Decided: {e(i["decision"])}</b> — it runs on the next check (seconds).</p></div>')
+            continue
+        if i.get("stage") == "BATCH":               # 0.9.78: no answer is needed, and no AI can file it again
+            out.append('<p class="m">Nothing to do: no answer means as planned. To change one of them, use its own '
+                       "buttons in this list.</p></div>")
             continue
         if not i.get("resumable"):
             out.append('<p class="m">This one-time request cannot be resumed here; ask the AI to file it again.</p>'
@@ -258,7 +264,9 @@ button{{width:100%;padding:18px;margin:8px 0;font-size:20px;border:0;border-radi
 
 
 STATUS_TEXT = {"RECOVERED": "✅ back", "PENDING": "⏳ waiting", "ATTENTION": "⚠️ needs you",
-               "NOT_OBSERVED": "– not seen"}
+               "NOT_OBSERVED": "– not seen",
+               DETECTOR_SILENT: "⚠️ a detector is not reporting (not an alarm); the smoke/CO message names it",
+               DETECTOR_UNKNOWN: "– no answer yet about whether every detector reports"}   # 0.9.78 (MB-HOME-44)
 
 
 def _when(ts: float) -> str:

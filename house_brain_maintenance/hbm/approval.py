@@ -88,6 +88,14 @@ def reconcile(valid_heads: set[str], stages: tuple[str, ...]) -> int:
     return INBOX.reconcile(valid_heads, stages) if INBOX is not None else 0
 
 
+def refresh_page(stage: str, current) -> tuple[int, int]:
+    """0.9.78 (MB-FABRIC-241): the page's unanswered asks of ``stage`` say what is true now or leave. ``current`` is
+    called only when the page has one. Returns (left the page, words changed)."""
+    if INBOX is None or not INBOX.has_missed(stage):
+        return 0, 0
+    return INBOX.refresh(stage, current())
+
+
 def _from_inbox(key: str) -> str | None:
     if INBOX is None:
         return None

@@ -201,9 +201,16 @@ def digest(runtime, now):
         best = fitted[-1][1]
         head = next(line for line, named in fitted if line is not None and named >= best)
     text = _fit(head + '.', DIGEST_CHARS)
+    # 0.3.44 (MB-FABRIC-234): these lines now also tell the read-only connector which Apps run, so a view that was read
+    # too long ago (held, or no Supervisor) says "unknown" like the life sign, never the last word it had.
+    # AI Access is read again while this App is held (runtime.rescue): that row carries its own time.
     apps = {}
     for slug, a in sorted((view.get('apps') or {}).items()):
         name = SHORT.get(a.get('name'), a.get('name'))
+        seen_at = a.get('read_at', status.get('app_versions_at'))
+        if not isinstance(seen_at, (int, float)) or not 0 <= at_of(now) - seen_at <= LIFE_SIGN_MAX_S:
+            apps[a.get('name')] = _fit(f"{name}: unknown (not read lately)", LINE_CHARS)
+            continue
         word = a.get('health') or ('running' if a.get('state') == 'started' else a.get('state') or 'unknown')
         # 0.3.30 (W1-C): a DEGRADED/FAILED App adds its own top reason in short words, as on the family line.
         why = ''

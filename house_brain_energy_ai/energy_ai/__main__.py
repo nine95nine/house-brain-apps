@@ -21,6 +21,7 @@ from .answers import answer
 # ADVISORY, so READ_ONLY publishes it and FULL_STOP or an unreadable switch still blocks it. The interlock's
 # MUTATION class (blocked at READ_ONLY) is unchanged for anything else.
 STATUS_PUBLICATION_CLASS="ADVISORY"
+READ_MAX_S=60          # one states read; the socket timeout is 10 s per step
 
 
 def cycle(runtime, client, config, now):
@@ -29,6 +30,11 @@ def cycle(runtime, client, config, now):
         states=client.states()
     except Exception:
         states=None
+    # 0.1.14 (MB-FABRIC-216): judge the readings at the moment they arrived. With the time from before the request,
+    # a reading Home Assistant wrote while it was answering looked "from the future" and counted as missing.
+    read_at=getattr(client,"read_at",None)
+    if states is not None and isinstance(read_at,float) and 0<=read_at-now<=READ_MAX_S:
+        now=read_at
     advisory=safety_interlock(states,"ADVISORY",now)
     publication=safety_interlock(states,STATUS_PUBLICATION_CLASS,now)
     if states is None:

@@ -12,7 +12,13 @@ DIGEST_SCHEMA = 'house_brain_cooling_ai_digest.v1'
 PROPOSALS_SCHEMA = 'house_brain_cooling_ai_proposals.v1'
 DIGEST_CHARS = 255
 INPUT_REASONS = {'core_api': 'CORE_API_UNREADABLE', 'plant': 'PLANT_INPUTS_MISSING',
-                 'archive': 'SYSTEMS_AI_ARCHIVE_UNREADABLE'}
+                 'archive': 'SYSTEMS_AI_ARCHIVE_UNREADABLE', 'store': 'APP_DATABASE_UNWRITABLE'}
+
+
+def _seen(when, at):
+    """A cycle's time as reported now. After the clock was put back it can lie ahead of `at`; that is "just now", never
+    an invalid block (Water AI 0.2.3's rule)."""
+    return None if when is None else min(when, at)
 
 
 def build(runtime, now):
@@ -47,7 +53,7 @@ def build(runtime, now):
     doc = {'schema_version': SCHEMA_VERSION, 'app': APP, 'version': __version__, 'at': at,
            'health': 'FAILED' if failed or overdue else 'DEGRADED' if reasons else 'OK',
            'activity': activity, 'reasons': reasons[:16],
-           'cycle': {'interval_s': INTERVAL_S, 'last_at': runtime.cycle_at, 'last_good_at': runtime.good_at,
+           'cycle': {'interval_s': INTERVAL_S, 'last_at': _seen(runtime.cycle_at, at), 'last_good_at': _seen(runtime.good_at, at),
                      'last_seconds': round(runtime.cycle_seconds, 3) if isinstance(runtime.cycle_seconds, float)
                      and 0 <= runtime.cycle_seconds <= 3600 else None},
            'data': data,

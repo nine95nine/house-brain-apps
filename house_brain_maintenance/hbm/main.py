@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from . import VERSION, approval, ghauth, ghpage, net
 from .github import REQUESTS_DIR, RE_REPO, GitHub
 from .ha import RE_SLUG, RE_UPDATE_ENTITY, HAError, HomeAssistant, RE_SWITCH, ForbiddenCall
-from .jobs import DONE, FAILED, FAILED_MANUAL, REFUSED, REJECTED, Engine, Result, Settings
+from .jobs import DONE, FAILED, FAILED_MANUAL, REFUSED, REJECTED, Engine, Result, Settings, parse_scout_result
 from .updates import ASK, AUTO_LOW_RISK, TIERS, JOB as UPDATE_JOB, RESTORED, Policy, Updater
 from .system import JOBS as SYSTEM_JOBS, ROLLED_BACK, SystemPolicy, SystemUpdater
 from .entities import PAUSE_DOC, JOBS as ENTITY_JOBS, WATCH_DOC, EntityPolicy, EntityUpdater
@@ -50,6 +50,7 @@ from .updatequeue import UpdateQueue, rows_from
 from .afterupdate import JOB as AFTER_JOB, AfterPolicy, AfterUpdate, after_request_id, loaded_snapshot
 from .afterreport import AfterReports, item_of
 from .problems import STALL_KEY
+from . import readback as RB
 from . import retired as RT
 from .web import INGRESS_PEER, MAX_WAITING, ApprovalBoard, IngressServer, ReaskQueue
 from .writer import SharedWriter
@@ -1157,7 +1158,8 @@ class Service:
         as no drop; an unexpected error raises, so the watcher keeps what is open instead of clearing it."""
         from . import histarchive, issues
         root = getattr(self.engine, "history_archive_root", None) if self.engine is not None else None
-        return issues.from_history_drops(histarchive.recent_drops(root))
+        nights = histarchive.recent_drops(root)
+        return issues.from_partial_days(nights) + issues.from_history_drops(nights)
 
     def history_uploader(self):
         """0.9.60: (the data repository client, None) or (None, the reason it may not run). The client is signed
@@ -1382,6 +1384,7 @@ class Service:
                 LOG.warning("AI problem review read waits: %s", net.redact(str(err))[:200])
         summary = self.watcher.check()
         self._publish_family()
+        self._read_scout_run()                                 # 0.9.78 (MB-FABRIC-187)
         if self.free_lane is not None:                         # 0.9.29: drafts, comparisons, lockout posts
             try:
                 self.free_lane.cycle(self.watcher._state()["open"], VERSION, self.o.dry_run)
@@ -1396,7 +1399,8 @@ class Service:
                                  **({"update_batch": self.batch.status()} if self.batch is not None else {}),    # 0.9.57
                                  **({"soak": self.soak.status()} if self.soak is not None else {}),              # 0.9.58
                                  **({"restore_drill": self.drill.status()} if self.drill is not None else {}),
-                                 **({"esphome_switch": self.esphome.status()} if self.esphome is not None else {})})   # 0.9.59
+                                 **({"esphome_switch": self.esphome.status()} if self.esphome is not None else {}),   # 0.9.59
+                                 **self._readback_attrs()})                     # 0.9.78 (MB-FABRIC-47, -187)
 
     def _publish_family(self) -> None:
         """0.9.30: relay Systems AI's digest into the one family sensor (owner pop-up "Maintenance relays it")."""
@@ -1427,6 +1431,33 @@ class Service:
             items += self.updater.waiting()
         self.reask.set_waiting(items)
         return {"pending_updates": len(items), "waiting_updates": items[:MAX_WAITING]}
+
+    def _readback_attrs(self) -> dict:
+        """0.9.78 (MB-FABRIC-47, -187): the log-key move and the Scout's last run, as counts, times and codes. All
+        names are always there; a value that is not known is None."""
+        out: dict = dict.fromkeys(RB.ATTRS)
+        keys = getattr(getattr(self.watcher, "_log_keys", None), "doc", None)
+        for part in (lambda: RB.log_attrs(self.j, keys), lambda: RB.scout_attrs(self.j)):
+            try:
+                out.update(part())
+            except Exception as err:  # noqa: BLE001 - visibility only: the names stay, with None
+                LOG.debug("read-back attributes wait: %s", type(err).__name__)
+        return out
+
+    def _read_scout_run(self) -> None:
+        """0.9.78 (MB-FABRIC-187): at most once an hour, the newest result line of the Inventory Scout's own log for
+        this host boot, so a run the owner started by hand can be read back too. Read-only; starts nothing."""
+        last = getattr(self, "_scout_read_at", None)
+        if last is not None and time.monotonic() - last < RB.SCOUT_READ_EVERY:
+            return
+        self._scout_read_at = time.monotonic()
+        try:
+            log = self.ha.app_log_boot(self.ha.scout, 0, RB.SCOUT_LOG_LINES)
+            run = RB.scout_run_from_log(log, parse_scout_result, time.time())
+            if run is not None:
+                RB.note_scout(self.j, run["result"], run["count"], run["reason"], run["at"])
+        except Exception as err:  # noqa: BLE001 - not installed, no log for this boot, busy: what is kept stands
+            LOG.debug("Scout log read waits: %s", net.redact(f"{type(err).__name__}: {err}")[:120])
 
     def _ledger_attrs(self) -> dict:
         """0.5.2: restart ledger counts and MTBF from the Recovery Report (empty when it is off)."""
@@ -1531,7 +1562,7 @@ class Service:
             if (self.j.load_txn() or {}).get("kind") == "pifw":
                 return                                  # the firmware restart is under way
             self.status("IDLE", {"version": VERSION, "dry_run": self.o.dry_run, **self._waiting_attrs(),
-                                 **self._ledger_attrs(), **self._keys_attrs()})
+                                 **self._ledger_attrs(), **self._keys_attrs(), **self._readback_attrs()})
             return
         result = Result(out.result_outcome, out.reasons, out.facts)
         self.finish(out.request_id, UPDATE_JOB, f"update:{out.facts.get('slug')}@{out.facts.get('to')}",
@@ -1707,6 +1738,14 @@ class Service:
         except Exception as err:  # noqa: BLE001 - a page clean-up problem never stops the poll
             LOG.warning("page reconcile waits: %s", net.redact(str(err))[:200])
             return
+        try:                                            # 0.9.78 (MB-FABRIC-241): the weekly ask's words stay true
+            gone, changed = approval.refresh_page("BATCH", self.batch.page_asks if self.batch is not None else dict)
+        except Exception as err:  # noqa: BLE001 - as above
+            LOG.warning("weekly ask on the page waits: %s", net.redact(str(err))[:200])
+            gone = changed = 0
+        if changed:
+            LOG.info("weekly update ask on the page reworded: it lists what still installs by itself")
+        dropped += gone
         if dropped:
             self.j.audit("page", "PAGE_STALE_DROPPED", items=dropped)
 

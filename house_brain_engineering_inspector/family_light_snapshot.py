@@ -72,6 +72,7 @@ def build_family_light_snapshot(
         # (since read policy 1.18.0, found by the pilot tests of MB-FABRIC-147 A5).
         "code_list_attributes": {},
         "short_word_attributes": {},
+        "app_line_attributes": {},                       # 0.2.39: names the family sensor, not a light
         "history_list": [],
         "bounds": {**base_policy["bounds"], "max_entities": len(FAN_LIGHTS)},
     }

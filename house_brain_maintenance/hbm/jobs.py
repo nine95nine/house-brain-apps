@@ -23,7 +23,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass, field
 
-from . import approval, net
+from . import approval, net, readback as RB
 from .ha import AppView, ForbiddenCall, HAError, HomeAssistant, fingerprint
 from .journal import Journal
 from . import logwindow
@@ -39,7 +39,12 @@ REFUSED = "REFUSED"
 FAILED = "FAILED"
 FAILED_MANUAL = "FAILED_MANUAL"
 
-BROKER_HOST_RE = re.compile(r"^house-brain-maintenance-broker\.[a-z0-9-]+\.workers\.dev$")
+# 0.9.78 (MB-FABRIC-177): the owner's own Maintenance Broker, the exact host the Observer and the Scout pin (owner
+# decision 2026-10-02 "Allow this one address"). Until 0.9.77 only the worker name was checked, so a worker of the same
+# name on another Cloudflare account would have been given the Scout's key. Every copy of this literal equals
+# contracts/house_brain_maintenance_broker_host.v1.json (tests/test_maintenance_broker_host_pin.py).
+BROKER_HOST = "house-brain-maintenance-broker.nine95nine.workers.dev"
+BROKER_HOST_RE = re.compile(re.escape(BROKER_HOST))
 INVENTORY_PATH = "/v1/inventory"
 HEALTH_PATH = "/healthz"
 RE_BROKER_VERSION = re.compile(r"^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$")
@@ -77,7 +82,7 @@ class Settings:
 
 
 def checked_inventory_url(url: str | None) -> str:
-    """The Scout's own Broker URL, accepted only in the exact expected shape."""
+    """The Scout's own Broker URL, accepted only as the owner's pinned Broker host (0.9.78) in the exact expected shape."""
     if not isinstance(url, str) or url != url.strip():
         raise HAError("SCOUT_BROKER_URL")
     try:
@@ -298,8 +303,8 @@ class Engine:
             return Result(REFUSED, ["the Scout's key fingerprint does not match the request"])
         checked_inventory_url(scout.broker_url)
         lines = [
-            "Run the Scout once. It lists your Apps (names, versions, state) and sends that list to the "
-            "Broker. It changes nothing and stops by itself.",
+            "Run the Scout once. It lists your Apps (short ids, versions, state; no names and no settings) and sends "
+            "that list to your own Broker. It changes nothing and stops by itself.",
             f"Scout: {self.ha.scout} {scout.version}",
             f"Key fingerprint: {str(scout.key_fingerprint)[:12]}",
         ]
@@ -419,12 +424,15 @@ class Engine:
                 break
             if time.monotonic() > deadline:
                 self.j.clear_txn()
+                RB.note_scout(self.j, "failed", None, "not_finished", time.time())          # 0.9.78 MB-FABRIC-187
                 return Result(FAILED_MANUAL, [f"the Scout did not finish in time (state {state})",
                                               "nothing is stopped automatically; check the Scout log"], facts)
             time.sleep(self.s.poll)
         outcome, parsed = parse_scout_result(self.ha.scout_latest_logs())
         self.j.clear_txn()
         facts = {**facts, **parsed}
+        RB.note_scout(self.j, "pass" if outcome == "pass" else "failed", parsed.get("app_count"),
+                      parsed.get("scout_reason") or (None if outcome == "pass" else "no_result_line"), time.time())
         if outcome == "pass":
             self.j.audit(request_id, "SCOUT_PASS", count=parsed["app_count"])
             return Result(DONE, ["the Scout published a complete inventory to the Broker"], facts)

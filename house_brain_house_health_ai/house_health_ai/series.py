@@ -30,6 +30,14 @@ A backfill entry stamped more than an hour ahead of now was made while the clock
   ahead for longer than its error): no point can be told to be wrong, so none is moved. Once the clock is past the
   time it had reached before, the silence starts there, so putting it right is never taken for a jump ahead.
 - The set-aside points of a day go into that day's kept copy (book entry `clock_ahead`) when the day is 45 days old.
+
+0.1.5 (MB-FABRIC-232): an ordinary stop is never taken for a clock that ran ahead. `host` (host_clock.py) says which boot
+this is and whether the clock is set from the network, read before `now`.
+- In the same boot the clock that only goes forward tells how long was really passed, also across a restart of the App:
+  a stop whose length fits is an ordinary one and is not noted in `silences`.
+- Nothing is moved before the host says that its clock is set, whatever the silences suggest: until then the later time
+  may be the right one. Once it says so, every point later than now was noted on a wrong clock and is moved, also when
+  the silences cannot tell since when.
 """
 import bisect
 from datetime import datetime, timedelta
@@ -153,18 +161,33 @@ class Series:
         if rows:
             self.store.put('series:last', self.last)
 
-    def mark_silence(self, now):
+    def _really_passed(self, last, mono, boot):
+        """The seconds since the last collection by the clock that only goes forward; None in a new or unknown boot."""
+        was = self.store.get('series:boot') or {}
+        if not boot or was.get('boot') != boot or None in (last, mono, was.get('mono')) or mono < was['mono']:
+            return None
+        return mono - was['mono']
+
+    def mark_silence(self, now, mono=None, host=(None, None)):
         """Write a gap point per listed series when the last collection is more than SILENCE_S ago (see the
         module notes), then record this collection. Returns the gap's time, or None."""
         last = self.store.get('series:collected_at')
         stamped = None
         self.put_back = False
         behind = self.store.get('series:behind')
+        boot, host_set = host
+        passed = self._really_passed(last, mono, boot)
         if isinstance(last, (int, float)) and now < last:
-            self.put_back = self._set_aside(now, last)
+            self.put_back = (boot is None or bool(host_set)) and self._set_aside(now, last)
             if not self.put_back:
                 behind = max(behind or 0, last)             # a time already lived through, up to here
                 self.store.put('series:behind', behind)
+        if host_set and behind is not None and behind - now > SILENCE_S:
+            self.put_back = self._set_aside(now, behind, sure=True)
+            behind = None                                   # the host's clock is right: that later time was the wrong one
+            self.store.put('series:behind', None)
+            # What was not seen begins after the newest reading left, not in the middle of real ones.
+            last = max(last, self.db.execute('SELECT COALESCE(MAX(t), 0) FROM pts WHERE s IS NOT ?', ('na',)).fetchone()[0])
         elif behind is not None and now >= behind:
             last, behind = behind, None                     # past it again: only what follows it was not seen
             self.store.put('series:behind', None)
@@ -173,26 +196,29 @@ class Series:
             with self.db:
                 self.db.executemany('INSERT OR IGNORE INTO pts VALUES (?,?,?,?)',
                                     [(entity, stamped, None, 'na') for entity in sorted(HISTORY)])
-                if behind is None:
+                if behind is None and not (passed is not None and abs(now - last - passed) <= SILENCE_S):
                     self.db.execute('INSERT OR REPLACE INTO silences VALUES (?,?)', (float(last), float(now)))
             # The next live reading is written again, even when it equals the one before the silence.
             self.last = {entity: 'None|na' for entity in HISTORY}
             self.store.put('series:last', self.last)
             silences = self.store.get('series:silences', 0)
             self.store.put('series:silences', silences + 1)
-        self.store.put('series:collected_at', float(now))
+        with self.db:                       # both or neither: the two clocks are only worth something as a pair
+            self.db.executemany('INSERT OR REPLACE INTO kv VALUES (?,?)', [
+                ('series:collected_at', encode(float(now))), ('series:boot', encode({'boot': boot, 'mono': mono}))])
         return stamped
 
-    def _set_aside(self, now, last):
+    def _set_aside(self, now, last, sure=False):
         """The clock went back from `last` to `now`. When it had been ahead (see the module notes), move every point
-        later than now out of the learners' table and return True. One transaction: a stop leaves all of it or none."""
+        later than now out of the learners' table and return True. One transaction: a stop leaves all of it or none.
+        `sure`: the host said that the clock is right now, so it had been ahead, also when no silence shows since when."""
         jump = self.db.execute('SELECT start, end FROM silences WHERE start <= ? AND end > ? ORDER BY end DESC LIMIT 1',
                                (now, now)).fetchone()
-        if jump is None:
+        if jump is None and not sure:
             return False            # a time the App already lived through: the clock is behind now, not ahead before
-        start, end = jump
+        start, end = jump or (now, now)
         later = self.db.execute('SELECT COALESCE(SUM(end - start), 0) FROM silences WHERE start >= ?', (end,)).fetchone()[0]
-        if last - end - later > now - start + SILENCE_S:
+        if last - end - later > now - start + SILENCE_S and not sure:
             return False            # more time lived since that jump than has really passed: it was an ordinary stop
         for recs in self.days.values():         # days read on the wrong clock are read again
             for day in [d for d, rec in recs.items() if rec.get('at', 0) > now]:
@@ -205,7 +231,8 @@ class Series:
             self.db.execute('DELETE FROM silences WHERE start > ?', (now,))
             self.db.execute('UPDATE silences SET end=? WHERE start=?', (now, start))
             self.db.executemany('INSERT OR REPLACE INTO kv VALUES (?,?)',
-                                [('series:last', encode(self.last)), ('history:days', encode(self.days))])
+                                [('series:last', encode(self.last)), ('history:days', encode(self.days)),
+                                 ('series:put_back', encode(True))])       # until the runtime did its part (collect)
         return True
 
     def _wrong_clock(self, points):

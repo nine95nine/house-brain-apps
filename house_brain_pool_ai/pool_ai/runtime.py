@@ -5,6 +5,12 @@ update the ledgers that outlive the 45-day series. Nothing here writes to Home A
 
 A kill-switch hold stops collection, backfill and learning; it is shown as HELD, never as a problem
 unless the switch itself is missing, stale or unknown.
+
+0.1.4 (MB-FABRIC-231): until the Pi's clock is known to be set after a start, readings are kept apart and nothing is
+learned, read back or cleaned up; what a clock that ran ahead stamped is set aside and never read as real (pi_clock.py,
+series.py), and work goes on at once when the clock is put back. A day the learners no longer read is kept for good before
+it leaves the working table (kept_days.py, MB-FABRIC-238); while that is not possible, nothing of it is cleared and the
+App's database is reported as a problem.
 """
 import resource
 import sqlite3
@@ -15,11 +21,14 @@ from pathlib import Path
 from . import __version__
 from . import cell, demand, nextbest, pump, salt
 from .entities import CELL, GAP, GENERATION, PUMP, SALT, TEMPERATURE, TESTS, number
+from .kept_days import MAX_BYTES
+from .pi_clock import elapsed
 from .series import KEEP_DAYS, Series, local, local_day
 from .store import Store
 from .transport import TransportError
 
 FAST_S, LEARN_S, PRUNE_S = 60, 300, 3600
+DB_CAP_MB = 64 + MAX_BYTES // 1048576       # the 64 MB of 0.1.3, and the room for the kept days
 WINDOW_S = KEEP_DAYS * 86400
 KEEP_TESTS, KEEP_PAIRS, KEEP_RUNS = 400, 400, 500
 RESERVED = {
@@ -55,10 +64,10 @@ def merge(ledger, fresh, key, cut, keep):
 
 
 class Runtime:
-    def __init__(self, data_dir, client, gate, max_mb=64):
+    def __init__(self, data_dir, client, gate, max_mb=DB_CAP_MB, host=None):
         self.store = Store(Path(data_dir) / 'pool_ai.sqlite', max_mb=max_mb)
         self.client, self.gate = client, gate
-        self.series = Series(self.store)
+        self.series = Series(self.store, host)
         self.last = {'fast': 0., 'learn': 0., 'prune': 0.}
         self.cycle_at = self.good_at = None
         self.cycle_seconds = None
@@ -104,20 +113,24 @@ class Runtime:
             return False
 
     def collect(self, states, now):
-        self.inputs['store'] = True
+        self.inputs['store'] = not self.series.kept.stuck
+        self.series.look_at_clock(now)
         self.series.add_live(states, now)
         self.now_view = self.view(states)
+        if self.series.clock.waiting:
+            return True         # readings are kept apart; the rest waits until the clock is known to be set
         try:
             self.backfill_last = self.series.backfill_step(self.read_history, now)
         except (OSError, ValueError):
             self.backfill_last = 'FAILED'
         self.inputs['history'] = {'IDLE': 'IDLE', 'DONE': True, 'EMPTY': True}.get(self.backfill_last, False)
-        if now - self.last['learn'] >= LEARN_S:
+        if elapsed(now, self.last['learn'], LEARN_S):
             self.learn(now, states)
-        if now - self.last['prune'] >= PRUNE_S:
+        if elapsed(now, self.last['prune'], PRUNE_S):
             self.last['prune'] = now
             self.series.prune(now)
             self.store.prune(now)
+            self.inputs['store'] = not self.series.kept.stuck
         return True
 
     def read_history(self, entity, start, end):

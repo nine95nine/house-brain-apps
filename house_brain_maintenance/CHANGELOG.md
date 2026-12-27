@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.9.78
+
+**What changed:**
+
+- **The page names the true reason when the free reviewer is silent.** It always said "the Companion is not answering,
+  or the day's budget is spent". This week the Companion does answer, but it refuses the house's data because its own
+  copy of the rules is older. The page now says that, and that a Companion update fixes it. Every other reason gets its
+  own words too.
+- **The weekly list tells the truth.** The page kept "installs by themselves on Saturday" for a week, also for an
+  update that had failed here and will not be tried again (Home Assistant 2026.12.3). An update that will not install
+  now leaves that text at once.
+- **A smoke/CO detector that stopped reporting shows in the Recovery Report.** Until now the report said "Smoke/CO
+  sensors: back" while a detector was offline, because "no smoke" and "no answer" looked the same. It is shown as "a
+  detector is not reporting (not an alarm)". It never sends an alarm; the urgent "sensors not back" message works
+  exactly as before.
+- **More can be checked without asking you.** The status sensor now carries the counts of the December 20 clean-up of
+  log problem names and the last result of the Inventory Scout (pass or fail, how many Apps, reason code, time).
+- **The Scout's key can only go to your own Broker.** Its exact address is fixed in this App, and the question on your
+  phone now says what really leaves the house: short ids, versions and state, no names.
+- **Your phone is told when Home Assistant hangs while the Pi is fine.** The outside watch at Cloudflare could always
+  tell you "home not reachable", but only when the whole Pi went silent. The small "still alive" signal now also says
+  whether Home Assistant answers. If it does not for about 15 to 25 minutes, you get one message, and one more when it
+  answers again. An update or a restore sends nothing for up to 90 minutes, so a planned night job does not wake you.
+- **The nightly history copy also keeps the hourly statistics.** Those are the long-term numbers behind the yearly
+  graphs. They lived only in Home Assistant's own database, and on December 21 that database was lost. Each night the
+  App reads them back from its own copy and checks that they match Home Assistant.
+- **A half day is no longer filed as a whole one.** If Home Assistant started a new history database during a day, the
+  copy of that day is marked as partial, you get one quiet warning in the problem list, and nothing is guessed for the
+  missing hours. The copy of December 21 was filed as clean and even said that some sensors had not changed all day.
+
+**Why it helps you:** the page stops sending you to wait for things that waiting does not fix, and a silent smoke
+detector can no longer look fine in the report after an outage.
+
+**Anything to watch:** nothing to set up. The Companion update itself is separate and needs your Approve; until then
+the page says so. The first Scout result appears after the App has looked in the Scout's log (within an hour), and
+stays empty if the Pi was restarted since the last run. The new outage message goes only to you, through the same ntfy channel
+as before, and only if the outside watch is set up. If an update is still not finished after 90 minutes you are told
+too; do not unplug the Pi then, open Home Assistant or the Pi's own page first.
+
 ## 0.9.77
 
 **What changed:** Maintenance no longer switches Home Assistant off to restore a backup when a failed Home Assistant

@@ -35,6 +35,7 @@ from .series import local
 
 MIN_PAIRS = 8
 MERGE_S = 30 * 60
+PRESS_AHEAD_S = 120
 MIN_PAIR_S = 6 * 3600
 MAX_PAIR_S = 7 * 86400
 MIN_COVERAGE = 0.9
@@ -95,7 +96,9 @@ def tests(logged, fc, cya, ph, dropped=None):
     ZERO_TEST_RESET), unless a later real press in the same test corrects it, which, as in 0.1.2, counts
     nothing. The 30 minutes are timed from the last press (`last`), not from the kept entry, so which presses
     form one test is exactly as in 0.1.2; only which entry is kept, and that count, change."""
-    times = sorted({at for at in (stamp(s) for _, _, s in logged) if at is not None})
+    # 0.1.4: the button carries the time of its press; a press later than the moment it was read was made on a clock that
+    # ran ahead, and is no test at that time, now or when it comes (MB-FABRIC-231).
+    times = sorted({at for t, _, s in logged for at in (stamp(s),) if at is not None and at <= t + PRESS_AHEAD_S})
     out, absorbed = [], []
     last = None
     for at in times:

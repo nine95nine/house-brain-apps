@@ -1,13 +1,15 @@
 # House Brain Water AI
 
-Version 0.2.3 (shadow; 0.1.1 added `GET /answer`, A4; 0.2.0 adds the AZMET weather comparison, Stage A,
+Version 0.2.4 (shadow; 0.1.1 added `GET /answer`, A4; 0.2.0 adds the AZMET weather comparison, Stage A,
 design `docs/house-brain/WATER_AI_AZMET_STAGE_A_DESIGN_2026-11-21.md`, build review
 `docs/validation/WATER_AI_AZMET_STAGE_A_DESIGN_REVIEW_2026-12-14.md`, owner picks 2026-12-13: the
 median of four Phoenix-area stations and the Penman-Monteith ET0; 0.2.1 fixes what the first live read showed,
 build review `docs/validation/WATER_AI_0_2_1_FIRST_READ_FIXES_REVIEW_2026-12-14.md`; 0.2.2 builds the findings of the
 full review of installed 0.2.1, `docs/validation/WATER_AI_0_2_1_INSTALLED_FULL_R3_DESIGN_REVIEW_2026-12-23.md`, build
 review `docs/validation/WATER_AI_0_2_2_DESIGN_REVIEW_2026-12-23.md`, MB-FABRIC-152; 0.2.3 starts
-with the house, `docs/validation/WATER_AI_0_2_3_AND_START_ON_BOOT_DESIGN_REVIEW_2026-12-26.md`, MB-FABRIC-180). It starts with the house (`boot: auto`). Only `SHADOW` mode exists. Design:
+with the house, `docs/validation/WATER_AI_0_2_3_AND_START_ON_BOOT_DESIGN_REVIEW_2026-12-26.md`, MB-FABRIC-180; 0.2.4 keeps apart what a
+wrong clock stamped and keeps days older than 120 days for good,
+`docs/validation/CLOCK_REPAIR_WATER_COOLING_POOL_DESIGN_REVIEW_2026-12-27.md`, MB-FABRIC-223). It starts with the house (`boot: auto`). Only `SHADOW` mode exists. Design:
 `docs/house-brain/WATER_AI_DESIGN_R1.md` (owner pop-ups 2026-10-26 "RO + yard ledger, slots
 reserved", "Reserve a slot now", "Separate Apps", "Approve design").
 
@@ -50,7 +52,7 @@ reserved", "Reserve a slot now", "Separate Apps", "Approve design").
 
 ## History
 
-Home Assistant keeps full detail for 40 days. Once started, Water AI reads those days for its 17 listed series, one series-day a minute, oldest first, never today: about 11 hours once, then one day a night. A renamed timer's two spellings are read together and kept as one series. The RO pressure day is read in four 6-hour pieces, so no reply comes near the 4 MB cap. It keeps everything in its own database for 120 days, at most one numeric reading a minute; valve edges and gaps are always kept. A failed read is retried at most 3 times, 15 and then 30 minutes apart, and never filled in. One missed minute in the RO pressure holds the previous reading; a longer gap stays a gap.
+Home Assistant keeps full detail for 40 days. Once started, Water AI reads those days for its 17 listed series, one series-day a minute, oldest first, never today: about 11 hours once, then one day a night. A renamed timer's two spellings are read together and kept as one series. The RO pressure day is read in four 6-hour pieces, so no reply comes near the 4 MB cap. It keeps the last 120 days in its working tables (older days are kept for good in packed form, see below), at most one numeric reading a minute; valve edges and gaps are always kept. A failed read is retried at most 3 times, 15 and then 30 minutes apart, and never filled in. One missed minute in the RO pressure holds the previous reading; a longer gap stays a gap.
 
 ## Outputs
 
@@ -82,9 +84,9 @@ Every cycle reads `sensor.house_brain_ai_kill_switch_effective`. FULL_STOP holds
 
 - About 1,472 local requests a day: states each minute (1,440), plus 32 history reads a night after the first catch-up (1,248 once, over about 11 hours). Outside Home Assistant: at most 40 AZMET calls a day (4 on a normal night). No paid API.
 - Python standard library only.
-- 256 MiB address cap. App-owned SQLite (mode 0600, at most 64 MB): the RO minute series and the change points for 120 days (about 20 MB). If the database cannot be written, the cycle fails and is reported as a problem; the App keeps running.
+- 256 MiB address cap. App-owned SQLite (mode 0600, at most 128 MB; 64 MB before 0.2.4): the RO minute series and the change points for 120 days (about 20 MB), and at most 80 MB of packed older days. If the database cannot be written, the cycle fails and is reported as a problem; the App keeps running.
 - From 0.2.2 any other unexpected error in one cycle is also a failed cycle (`CYCLE_FAILED`, the error's class on the status), and the next minute runs as usual. A minute whose recorder read took more than 20 seconds makes no AZMET call; the call waits for a later minute.
-- From 0.2.2 the App runs under its own AppArmor profile (`apparmor.txt`): Python from its own folder, its own `/data`, Arizona time zone data, outbound TCP and its ingress port; nothing else on the host.
+- From 0.2.2 the App runs under its own AppArmor profile (`apparmor.txt`): Python from its own folder, its own `/data`, Arizona time zone data, the random name of this start of the Pi (`/proc/sys/kernel/random/boot_id`, from 0.2.4), outbound TCP and its ingress port; nothing else on the host.
 
 Health names `AZMET_WEATHER_STALE` only when the newest usable weather day ended more than 48 hours ago (one failed call is not a problem); before any weather arrives it is idle for 48 hours.
 
@@ -96,14 +98,27 @@ Health names `AZMET_WEATHER_STALE` only when the newest usable weather day ended
 - Leak handling before the #124 hardware.
 - Indoor plants before their hardware.
 
-## What it keeps, and for how long (0.2.2)
+## When the Pi's clock is wrong (0.2.4)
+
+The Pi has no battery clock. After a power cut it starts with an old or wrong time and jumps once the internet is back. Water AI does not guess from gaps; each minute it asks three things of the Pi itself, all read-only and without any new permission in Home Assistant: the random name of this start (`boot_id`), the seconds since the start, and the kernel's own word that the clock was set from the network (the same test as the host's "NTP synchronized").
+
+- Until the clock of this start is known to be set, readings go to `set_aside`, and nothing is learned, forecast, scored, read back or cleaned up. The page says so. When the clock turns out right without having moved more than 2 minutes, the readings are put back. When it had to be moved, they stay apart for good.
+- When the clock is known to be set and something is stamped later than now, a clock that ran ahead made it: it moves to `set_aside`. Forecasts frozen then go with it, and the nightly history read leaves out what Home Assistant recorded in that stretch.
+- An ordinary stop, an update or a restart never moves anything.
+- After a day without the network's time the clock is believed, so a long internet outage does not stop the App. Should the kernel not answer at all, the clock is believed 30 minutes after a start, or as soon as it is seen to move.
+- Limits, none of which loses a reading: a start that ended before its clock was ever set leaves its readings apart, right or wrong; if a clock the kernel already called set turns out to have been ahead for longer than its error, only what is later than now can be told to be wrong.
+
+## What it keeps, and for how long (0.2.2, 0.2.4)
 
 Everything is in the App's own SQLite (`/data/water_ai.sqlite`), never in Home Assistant's recorder.
 
 | Table | What | Kept |
 |---|---|---|
-| `psi` | RO tank pressure, one value a minute | 120 days, then the oldest minutes are pruned each hour (a learner's working copy; Home Assistant's recorder holds the source for 40 days) |
-| `pts` | change points of the yard and context series (valve edges and gaps, Orbit totals, battery, next watering, rain delay, garden temperature) | 120 days, then pruned the same way |
+| `psi` | RO tank pressure, one value a minute | the last 120 whole local days, the learners' working table; from 0.2.4 an older day leaves it only after it is in `kept_days` and that copy has been opened again and matches |
+| `pts` | change points of the yard and context series (valve edges and gaps, Orbit totals, battery, next watering, rain delay, garden temperature) | the same |
+| `kept_days` | from 0.2.4: every day of `psi` and `pts` older than 120 days with its backfill book, one packed record a day with a SHA-256 checksum | kept for good, never updated or deleted (the table refuses both); about 18 KB for a busy test day, at most 80 MB (about twelve years). When full, or when a copy does not match, nothing is cleared, and the page and `/health` say so |
+| `set_aside` | from 0.2.4: what was read or forecast while the clock was not known to be right | kept for good, never read by a learner; only readings whose clock turns out right leave it, back into the tables above |
+| `clock_stretches` | from 0.2.4: when the clock was not known to be right, and what it turned out to be | kept for good; a few numbers each |
 | `kv` | small App state: the last value of each series, the backfill day book, the weather call state, and the forecast book | the forecast book keeps the last 400 forecasts (older ones drop off as new ones are frozen); the rest is replaced in place |
 | `azmet_days` | each station's daily ET0 and rain | kept for good; a day AZMET revises is updated in place |
 | `azmet_revisions` | every old value a revision replaced | kept for good, append only |
@@ -111,4 +126,4 @@ Everything is in the App's own SQLite (`/data/water_ai.sqlite`), never in Home A
 
 ## Recovery
 
-Stop the App; it holds nothing that needs undoing, and it changes nothing in the house while stopped. Do not delete its database: the AZMET revision log and anything older than Home Assistant's 40 days exist only there. If the database itself is damaged, the App says so (`STORE_CORRUPT_RESTORE_REQUIRED`) and stops; restore it from a Home Assistant backup or ask for a reviewed fix. Going back to 0.2.2 is safe: nothing in the database changed. Going back to 0.2.1 is safe: it reads the same tables and has no new status fields, and it runs under the Supervisor's default AppArmor profile again.
+Stop the App; it holds nothing that needs undoing, and it changes nothing in the house while stopped. Do not delete its database: the AZMET revision log and anything older than Home Assistant's 40 days exist only there. If the database itself is damaged, the App says so (`STORE_CORRUPT_RESTORE_REQUIRED`) and stops; restore it from a Home Assistant backup or ask for a reviewed fix. Going back to 0.2.3 is safe while the database is under 64 MB (it is about 20 MB): it ignores the new tables, but deletes readings older than 120 days again. Going back to 0.2.2 is safe in the same way. Going back to 0.2.1 is safe: it reads the same tables and has no new status fields, and it runs under the Supervisor's default AppArmor profile again.

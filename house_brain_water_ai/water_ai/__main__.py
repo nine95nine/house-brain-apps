@@ -12,6 +12,7 @@ from .answers import answer
 from .azmet import AzmetClient
 from .health import build, digest, proposals
 from .interlock import safety_interlock
+from .pi_clock import look
 from .runtime import Runtime
 from .transport import Client
 from .web import Server
@@ -38,7 +39,7 @@ def main():
         client = Client(os.environ.get('SUPERVISOR_TOKEN'))
     except ValueError:
         raise SystemExit('HA_API_TOKEN_REQUIRED: Supervisor did not provide the API token')
-    runtime = Runtime(args.data, client, gate, weather=AzmetClient())
+    runtime = Runtime(args.data, client, gate, weather=AzmetClient(), host=look)
     stop = Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())

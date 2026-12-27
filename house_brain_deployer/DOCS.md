@@ -251,6 +251,7 @@ Two fixed requests set up the House Brain Companion (the free explain-only AI) w
 - Generic deployments write only `/config/packages/<name>.yaml` files and keep the old copy as `<name>.yaml[.tag].bak`.
 - 0.3.9 adds one fixed repair: remove an obsolete HTTP block from `configuration.yaml` after confirming the migrated Network settings already match. The AI receives hashes, never the configuration contents. You approve inspection, then separately deployment and restart. Unsupported files or mismatched settings are refused.
 - 0.3.24 adds one fixed tidy: rename `house_energy_brain_v1_1.yaml copy.bak` (the space in the name) to `house_energy_brain_v1_1.yaml.copy.bak`. Same bytes, one Approve tap, backup and checks first, no restart. A request cannot name any other file.
+- 0.3.77 adds one fixed tidy: old backup copies in the packages folder move into one dated archive folder, copied and checked first, after one tap (see "Put the old backups away"). A request can name no file and no folder.
 - Cannot touch `secrets.yaml`, `.storage` files or other Apps. Dashboards change only through the 0.3.43 rename above (Home Assistant's own dashboard save, one dashboard, named entity ids only, after your Approve and a backup). No arbitrary root configuration editor or HTTP settings mutation is provided.
 - 0.3.58 adds the weather add-on install above: one integration folder (`custom_components/hb_weather_observer`), its files only from a merged commit, two taps. It cannot add, change or remove any other integration.
 - 0.3.30 adds the Companion set-up above: one integration (llama.cpp), one URL, one model, no control API, one voice assistant. It cannot add or change any other integration, agent or assistant.
@@ -286,7 +287,7 @@ Deployer so a notification tap can open its approval page. Existing saved option
 | `approval_timeout_minutes` | How long a deploy (or lookup) request waits for your tap: 2–720 min, default 360 (6 h). No answer = Reject (from 0.3.8 the AI may ask again up to twice; see **Asked again after no answer**). While it waits, other requests queue behind it. A Home Assistant restart while waiting does not end the wait: the approval page still works, and the push buttons come back within about 30 s |
 | `restart_approval_timeout_minutes` | How long the restart approval waits: 2–60 min. From 0.3.40 the default for a new install is 60 (was 10, at most 30); an existing install keeps its saved value, so set 60 here if you want the hour. The new files are already in place while it waits; if Home Assistant restarts by itself meanwhile, the Deployer finds that on its next check and reports it on the tracking issue |
 | `require_phone_unlock` | Keep `true` (Approve needs Face ID / passcode) |
-| `clear_freeze_for` | Leave empty. Only used if the App tells you it is frozen |
+| `clear_freeze_for` | Leave empty. Only used if the App tells you it is frozen; the message gives the exact text to put here (from 0.3.77 also after a failed Undo) |
 | `return_to_previous_history` | Leave `false`. Emergency switch (from 0.3.23, draft #985): when `true`, the next start sets the moved-history selection aside and uses the previous history, which was never changed. Turn it back to `false` afterwards; **Select** refuses while it is on |
 
 ## Status
@@ -512,13 +513,38 @@ next start asks you once on your phone to recover it. That ask has **no approval
 up and says "Starting" while it waits): press and hold the notification, or drag it down, and tap **Approve**. The Deployer reads the original request, puts the old
 files back and stops. Press **Start** once more and it runs normally. Ask the chat that filed the install to file it again.
 
-## Already done, not asked again — from 0.3.76
+## After a power cut: already handled, missed, or paused again — from 0.3.76, corrected in 0.3.77
 
 A power cut can take the Deployer's newest notes while the work itself is done. Before it asks you about a request it
-does not know, the Deployer looks for its own earlier result on that request's GitHub issue. If it finds one, it asks
-nothing and tells you once: "already done, not asked again". Only results posted by the Deployer itself count, never
-what a person or another program writes. If GitHub cannot be read, you are asked as before. If the change is missing in
-the house after all, ask an AI chat to file it again under a new request id.
+does not know, the Deployer looks for its own earlier results on that request's GitHub issue. Only results posted by the
+Deployer itself count, never what a person or another program writes. What happens then:
+
+| What it finds | What it does |
+|---|---|
+| A result: installed, taken off again with Undo, refused, rejected, put back | Asks nothing. One message says in plain words what happened that time. |
+| Only a question that nobody answered in time | Asks you again, as if it were new. Nothing had been changed. |
+| The same, but "Try again" was answered later | Goes by that later answer and asks nothing. |
+| An install or Undo that could not be put back by itself | **Paused for safety again.** Nothing runs until the files were checked. The message names the line `clear_freeze_for` in the app's Configuration. |
+| Nothing, or GitHub cannot be read | Asks as before. Files that are already in the house are not installed again. |
+
+If many notes were lost, it reads all of them first, 25 at each check, and asks nothing new until that is done. If a
+change is missing in the house after all, ask an AI chat to file it again under a new request id.
+
+## Put the old backups away — from 0.3.77
+
+Every install leaves a backup copy in the packages folder. Over the years these became hundreds. One closed job moves
+them into one dated folder, `/config/.hbd_integrations/package_backups_<date>_<request id>`:
+
+1. An AI chat files the request. It cannot name a file or a folder; the Deployer decides by one rule. Only plain files
+   whose name ends in `.bak` or `.backup`, with at most four digits after it, count. Home Assistant loads none of them.
+2. You get one question: how many files, how big, and how many stay. A backup that **Undo** still needs stays.
+3. After Approve every file is copied, read back and compared. Only when all copies are right are the old ones taken
+   away. Nothing is deleted that is not in the archive, and nothing is restarted.
+4. If the power goes in the middle, the same list goes on at the next start, without a new question. A file that changed
+   meanwhile stays. If Home Assistant's own check complains afterwards, every file is put back.
+
+The archive holds an `INDEX-….json` with the fingerprint of every file. To bring one back, copy it to the packages folder
+under its old name (File editor or Samba), or ask an AI chat.
 
 ## How full the Deployer's own history is — from 0.3.76
 

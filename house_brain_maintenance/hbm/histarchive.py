@@ -15,6 +15,7 @@ Day file format (JSON Lines, one object per line):
   then:   {"e": entity_id, "r": [[seconds since window start, state, changed attributes only], ...]}
           (a carried entity, below, also has "carried_from": "YYYY-MM-DD")
   then:   {"st": statistic_id, "p": "5minute", "r": [statistics rows as Core returns them]}
+  then:   {"st": statistic_id, "p": "hour", "r": [...]}                (0.9.78; day files before it have none)
 
 Rules:
 * Read-only toward Home Assistant; writes only under the archive root.
@@ -48,6 +49,16 @@ reads the newest night's day records back from the archive folder, so an unexpla
 warning (``issues.from_history_drops``) that survives an App restart and clears by itself after the next clean night.
 It reads only the archive's own small ``.meta.json`` files (at most ``RECENT_SCAN_DAYS``), again only when
 ``index.json`` changed.
+
+0.9.78 (MB-FABRIC-132 and the detector half of MB-FABRIC-133): on 2026-12-21 Home Assistant's history database was
+replaced at about 23:08Z. The hourly long-term statistics lived only in it, and that day's copy was filed as clean.
+* **Hourly statistics** of the day are kept in the same day file (``"p": "hour"``), counted in the meta. Before the
+  day is finished they are read back from the file alone and compared with a second read from Core (``hourly_check``);
+  a difference is reported, the day is kept.
+* **Partial day:** Core answers every full day with each entity's value at 00:00Z. When the earliest row of the whole
+  house is more than ``PARTIAL_AFTER`` later, its database began during that day. The meta says so (``partial_day``)
+  and one warning is raised. On such a day nothing is carried: "no row" then means "not known", not "unchanged"
+  (seen: the copy of 2026-12-21 says a sensor that changed all day was unchanged).
 ``CONTROL_AUTHORITY=NONE``.
 """
 from __future__ import annotations
@@ -75,7 +86,11 @@ RESTRICTED_DOMAINS = frozenset({"alarm_control_panel", "camera", "device_tracker
                                 "person", "zone"})
 FREE_TEXT_DOMAINS = frozenset({"input_text"})
 DENY_PREFIXES = ("sensor.hb_health_", "binary_sensor.hb_health_")
-STAT_PERIOD = "5minute"                  # hourly statistics are kept forever by Core itself
+STAT_PERIOD = "5minute"
+HOUR_PERIOD = "hour"                     # 0.9.78: Core keeps these for ever, but only in the one database
+STAT_CHUNK = 50
+MAX_HOUR_ROWS = 25                       # one day of hourly rows; more means Core answered another question
+PARTIAL_AFTER = 3600.0                   # the house's first row this long after 00:00Z: the database began that day
 MAX_RANGE_DAYS = 45
 MAX_NAMED = 50                           # ids named in the meta per list
 RECENT_SCAN_DAYS = KEEP_DAYS + 1         # 0.9.73 F1: day records read back for the newest night (a catch-up night
@@ -230,6 +245,83 @@ def _read_entities(ha, sock_holder: list, start_iso: str, end_iso: str, ids: lis
     return unread
 
 
+def _read_hourly(ha, sock_holder: list, start_iso: str, end_iso: str, sids: list[str], deadline: float,
+                 on_rows) -> list[str]:
+    """0.9.78: the day's hourly statistics, ``STAT_CHUNK`` ids a call, split on failure like ``_read_entities``."""
+    unread: list[str] = []
+    queue = [sids[i:i + STAT_CHUNK] for i in range(0, len(sids), STAT_CHUNK)]
+    while queue:
+        if _monotonic() >= deadline:
+            raise CapReached()
+        ids = queue.pop(0)
+        try:
+            part = ha.statistics_full(sock_holder[0], start_iso, end_iso, ids, HOUR_PERIOD)
+        except Exception:  # noqa: BLE001 - Core said no: split, on a fresh socket
+            try:
+                sock_holder[0].close()
+            except Exception:  # noqa: BLE001
+                pass
+            sock_holder[0] = ha.ws(max_size=WS_MAX_BYTES)
+            if len(ids) > 1:
+                queue[0:0] = [ids[:len(ids) // 2], ids[len(ids) // 2:]]
+            else:
+                unread += ids
+            continue
+        for sid in ids:
+            rows = part.get(sid) if isinstance(part, dict) else None
+            if isinstance(rows, list) and len(rows) > MAX_HOUR_ROWS:
+                unread.append(sid)
+            elif isinstance(rows, list) and rows:
+                on_rows(sid, rows)
+    return unread
+
+
+def hourly_series(path: str) -> dict[str, list]:
+    """0.9.78: one day's hourly statistics, rebuilt from its archive file alone. {} for a day file before 0.9.78."""
+    out: dict[str, list] = {}
+    with lzma.open(path, "rb") as fh:
+        for raw in fh:
+            if raw.startswith(b'{"st":'):
+                obj = json.loads(raw)
+                if obj.get("p") == HOUR_PERIOD:
+                    out[str(obj["st"])] = obj["r"]
+    return out
+
+
+def check_hourly(ha, path: str, start_iso: str, end_iso: str, sids: list[str], deadline: float) -> dict | None:
+    """0.9.78: the hourly series in this file against a second read from Core. None: it could not be done (no time, no
+    answer); that never costs the day."""
+    kept = hourly_series(path)
+    live: dict[str, list] = {}
+    try:
+        holder = [ha.ws(max_size=WS_MAX_BYTES)]
+        try:
+            unread = _read_hourly(ha, holder, start_iso, end_iso, sids, deadline,
+                                  lambda sid, rows: live.update({sid: json.loads(_line(rows))}))
+        finally:
+            holder[0].close()
+    except Exception:  # noqa: BLE001 - CapReached included
+        return None
+    same = [s for s in live if kept.get(s) == live[s]]
+    differ = sorted((set(kept) | set(live)) - set(same) - set(unread))
+    return {"series": len(same) + len(differ), "rows": sum(len(live[s]) for s in same), "differ": len(differ),
+            "differ_ids": [I.scrub(s, 200) for s in differ[:MAX_NAMED]], "not_compared": len(unread)}
+
+
+def partial_day(root: str, day: str, first_row_s: float | None) -> dict | None:
+    """0.9.78 (MB-FABRIC-133): the house's first row of the day comes hours after 00:00Z, so Core's database began
+    during it. None for a normal day. Also names the days just before it that have no copy at all."""
+    if first_row_s is None or first_row_s <= PARTIAL_AFTER:
+        return None
+    before, d = [], previous_day(day)
+    while len(before) < KEEP_DAYS and not os.path.exists(day_paths(root, d)[1]):
+        before.append(d)
+        d = previous_day(d)
+    return {"first_row_s": round(first_row_s, 1), "hours_covered": round((86400 - first_row_s) / 3600, 1),
+            "why": "Home Assistant's history database began during this day",
+            "days_missing_before": sorted(before) if len(before) < KEEP_DAYS else []}
+
+
 def archive_day(ha, day: str, root: str, chunk: int, deadline: float, ids: list[str] | None = None,
                 snapshot: dict | None = None) -> dict:
     """Archive one UTC day. Returns a status dict: status in {WRITTEN, EXISTS, CAP, EMPTY}."""
@@ -244,7 +336,9 @@ def archive_day(ha, day: str, root: str, chunk: int, deadline: float, ids: list[
     left_out = len(all_ids) - len(keep)
     os.makedirs(os.path.dirname(final), exist_ok=True)
     tmp = final + ".tmp"
-    counts = {"entities": 0, "entities_with_rows": 0, "rows": 0, "statistics_ids": 0, "statistics_rows": 0}
+    counts = {"entities": 0, "entities_with_rows": 0, "rows": 0, "statistics_ids": 0, "statistics_rows": 0,
+              "hourly_ids": 0, "hourly_rows": 0}
+    first_row: float | None = None
     no_rows: list[str] = []
     sock_holder = [ha.ws(max_size=WS_MAX_BYTES)]
     try:
@@ -255,35 +349,48 @@ def archive_day(ha, day: str, root: str, chunk: int, deadline: float, ids: list[
             lines = 1
 
             def on_rows(eid, rows):
-                nonlocal lines
+                nonlocal lines, first_row
                 counts["entities"] += 1
                 if rows:
                     counts["entities_with_rows"] += 1
                     counts["rows"] += len(rows)
-                    out.write(_line({"e": eid, "r": archive_rows(rows, start_epoch)}))
+                    kept = archive_rows(rows, start_epoch)
+                    out.write(_line({"e": eid, "r": kept}))
                     lines += 1
+                    if kept and kept[0][0] is not None:
+                        first_row = kept[0][0] if first_row is None else min(first_row, kept[0][0])
                 else:
                     no_rows.append(eid)
 
             unread = _read_entities(ha, sock_holder, start_iso, end_iso, keep, chunk, deadline, on_rows)
-            carried, gone = _carry(root, day, start_epoch, set(keep), set(no_rows), set(unread), snapshot)
+            partial = partial_day(root, day, first_row)
+            carried, gone = _carry(root, day, start_epoch, set(keep), set(no_rows), set(unread), snapshot, partial)
             for eid, row in carried:
                 counts["rows"] += 1
                 out.write(_line({"e": eid, "r": [row], "carried_from": previous_day(day)}))
                 lines += 1
             sids = [s for s in ha.statistic_ids(sock_holder[0]) if allowed(s)]
             counts["statistics_ids"] = len(sids)
-            for i in range(0, len(sids), 50):
+            for i in range(0, len(sids), STAT_CHUNK):
                 if _monotonic() >= deadline:
                     raise CapReached()
-                part = ha.statistics_full(sock_holder[0], start_iso, end_iso, sids[i:i + 50], STAT_PERIOD)
-                for sid in sids[i:i + 50]:
+                part = ha.statistics_full(sock_holder[0], start_iso, end_iso, sids[i:i + STAT_CHUNK], STAT_PERIOD)
+                for sid in sids[i:i + STAT_CHUNK]:
                     rows = part.get(sid) if isinstance(part, dict) else None
                     if isinstance(rows, list) and rows:
                         counts["statistics_rows"] += len(rows)
                         out.write(_line({"st": sid, "p": STAT_PERIOD, "r": rows}))
                         lines += 1
                 del part
+
+            def on_hourly(sid, rows):
+                nonlocal lines
+                counts["hourly_ids"] += 1
+                counts["hourly_rows"] += len(rows)
+                out.write(_line({"st": sid, "p": HOUR_PERIOD, "r": rows}))
+                lines += 1
+
+            hourly_unread = _read_hourly(ha, sock_holder, start_iso, end_iso, sids, deadline, on_hourly)
     except CapReached:
         _discard(tmp)
         return {"day": day, "status": "CAP"}
@@ -302,12 +409,14 @@ def archive_day(ha, day: str, root: str, chunk: int, deadline: float, ids: list[
     if read_back != lines:
         _discard(tmp)
         raise OSError(f"ARCHIVE_READBACK_MISMATCH:{day}")
+    hourly = check_hourly(ha, tmp, start_iso, end_iso, [s for s in sids if s not in set(hourly_unread)], deadline)
     meta = {"schema": SCHEMA + ".meta", "day_utc": day, "window_utc": [start_iso, end_iso], "file": os.path.basename(final),
             "sha256": digest, "bytes": size, "lines": lines, **counts, "unread": len(unread),
             "unread_ids": [I.scrub(e, 200) for e in unread[:20]], "left_out_private": left_out,
             "left_out_rules": ["restricted_ha_domains", "input_text", "owner_deny_prefixes"],
             "carried_forward": len(carried), "carried_ids": [I.scrub(e, 200) for e, _ in carried[:MAX_NAMED]],
-            "gone_since_previous_day": gone,
+            "gone_since_previous_day": gone, "partial_day": partial, "hourly_check": hourly,
+            "hourly_unread": len(hourly_unread), "hourly_unread_ids": [I.scrub(s, 200) for s in hourly_unread[:20]],
             "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(_now())), "control_authority": "NONE"}
     os.replace(tmp, final)
     with open(meta_path + ".tmp", "w", encoding="utf-8") as fh:
@@ -315,7 +424,8 @@ def archive_day(ha, day: str, root: str, chunk: int, deadline: float, ids: list[
     os.replace(meta_path + ".tmp", meta_path)
     _update_index(root, meta)
     return {"day": day, "status": "WRITTEN", "bytes": size, "rows": counts["rows"], "unread": len(unread),
-            "carried": len(carried), "unexplained": gone.get("unexplained") if gone else None}
+            "carried": len(carried), "unexplained": gone.get("unexplained") if gone else None, "partial": partial,
+            "hourly_rows": counts["hourly_rows"], "hourly_unread": len(hourly_unread), "hourly_check": hourly}
 
 
 def _safe_snapshot(ha) -> dict:
@@ -326,7 +436,7 @@ def _safe_snapshot(ha) -> dict:
 
 
 def _carry(root: str, day: str, start_epoch: float, keep: set[str], no_rows: set[str], unread: set[str],
-           snapshot: dict) -> tuple[list[tuple[str, list]], dict | None]:
+           snapshot: dict, partial: dict | None = None) -> tuple[list[tuple[str, list]], dict | None]:
     """(carried (id, row) pairs, the day-over-day comparison for the meta; None when the previous day is not
     archived)."""
     prev = previous_entities(root, day, no_rows)
@@ -335,7 +445,7 @@ def _carry(root: str, day: str, start_epoch: float, keep: set[str], no_rows: set
     prev_ids, prev_rows = prev
     carried: list[tuple[str, list]] = []
     after = 0                                          # carried although Core's time is after the day (a restart)
-    for eid in sorted(no_rows & prev_ids):
+    for eid in sorted(no_rows & prev_ids) if partial is None else ():     # 0.9.78: no row proves nothing that day
         now = snapshot.get(eid)
         row = carried_row(prev_rows.get(eid) or [])
         if now is None or row is None:
@@ -354,6 +464,9 @@ def _carry(root: str, day: str, start_epoch: float, keep: set[str], no_rows: set
             "unexplained": len(unexplained), "unexplained_ids": [I.scrub(e, 200) for e in unexplained[:MAX_NAMED]],
             "unread": len(prev_ids & unread), "core_states_read": bool(snapshot),
             "carried_core_updated_after_day": after}
+    if partial is not None:                            # explained: the partial day has its own warning
+        gone.update(unexplained=0, unexplained_ids=[], not_known_partial_day=len(unexplained),
+                    not_known_partial_day_ids=gone["unexplained_ids"])
     return carried, gone
 
 
@@ -386,8 +499,10 @@ def _update_index(root: str, meta: dict) -> None:
             raise ValueError
     except (OSError, ValueError):
         idx = {"schema": SCHEMA + ".index", "days": {}}
-    idx["days"][meta["day_utc"]] = {k: meta[k] for k in ("file", "sha256", "bytes", "rows", "entities_with_rows",
-                                                         "statistics_rows", "unread")}
+    idx["days"][meta["day_utc"]] = {k: meta.get(k) for k in ("file", "sha256", "bytes", "rows", "entities_with_rows",
+                                                             "statistics_rows", "hourly_rows", "unread")}
+    if meta.get("partial_day"):
+        idx["days"][meta["day_utc"]]["partial"] = True
     idx["days"] = dict(sorted(idx["days"].items()))
     idx["format"] = "see the day file's first line; rows are [seconds since window start, state, changed attributes]"
     with open(path + ".tmp", "w", encoding="utf-8") as fh:
@@ -403,6 +518,22 @@ def free_bytes(root: str) -> int:
             break
         probe = parent
     return shutil.disk_usage(probe).free
+
+
+def _add_hourly(total: dict, day: str, st: dict) -> None:
+    """One day's hourly numbers into the run's; only days with something to say are named (a catch-up run writes up to
+    39 days and its result has a size limit; every day's own numbers are in its meta)."""
+    total["rows"] += st["hourly_rows"]
+    check = st["hourly_check"]
+    if st["hourly_unread"]:
+        total["unread"][day] = st["hourly_unread"]
+    if check is None:
+        total["not_compared"].append(day)
+        return
+    total["series"] += check["series"]
+    total["match"] += check["series"] - check["differ"]
+    if check["differ"]:
+        total["differ"][day] = check["differ"]
 
 
 def run_range(ha, root: str, first: str, last: str, chunk: int, minutes: int) -> Result:
@@ -421,6 +552,8 @@ def run_range(ha, root: str, first: str, last: str, chunk: int, minutes: int) ->
     written, existing, capped, empty = [], [], [], []
     carried: dict[str, int] = {}
     unexplained: dict[str, int] = {}
+    partial: dict[str, dict] = {}
+    hourly: dict = {"rows": 0, "series": 0, "match": 0, "differ": {}, "unread": {}, "not_compared": []}
     total_bytes = 0
     for day in todo:
         if _monotonic() >= deadline:
@@ -437,6 +570,9 @@ def run_range(ha, root: str, first: str, last: str, chunk: int, minutes: int) ->
                 carried[day] = st["carried"]
             if st.get("unexplained"):
                 unexplained[day] = st["unexplained"]
+            if st["partial"]:
+                partial[day] = st["partial"]
+            _add_hourly(hourly, day, st)
         elif st["status"] == "EXISTS":
             existing.append(day)
         elif st["status"] == "CAP":
@@ -445,18 +581,28 @@ def run_range(ha, root: str, first: str, last: str, chunk: int, minutes: int) ->
             empty.append(day)
     facts = {"range_utc": [first, last], "written": written, "already_archived": len(existing),
              "not_done_yet": capped, "empty": empty, "gone_before_archive": gone, "bytes_written": total_bytes,
-             "carried_forward": carried, "unexplained_drops": unexplained,
+             "carried_forward": carried, "unexplained_drops": unexplained, "partial_days": partial, "hourly": hourly,
              "seconds": round(_monotonic() - began, 1), "root": root, "control_authority": "NONE"}
     reasons = [f"archived {len(written)} day(s) ({total_bytes / 1024 ** 2:.1f} MB compressed); "
                f"{len(existing)} already archived; {len(capped)} left for the next run"]
     if gone:
         reasons.append(f"{len(gone)} day(s) older than Home Assistant keeps ({gone[0]} .. {gone[-1]}) could not be read")
+    if empty:
+        reasons.append(f"{len(empty)} day(s) had no history in Home Assistant ({empty[0]} .. {empty[-1]}); no copy made")
+    if written:
+        reasons.append(f"hourly statistics: {hourly['rows']} rows kept; {hourly['match']} of {hourly['series']} series "
+                       "read back from the file alone match Home Assistant"
+                       + "".join(f"; {what}: {', '.join(hourly[k])}" for k, what in (
+                           ("differ", "a difference on"), ("unread", "not all readable on"),
+                           ("not_compared", "not compared on")) if hourly[k]))
     if carried:
         reasons.append("unchanged entities carried from the day before: "
                        + ", ".join(f"{d} {n}" for d, n in carried.items()))
     reasons[:0] = [f"ENTITY_DROP {day}: {n} entities archived the day before are still in Home Assistant but have no "
                    "history this day and could not be carried (named in the day's meta)"
                    for day, n in unexplained.items()]          # first: the nightly log line is cut at 400 chars
+    reasons[:0] = [f"partial day {day}: Home Assistant's history database began during it; the copy covers its last "
+                   f"{p['hours_covered']} hours" for day, p in partial.items()]
     reasons.append("read-only toward Home Assistant; files only under the archive folder")
     if not written and not existing and todo and not capped:
         return Result(FAILED, reasons, facts)
@@ -502,7 +648,19 @@ def _scan_recent(root: str) -> dict:
     out = []
     for written, day, meta in sorted(metas, key=lambda m: m[1]):
         gone = meta.get("gone_since_previous_day")
-        if newest - written > SAME_NIGHT_SECONDS or not isinstance(gone, dict):
+        if newest - written > SAME_NIGHT_SECONDS:
+            continue
+        part = meta.get("partial_day")
+        if isinstance(part, dict):                 # 0.9.78: its missing sensors are part of the same warning
+            missing = gone.get("not_known_partial_day") if isinstance(gone, dict) else 0
+            before = part.get("days_missing_before")
+            hours = part.get("hours_covered")
+            out.append({"day": day, "unexplained": 0,
+                        "partial": {"hours": hours if isinstance(hours, (int, float)) else None,
+                                    "sensors": missing if isinstance(missing, int) else 0,
+                                    "days_before": [str(d)[:10] for d in before] if isinstance(before, list) else []}})
+            continue
+        if not isinstance(gone, dict):
             continue
         try:
             n = int(gone.get("unexplained") or 0)

@@ -5,6 +5,7 @@
 - battery level 14 days ahead per zone, against "no change".
 A kind is called a forecast only after it beat its baseline on at least 5 scored days.
 """
+import json
 import statistics
 from datetime import datetime
 
@@ -16,6 +17,7 @@ KEEP = 400
 FRESH_DRAW_S = 1800          # only draws that just ended are forecast (not backfilled ones)
 DRAW_SETTLED_S = 600         # ... and only once the draw has stopped, so one draw is one forecast
 BATTERY_AHEAD_S = 14 * 86400
+NO_REFILL_S = 12 * 3600
 
 
 class Forecasts:
@@ -70,7 +72,7 @@ class Forecasts:
                     # Another draw before the tank was full again: not a test of the forecast.
                     interrupted = any(f['start'] < d['start'] < refill['end'] for d in eps['draws'])
                     f['actual'] = 'INTERRUPTED' if interrupted else round((refill['end'] - f['start']) / 60, 1)
-                elif now - f['start'] > 12 * 3600:
+                elif now - f['start'] > NO_REFILL_S:
                     f['actual'] = 'NO_REFILL_SEEN'
             elif f['kind'] == 'next_run_gallons':
                 runs = (yard.get(f['zone']) or {}).get('runs', [])
@@ -80,6 +82,17 @@ class Forecasts:
             elif f['kind'] == 'battery_14d' and now >= f['due_at']:
                 last = ((yard.get(f['zone']) or {}).get('battery') or {}).get('last')
                 f['actual'] = last if isinstance(last, (int, float)) else 'MISSING'
+        self.store.put('forecasts', self.book)
+
+    def clock_put_back(self, now, keep):
+        """The clock had run ahead. What was frozen then goes through `keep` and leaves the book; what was scored then
+        without the time really being over waits for its real score."""
+        late = [f for f in self.book if f['made_at'] > now]
+        keep([(f"forecast:{f['kind']}:{f['key']}", f['made_at'], None, json.dumps(f, allow_nan=False)) for f in late])
+        self.book = [f for f in self.book if f['made_at'] <= now]
+        for f in self.book:
+            if f.get('due_at', 0) > now or (f['actual'] == 'NO_REFILL_SEEN' and now - f['start'] <= NO_REFILL_S):
+                f['actual'] = None
         self.store.put('forecasts', self.book)
 
     def report(self):

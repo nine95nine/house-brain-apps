@@ -274,6 +274,8 @@ class Runtime:
         self.opportunity_meters = OpportunityMeters(self.store, self.baselines.archive, RADAR_SOURCES)
         self.archive_last = None
         self.clock = Clock(self.store)                            # 0.3.43: a clock that was wrong and is put right
+        self.host = (None, None)                                  # 0.3.44: (boot, clock is set), host_clock.py
+        self.host_said = None
         self.archive.clock = self.clock
         # 0.3.x B1 (AI family design 2026-11-23 section 7.1): roster and evidence-only ladder; grants nothing.
         self.family = FamilyQuality(self.store)
@@ -301,8 +303,12 @@ class Runtime:
                 'family': self.family}
 
     def look_at_clock(self, now, mono=None):
-        """Every step, before anything else. A wrong clock never stops the work; what was noted on it is put right."""
-        self.apply_clock(self.clock.check(now, mono), now)
+        """Every step, before anything else. A wrong clock never stops the work; what was noted on it is put right.
+        0.3.44: `host` is what the host says of its clock, read before `now` (__main__.py). When it cannot be asked, the
+        Supervisor's word of the last cycle counts, at this look and not at that one: the clock can be set between the
+        start of a cycle and that answer, and that cycle's `now` would still be the old time."""
+        (boot, host_set), said, self.host_said = self.host, self.host_said, None
+        self.apply_clock(self.clock.check(now, mono, boot, said if host_set is None else host_set), now)
 
     def apply_clock(self, fix, now):
         if fix is None:
@@ -474,8 +480,7 @@ class Runtime:
             host = self.client.info('/host/info')
             resolution = self.client.info('/resolution/info')
             self.inputs['supervisor_api'] = True
-            if host.get('dt_synchronized') is True:             # 0.3.43: set from the network, so now is right
-                self.apply_clock(self.clock.trusted(now), now)
+            self.host_said = True if host.get('dt_synchronized') is True else None      # 0.3.43: set from the network
         except (OSError, ValueError, TransportError):
             self.inputs['supervisor_api'] = False
             problems['SUPERVISOR_UNREADABLE'] = {'severity': 'ERROR', 'reason': 'SUPERVISOR_UNREADABLE',
@@ -766,7 +771,7 @@ class Runtime:
         self.view['ai_access'] = {'slug': slug, 'state': state or 'UNREADABLE', 'checked_at': now}
         row = (self.view.get('apps') or {}).get(slug)
         if isinstance(row, dict):                 # never leave the pre-hold "running" line standing
-            row.update(state=state or 'UNREADABLE', health=None, activity=None)
+            row.update(state=state or 'UNREADABLE', health=None, activity=None, read_at=now)
         if state == 'started':
             return {}
         if state is None:

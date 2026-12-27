@@ -478,23 +478,76 @@ def stalled(waits: list[tuple[str, float]], now: float) -> list[I.Finding]:
         if_ignored="Updates wait up to 48 hours, then your phone asks about each one.")]
 
 
-def internal_stalled(since: float, now: float, waiting: int) -> list[I.Finding]:
+# 0.9.78 (MB-FABRIC-240): the Companion's refusal codes, by what they mean for the owner. Read from its review route
+# and the snapshot check it shares with the AI perimeter (services/house-brain-companion/src/index.mjs,
+# services/house-brain-ai-perimeter/src/entity.mjs).
+_SNAPSHOT_RULES = re.compile(r"(?:snapshot|envelope|relay|entity)_keys_invalid|snapshot_schema_invalid")
+_SNAPSHOT_OLD = re.compile(r"entity_snapshot_stale|timestamp_from_future|broker_no_snapshot"
+                           r"|kill_switch_(?:stale|unknown|not_exported)")
+_SNAPSHOT_BAD = re.compile(r"(?:snapshot|entity|entities|history)(?:_[a-z]+)*_invalid"
+                           r"|(?:snapshot|generated_at|received_at|stale_threshold|now)_invalid")
+_NOT_REACHED = re.compile(r"http_(?:0|5[0-9]{2}|404|408)|edge_gate_[a-z_]+|[a-z_]+_unavailable|broker_[a-z_]+")
+_CLEARS = "This clears by itself with the next successful internal review."
+
+
+def reviewer_why(reason: str) -> tuple[str, str, str]:
+    """0.9.78 (MB-FABRIC-240): (why the internal reviewer has no answer, what fixes it, what the owner does) for one
+    reason code. The page used to name "Companion not answering, or the day's budget is spent" for every reason, also
+    for a Companion that answers and refuses, where waiting for the next day never helps."""
+    code = re.sub(r"[^A-Za-z0-9_]", "", str(reason or ""))[:40]
+    low, said = code.lower(), f"its reason code is {code}"
+    nothing = "Nothing now; look at the needs-you list in the morning summary."
+    if not code:
+        return ("The reason was not recorded.", "The next try records it.", nothing)
+    if "budget" in low or low in ("http_429", "too_many_requests"):
+        return (f"The day's free allowance for reviews is used up ({code}).",
+                "The Companion (Workers AI, free plan) answers again when its allowance resets at 00:00 UTC.", nothing)
+    if _SNAPSHOT_RULES.fullmatch(low):
+        return (f"The Companion answers, but it refuses the house's own data ({code}): that data has a part the "
+                "installed Companion's rules do not know. The allowance is not used up.",
+                "A new Companion version fixes it: an AI files the Companion update and you Approve it. Waiting for the "
+                "next day does not.", "Ask the AI to file the House Brain Companion update, then Approve it.")
+    if _SNAPSHOT_OLD.fullmatch(low):
+        return (f"The Companion answers, but the house's own data it got is missing or too old ({code}).",
+                "The Engineering Inspector App sends that data; reviews go on by themselves when a fresh copy arrives.",
+                "Check in Settings > Apps that the Engineering Inspector is running.")
+    if _SNAPSHOT_BAD.fullmatch(low):
+        return (f"The Companion answers, but it refuses the house's own data ({code}): something in it is not as "
+                "expected. The allowance is not used up.",
+                "The Engineering Inspector App makes that data and the Companion checks it; an AI compares the two and "
+                "updates the one that is behind.", "Ask the AI to look at this reason code.")
+    if low == "kill_switch_full_stop" or (low.startswith("edge_") and not low.startswith("edge_gate_")):
+        return (f"The AI kill switch does not let the Companion read right now ({code}).",
+                "Reviews go on by themselves when the kill switch allows reading again.",
+                "Nothing if you stopped the AIs on purpose; else look at the AI kill switch tile.")
+    if low in ("unauthorized", "no_rotation_key", "http_401", "http_403"):
+        return (f"The Companion does not accept this App's key, or this App has none ({code}).",
+                "An AI checks the key registered for this App.", "Ask the AI to check this App's Broker key.")
+    if low.startswith("bad_answer") or low == "review_unparsed" or low.startswith("model_empty"):
+        return (f"The free model answers, but the answer could not be read ({code}).",
+                "Each problem is tried again later by itself.", nothing)
+    if _NOT_REACHED.fullmatch(low) or low.startswith("http_"):
+        return (f"The Companion, or a part it needs, does not answer ({code}).",
+                "Reviews go on by themselves when it is reachable again.", nothing)
+    return (f"The Companion refused the review; {said}.", "An AI looks the code up; waiting may not help.",
+            "Ask the AI to look at this reason code.")
+
+
+def internal_stalled(since: float, now: float, waiting: int, reason: str = "") -> list[I.Finding]:
     """0.9.50 (D7): the internal reviewer (rules, then the free model through the Companion) has not succeeded for
-    hours while problems waited: one problem, with the time it went rules-only."""
+    hours while problems waited: one problem, with the time it went rules-only. 0.9.78: with the true ``reason``."""
     when = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(since))
     hours = (now - since) / 3600
+    why, fix, todo = reviewer_why(reason)
     return [I.Finding(
         STALL_KEY, STALL_SOURCE, I.WARNING,
         f"Internal reviewer: rules only since {when} ({waiting} waiting)",
-        detail=(f"The free model has not answered for {hours:.0f} h (Companion not answering, or the day's budget is spent); "
-                "the closed rules still run.",),
-        steps=("Nothing installs by itself; this is about reviews, not fixes.",
-               "The Companion (Workers AI, free plan) answers again when its allowance resets at 00:00 UTC, or when it "
-               "is reachable again; the cloud reviewer chat and your own reviews are still read and always win.",
-               "This clears by itself with the next successful internal review."),
-        facts={"waiting": waiting, "rules_only_since": when},
+        detail=(f"No review by the free model for {hours:.0f} h. {why} The closed rules still run.",),
+        steps=(fix, "Nothing installs by itself; this is about reviews, not fixes. The cloud reviewer chat and your own "
+               "reviews are still read and always win.", _CLEARS),
+        facts={"waiting": waiting, "rules_only_since": when, "reviewer_reason": str(reason or "")[:40]},
         done="Rules keep reviewing what they can; the owner and cloud reviews are still read.",
-        todo=("Nothing now; look at the needs-you list in the morning summary.",),
+        todo=(todo,),
         if_ignored="Problems the rules cannot settle wait for the cloud reviewer or for you.")]
 
 

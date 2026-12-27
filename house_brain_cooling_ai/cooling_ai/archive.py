@@ -4,15 +4,16 @@ The owner's standing rule (2026-11-15, docs/governance/DATA_RETENTION_STANDARD.m
 deleted; they are archived first. Cooling AI's own scores (scorecard days, regret-ledger days, frozen 1-hour and
 overnight forecasts, Humid Boost runs) use live-only inputs (Pause, panic, human override, evap mode, thermostat), so
 they cannot be rebuilt from any archive. Before one leaves its working copy it is written here as a sealed record:
-append-only, checksummed, in the same App-owned database (so the App's cold backup carries it), and read back. The
+append-only, checksummed, in the same App-owned database (so the App's backup carries it), and read back. The
 working copy is trimmed only after that read-back matched. When the archive budget is full or a write fails, nothing is
 trimmed and the page says so. The pattern is Systems AI 0.3.35's ``day_records`` (namespace per kind, triggers that
-refuse UPDATE and DELETE). The 5-minute learning grid is not here: it is rebuilt from Systems AI's archive and keeps
-its age limit.
+refuse UPDATE and DELETE). The 5-minute learning grid is not here: from 0.3.2 its old days go to kept_days.py.
 """
 import hashlib
 import json
 import sqlite3
+
+from .pi_clock import elapsed
 
 BUDGET_BYTES = 24 * 1024 * 1024     # every sealed record together; at the budget nothing more is trimmed
 NAMESPACES = ('cooling-scorecard-day-v1', 'cooling-regret-day-v1', 'cooling-forecast-1h-v1',
@@ -122,7 +123,7 @@ class PruneGuard:
         elif hold is not None and (now - hold['since'] >= RELEASE_S or now < hold['from'] + JUMP_S):
             hold, changed = None, True
         self.state = {'last_at': now, 'hold': hold}
-        if changed or now - self.saved_at >= 3600:
+        if changed or elapsed(now, self.saved_at, 3600):
             self.store.put(GUARD_KEY, self.state)
             self.saved_at = now
 

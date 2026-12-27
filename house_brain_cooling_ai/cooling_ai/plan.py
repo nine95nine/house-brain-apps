@@ -261,6 +261,15 @@ class Scorecard:
         self.sim = {'t_sim': t_sim, 'run_h': run_h}
         return outcome
 
+    def clock_put_back(self, now, keep):
+        """0.3.2: days counted on a clock that ran ahead are kept apart (pi_clock.py) and leave the book."""
+        for day in [d for d in self.days if d > local_day(now)]:
+            keep('scorecard-day:' + day, now, self.days[day])
+            self.days.pop(day)
+        self.sim = {'t_sim': None}
+        self.store.put('scorecard:days', self.days)
+        self.store.put('scorecard:sim', self.sim)
+
     def _prune(self, now):
         # 0.3.1 (A5, A8): an old day leaves only after its sealed copy was read back, and never after a clock jump.
         if self.guard is not None and not self.guard.allowed():

@@ -149,8 +149,9 @@ class Scorecard:
         self.book['clock_ahead'] = True           # done with the next results; remembered until it is kept
 
     def _set_aside(self, now):
-        """Results of hours and days that have not come yet: kept for good first, then out of the book."""
-        if not self.book.get('clock_ahead'):
+        """Results of hours and days that have not come yet: kept for good first, then out of the book. 0.1.5: one that
+        waits is never retried by a clock that is behind now (series.py); real results would look late to it."""
+        if not self.book.get('clock_ahead') or self.store.get('series:behind') is not None:
             return
         today, hour, left = local_day(now), local(now).hour, False
         for section in ('rooms', 'pm'):

@@ -54,6 +54,17 @@ LIST_NOT_SHOWN: Final = "not_shown"
 # so no number, address or link fits, cut at the same 20 characters as the owner's own alert.
 MAX_WORD_CHARS: Final = 20
 WORD_RE: Final = re.compile(r"\A[A-Za-z][A-Za-z _-]{0,19}\Z")
+# Policy 1.20.0 (MB-FABRIC-234): Systems AI's own line per App, which Maintenance posts as {App: "Name: word (...)"}. Only
+# the App's id and the first word behind its name are read, and only a word of these two lists is ever shown. The attribute
+# itself stays off the allowlist: it never leaves the house.
+APP_LINES_OUT: Final = ("apps_running", "apps_other")
+APP_ID_RE: Final = re.compile(r"\Ahouse_brain_([a-z0-9_]{1,48})\Z")
+APP_WORD_RE: Final = re.compile(r"\A[A-Za-z0-9_ ]{1,64}: ([a-z_]{2,16})(?: |\Z)")
+APP_UP_WORDS: Final = frozenset({"ok", "running", "degraded"})
+APP_OTHER_WORDS: Final = frozenset({"stopped", "error", "failed", "stale", "invalid", "unreachable", "unreadable", "startup",
+                                    "unknown"})
+# Maintenance posts the list at least every 30 minutes. Older than this, its writer has stopped: then nothing is said to run.
+APP_LINES_MAX_AGE_S: Final = 7200
 # Reserved for the future #56 health bridge (owner decision 2026-10-02): never exported, whatever the content.
 HEALTH_BRIDGE_PREFIXES: Final = ("sensor.hb_health_", "binary_sensor.hb_health_")
 
@@ -87,6 +98,11 @@ def load_policy(policy: dict[str, Any] | None = None) -> dict[str, Any]:
         type(v) is list and v and all(type(a) is str for a in v)
         and set(v) <= set(p["attribute_allowlist"].get(k, [])) and not set(v) & set(code_lists.get(k, []))
         for k, v in words.items()), "POLICY_ATTRIBUTE_ALLOWLIST_INVALID")
+    lines = p.get("app_line_attributes", {})
+    _require(type(lines) is dict and len(lines) <= 1 and all(
+        ENTITY_ID_RE.fullmatch(k) and type(v) is str and v
+        and not {v, *APP_LINES_OUT} & {*p["default_attributes"], *p["attribute_allowlist"].get(k, [])}
+        for k, v in lines.items()), "POLICY_ATTRIBUTE_ALLOWLIST_INVALID")
     b = p.get("bounds")
     _require(type(b) is dict and all(type(b.get(k)) is int and b[k] > 0 for k in
              ("max_entities", "max_snapshot_bytes", "max_state_chars", "max_attribute_chars",
@@ -216,6 +232,31 @@ def _short_word(value: Any) -> Any:
     return word if WORD_RE.fullmatch(word) else LIST_NOT_SHOWN
 
 
+def _app_lines(value: Any, max_chars: int) -> tuple[Any, Any]:
+    """(Apps that run, every other App with its word), from the per-App lines the policy names (app_line_attributes).
+
+    A line this rule cannot read shows its App as "unknown", never as running, and never its text. No list, an empty
+    one, or an id that is not a House Brain App's reads "not_shown" on both, so the entity's own state still arrives.
+    When the words do not fit, the ids alone say which Apps do not run."""
+    if type(value) is not dict or not 0 < len(value) <= MAX_LIST_ITEMS:
+        return LIST_NOT_SHOWN, LIST_NOT_SHOWN
+    up, other = [], []
+    for app, line in sorted(value.items(), key=lambda row: str(row[0])):
+        name = APP_ID_RE.fullmatch(app) if type(app) is str else None
+        if name is None:
+            return LIST_NOT_SHOWN, LIST_NOT_SHOWN
+        found = APP_WORD_RE.match(line) if type(line) is str else None
+        word = found.group(1) if found else "unknown"
+        if word in APP_UP_WORDS:
+            up.append(name.group(1))
+        else:
+            other.append((name.group(1), word if word in APP_OTHER_WORDS else "unknown"))
+    rest = ", ".join(f"{name} {word}" for name, word in other) or LIST_EMPTY
+    if len(rest) > max_chars:
+        rest = ", ".join(name for name, _ in other)
+    return tuple(t if len(t) <= max_chars else LIST_NOT_SHOWN for t in (", ".join(up) or LIST_EMPTY, rest))
+
+
 def _exclude(counts: dict[str, int], reason: str) -> None:
     counts[reason] = counts.get(reason, 0) + 1
 
@@ -265,6 +306,10 @@ def _history(history: Any, exported: dict[str, dict[str, Any]], history_list: li
     return out
 
 
+def _epoch(stamp: str) -> float:
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+
 def _second(stamp: str) -> str:
     """A TS_RE timestamp as whole-second UTC ("...T04:00:00Z"): 0.2.20 room for Part B, 12 bytes a stamp."""
     return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -295,6 +340,7 @@ def build(states: Any, registry: Any, *, now: str, mode: str = "dry_run",
     extension = frozenset(p.get("extension_entities", []))   # their domains are never blocked (load_policy)
     code_lists = p.get("code_list_attributes", {})
     short_words = p.get("short_word_attributes", {})
+    app_lines = p.get("app_line_attributes", {})
     aliaser = _Aliaser(p.get("owner_name_aliases", []))
     original_ids = frozenset(row.get("entity_id") for row in states if type(row) is dict)
     by_original: dict[str, dict[str, Any]] = {}
@@ -356,6 +402,11 @@ def build(states: Any, registry: Any, *, now: str, mode: str = "dry_run",
                 bad_attribute = True
                 break
             kept[name] = value
+        if app_lines.get(entity_id) in attributes:
+            written, lines = attributes.get("digest_at"), attributes[app_lines[entity_id]]
+            if type(written) not in (int, float) or not _epoch(now) - written <= APP_LINES_MAX_AGE_S:
+                lines = None                              # too old, or its age cannot be told
+            kept.update(zip(APP_LINES_OUT, _app_lines(lines, bounds["max_attribute_chars"])))
         if bad_attribute:
             _exclude(counts, "ATTRIBUTE_NOT_SCALAR"); continue
         _require(len(kept) <= bounds["max_attributes_per_entity"], "ATTRIBUTE_COUNT_BOUND")

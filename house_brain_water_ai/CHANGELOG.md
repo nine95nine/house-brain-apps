@@ -2,6 +2,12 @@
 
 Plain-words notes for each version of this App, newest first. Home Assistant shows them on the Update screen.
 
+## 0.2.4 — 2026-12-27
+
+**What changed:** Two things. First, the Pi has no battery for its clock, so after a power cut it can run on a wrong time for a few minutes. Water AI now asks the Pi whether its clock has been set. Until it has, readings are kept apart and nothing is learned from them. If the clock was right after all, they are put back; if it was wrong, they are kept but never used. An ordinary stop or update is never mistaken for a wrong clock. Second, readings older than 120 days are no longer thrown away: each old day is packed small, stored for good, checked, and only then taken out of the working list.
+**Why it helps:** A power cut can no longer put a made-up refill, watering or battery reading into what Water AI learns, and your rule that records are never deleted now holds here too.
+**Anything to watch:** Right after a power cut the History part of the page may say it is waiting for the clock; that is normal and ends when the internet is back (after a day without internet it goes on anyway). The first old day is packed about 120 days after Water AI's oldest reading. Nothing new is read from Home Assistant or sent anywhere, and it still changes nothing. One line was added to what the App may read on the Pi: the random name the Pi gives itself at each start. Going back to 0.2.3 is safe, but 0.2.3 deletes readings older than 120 days again.
+
 ## 0.2.3 — 2026-12-26
 
 **What changed:** Water AI now starts by itself when the Pi starts, and Home Assistant can restart it if it hangs. You said yes to both on December 24. The start needs nothing from you, unless you moved the Start on boot switch before: then your setting stays. The restart needs one switch only you can turn on: on your iPhone, open Home Assistant, tap Settings, Apps, House Brain Water AI, and turn on Watchdog; check there that Start on boot is on too. Also fixed: if the Pi's clock ran ahead and was put right, Water AI stopped learning until the wrong time came round again; now it carries on at once.

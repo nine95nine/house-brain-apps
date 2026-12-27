@@ -11,7 +11,7 @@ import time
 
 from . import __version__
 from . import power_now
-from .contracts import mark_idle, sample, validate_bindings, timestamp
+from .contracts import mark_idle, reading_ages, sample, validate_bindings, timestamp
 from .store import Store, encode
 from .forecast import hourly, evaluate, seasonal_many, predict
 from .analytics import baseload, robust_anomaly, cycles, clusters, IdentityRegistry
@@ -33,6 +33,7 @@ HOLD_CLEAR_CYCLES=10          # 0.1.11 (A3): good cycles under budget before a r
 LAST_STATUS_EVERY_S=3600      # 0.1.11 (A7): last_status row written on a state change or once an hour
 FLIP_LOG_KEY="status-flips"   # 0.1.11 (A6): the last DEGRADED episodes, so a flip can be named later
 MAX_FLIPS=20
+MAX_CAUSES=12
 
 
 def current_rss_mb():
@@ -395,7 +396,7 @@ class Runtime:
         scorecard=record_scorecard(self.store,now,plan,plan_digest,forecast_audit)
         diagnostics["insights"]["weekly_summary"]=insights.weekly_summary(scorecard,diagnostics["insights"],self.rate_plan)
         state="PAUSED" if self.paused else "DEGRADED" if issues else "SHADOW"
-        flips=self._flip_log(state,issues,now)
+        flips=self._flip_log(state,issues,now,reading_ages(values))
         self.status=dict(state=state,
                          version=__version__,mode=self.mode,at=now,physical_actions=False,
                          data_quality=issues or {"status":"GOOD"},samples=values,
@@ -424,19 +425,21 @@ class Runtime:
         self.status["health"]["last_status_bytes"]=self.last_status_bytes
         return self.status
 
-    def _flip_log(self, state, issues, now):
+    def _flip_log(self, state, issues, now, ages):
         """0.1.11 (A6): each DEGRADED episode with its start, end and the inputs that caused it, kept in this
-        App's store (the last MAX_FLIPS only), so the status sensor can name a short flip after it has passed."""
+        App's store (the last MAX_FLIPS only), so the status sensor can name a short flip after it has passed.
+        0.1.14: with each input's age when it first went bad, so a silent meter and a clock order can be told apart."""
         log=self.store.get(FLIP_LOG_KEY,[])
         open_=bool(log) and log[-1].get("end") is None
         if state=="DEGRADED":
             causes=sorted(f"{role} {quality}" for role,quality in issues.items())
             if not open_:
-                log=(log+[{"start":now,"end":None,"causes":causes[:8]}])[-MAX_FLIPS:]
+                log=(log+[{"start":now,"end":None,"causes":causes[:MAX_CAUSES],"ages":ages}])[-MAX_FLIPS:]
             elif set(causes)<=set(log[-1]["causes"]):
                 return log[-3:]
             else:
-                log[-1]["causes"]=sorted(set(log[-1]["causes"])|set(causes))[:8]
+                log[-1]["causes"]=sorted(set(log[-1]["causes"])|set(causes))[:MAX_CAUSES]
+                log[-1]["ages"]={**ages,**(log[-1].get("ages") or {})}
             self.store.put(FLIP_LOG_KEY,log)
         elif open_:
             log[-1]["end"]=now

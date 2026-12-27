@@ -2,6 +2,12 @@
 
 Plain-words notes for each version of this App, newest first. Home Assistant shows them on the Update screen.
 
+## 0.1.14 — 2026-12-27
+
+**What changed:** Solar no longer counts as "missing" after dark for no reason. The App used to note the time and then ask Home Assistant for the readings; a reading that arrived in that short moment looked as if it came from the future and was thrown away for one minute. The App now notes the time when the answer arrives. Dark panels at 0 W also stay "idle" when the house meter itself skips a few minutes. When a short fault does happen, the status line names the house totals first with how old each reading was, and counts the Sense devices instead of listing them, so the important part is no longer cut off.
+**Why it helps:** The short "DEGRADED" blips, by day and by night, should stop, so a real problem stands out. The kept record of each blip now says why it happened.
+**Anything to watch:** Solar that is really missing still shows as a fault: no reading at all, a silent reading while the sun is up, or a stuck number at night. Watch the status sensor's `data_status` line for one dark night. Advice only, no control of any device. Rollback: update back to 0.1.13, which reads the same database.
+
 ## 0.1.13 — 2026-12-26
 
 **What changed:** "Using power right now" shows three more things. Your usual quiet overnight level and how far above or below it the house is now. How much the house jumped when the pool pump (or another pool switch) started. And a note when the pool's freeze protection is on.

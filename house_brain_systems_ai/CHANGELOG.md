@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.44 — 2026-12-27 (an ordinary stop is no longer mistaken for a wrong clock; the AIs can see which Apps run)
+
+**What changed:**
+- This App now asks the Pi itself two things: is this still the same start, and is the clock set from the internet? It
+  sets readings aside as "noted on a wrong clock" only once the Pi says its clock is right. Before, one rare case went
+  wrong: a stop of an hour, some work, a power cut, and a start with a time inside that stop. The readings of that work
+  were then set aside although they were good.
+- A clock that jumped ahead by mistake soon after a start, and was put right, no longer takes good readings with it.
+- When only this App was restarted, it knows exactly how far the clock moved, so its open cases keep their right times.
+- The list with one word per App (running, stopped, and so on) now says "unknown" when it has not been read for a quarter
+  of an hour, for example while the kill switch holds this App. Together with Engineering Inspector 0.2.39, the AI helpers can
+  read from it which Apps run.
+
+**Why it helps:** Good readings stay in use after a power cut, and an AI can answer "is Water AI running?" without asking you.
+
+**Anything to watch:** Readings set aside earlier stay where they are. Without internet the Pi does not know the right time;
+then nothing is set aside until it does, and work goes on. Nothing new is asked of anyone, and it still changes nothing in
+the house. Going back to 0.3.43 is safe.
+
 ## 0.3.43 — 2026-12-26 (you see that Cooling AI runs; old cases are archived; a wrong clock no longer stops it)
 
 **This update goes from 0.3.38 straight to 0.3.43.** Versions 0.3.39, 0.3.40, 0.3.41 and 0.3.42 were never in your

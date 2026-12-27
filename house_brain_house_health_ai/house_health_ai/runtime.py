@@ -16,6 +16,9 @@ the hourly prune no longer touches the store's unused legacy tables (A9, part).
 (kept_days.py); while that is not possible, the App's database is reported as a problem and nothing is pruned. A
 clock that was ahead and is put right no longer stops learning and the hourly work until the wrong time comes round,
 and what was stamped on it is set aside, never read as real later (MB-FABRIC-217, series.py).
+
+0.1.5 (MB-FABRIC-232): which boot this is and whether the host's clock is set decide that, so an ordinary stop is never
+taken for a clock that ran ahead (host_clock.py, series.py).
 """
 import resource
 import sqlite3
@@ -70,8 +73,10 @@ class Runtime:
         self.learned = {}
         self.backfill_last = None
         self.status = {'state': 'STARTING'}
+        self.host, self.mono = (None, None), None      # 0.1.5: the host's word on its clock (host_clock.py), and uptime
 
-    def step(self, now):
+    def step(self, now, mono=None):
+        self.mono = mono
         # Once per clock minute: a loop that drifts never skips a minute.
         if now // FAST_S == self.last['fast'] // FAST_S:
             return
@@ -114,11 +119,15 @@ class Runtime:
 
     def collect(self, states, now):
         self.inputs['store'] = not self.series.kept.stuck
-        self.series.mark_silence(now)
-        if self.series.put_back:
+        self.series.mark_silence(now, self.mono, self.host)
+        # The points were moved; the results and memory follow, also when a stop or a full database came in between.
+        owed = self.series.put_back or (self.store.get('series:put_back') and self.store.get('series:behind') is None)
+        if owed:
             self.clock_put_back(now)
         self.series.add_live(states, now)
         self.now_view = self.view(states, now)
+        if owed:
+            self.store.put('series:put_back', None)         # what it did is saved (view)
         try:
             self.backfill_last = self.series.backfill_step(self.read_history, now)
         except (OSError, ValueError):
@@ -239,6 +248,7 @@ class Runtime:
                 'reserved': RESERVED, 'not_here': NOT_HERE,
                 'history': {**self.series.report(now), 'last_read': self.backfill_last},
                 'resources': {'peak_rss_mb': round(peak, 1), 'db_bytes': db, 'db_cap_bytes': self.db_cap_bytes},
+                'host_clock': {'boot_known': bool(self.host[0]), 'clock_set': self.host[1]},
                 'physical_actions': False, 'control_authority': 'NONE', 'executed': False}
 
     def close(self):

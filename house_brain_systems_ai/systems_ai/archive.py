@@ -113,7 +113,12 @@ class Clock:
     INTO a time this App did not live, when no more was lived since than has really passed, had jumped ahead there.
     A step back into a time already lived is left alone: then the clock may be behind now, and nothing noted can be
     told to be wrong, until the host says that its clock is set from the network (``trusted``). Work goes on either
-    way (``elapsed``)."""
+    way (``elapsed``).
+
+    0.3.44 (MB-FABRIC-232): with the boot's identity (``boot``, host_clock.py) a restart in the same boot is only a
+    longer look away: both clocks went on, so the step is exact and an ordinary stop is never kept as a gap. A new
+    boot, or one that cannot be told, starts afresh. And nothing noted is set aside, whatever the gaps suggest, before
+    the host says that its clock is set: until then the later time may be the right one."""
 
     def __init__(self, store):
         self.store = store
@@ -127,15 +132,36 @@ class Clock:
         if self.seen is None:                     # a store from before 0.3.43: its newest reading
             self.seen = store.db.execute('SELECT MAX(observed_at) FROM samples').fetchone()[0]
         self.run_from = self.run_mono = self.mono = None
+        self.boot, self.host_set = None, None
+        self.kept = [kept.get(k) for k in ('boot', 'mono', 'run_from', 'run_mono')]
 
     def save(self):
         self.gaps, self.spans = self.gaps[-CLOCK_KEPT:], self.spans[-CLOCK_SPANS:]
         self.store.put('clock:state', {'seen': self.seen, 'high': self.high, 'gaps': self.gaps, 'spans': self.spans,
                                         'left': self.left, 'count': self.count,
-                                       'last': self.last})
+                                       'last': self.last, 'boot': self.boot, 'mono': self.mono,
+                                       'run_from': self.run_from, 'run_mono': self.run_mono})
 
-    def check(self, now, mono=None):
-        """One look at the clock. Returns a Fix when what was noted has to be put right, else None."""
+    def _begin(self, boot, mono):
+        """The first look of this process: in the same boot the run before it goes on, else this is a new one."""
+        was, self.kept, self.boot = self.kept, None, boot
+        if boot and was[0] == boot and None not in (mono, *was[:3]) and mono >= was[1]:
+            _, self.mono, self.run_from, self.run_mono = was
+
+    def check(self, now, mono=None, boot=None, host_set=None):
+        """One look at the clock. Returns a Fix when what was noted has to be put right, else None. ``boot`` and
+        ``host_set`` are the host's own words (host_clock.py), both read BEFORE `now`; without them only the two clocks
+        and the gaps count."""
+        if self.kept is not None:
+            self._begin(boot, mono)
+        self.host_set = host_set
+        fix = self._look(now, mono)
+        if host_set:
+            self.run_mono = None                  # set once in this boot: from here on, no jump ahead is "now it is right"
+            fix = fix or self.trusted(now)
+        return fix
+
+    def _look(self, now, mono):
         seen, was, fix = self.seen, self.mono, None
         step = now - seen - (mono - was) if None not in (mono, was, seen) else None      # known within one run only
         if self.run_from is None:
@@ -158,7 +184,7 @@ class Clock:
             if now - base > CLOCK_GAP_S:
                 self.gaps.append([base, now])
         elif step > CLOCK_JUMP_S:
-            if mono - self.run_mono <= CLOCK_YOUNG_S:
+            if self.run_mono is not None and mono - self.run_mono <= CLOCK_YOUNG_S:
                 # Started with an old time, online now: what this run noted moves along, so no wait looks long over.
                 fix = Fix(self.store, now, self.run_from, now - step, step, back=False)
                 self.gaps.append([max(self.run_from, lived), self.run_from + step])
@@ -169,6 +195,8 @@ class Clock:
         return fix
 
     def _put_back(self, now, seen, step):
+        if self.boot is not None and not self.host_set:
+            return None                           # the clock of now is not known to be right: `trusted` decides later
         for start, end in reversed(self.gaps):
             later = sum(b - a for a, b in self.gaps if a >= end)
             lived = seen - end - later
@@ -206,16 +234,16 @@ class Clock:
 
     def apply(self, fix, parts):
         """parts: {name: object with put_right(fix)}. A part that fails is named and tried again; the others go on."""
-        left = []
+        left = [] if fix.back else list(self.left)     # 0.3.44: a jump ahead does nothing for a part that still waits
         for name, part in parts.items():
             try:
                 part.put_right(fix)
             except Exception:  # noqa: BLE001 - one part never keeps the others, or the App's work, waiting
                 left.append(name)
-        self.left = left
+        self.left = list(dict.fromkeys(left))
 
     def again(self, now, parts):
-        if self.left:
+        if self.left and self.high is None:       # 0.3.44: never by a clock that is behind now; real times would look late
             self.apply(Fix(self.store, now), {n: p for n, p in parts.items() if n in self.left})
 
     def problems(self):
@@ -223,7 +251,8 @@ class Clock:
                                        'owner': 'systems_ai'}} if self.left else {}
 
     def report(self):
-        return {'times_put_right': self.count, 'last': self.last, 'behind': self.high is not None, 'waiting': self.left}
+        host = {} if self.boot is None else {'boot_known': bool(self.boot), 'host_clock_set': self.host_set}
+        return {'times_put_right': self.count, 'last': self.last, 'behind': self.high is not None, 'waiting': self.left, **host}
 
 
 def aside_rows(path):

@@ -30,6 +30,7 @@ Version 0.3.43 (shadow). It carries 0.3.39 to 0.3.42, which were never published
   - Readings, hourly values, forecasts and day counts with such a time are moved to `day_records`, namespace `clock-ahead-v1`: copied, read back, then cleared. They are never read as real, also not when that day comes. A cooling day read before it was over is read again. What Home Assistant's recorder holds from the wrong stretch reads as "not known" and the day is marked partial.
   - When the Pi starts with an old time and jumps ahead once it is online, what was noted in between moves along, so nothing looks hours old and no suggestion comes too early.
   - When the clock goes back to a time this App already lived through, the step alone cannot tell which time was wrong. Then nothing is moved and the work goes on, until the Supervisor's host info (already read every 5 minutes) says that the clock is set from the network. From then on the later time counts as the wrong one.
+  - **From 0.3.44 (MB-FABRIC-232)** the App asks the Pi two things before each look at the time: which start this is (the kernel's own random id, the same in every App until the Pi starts again) and whether the clock is set from the network (the kernel's own error estimate). Nothing is set aside before the Pi says that its clock is set. A restart of this App alone is only a longer look away: the size of any step is known exactly, and an ordinary stop is never kept as a sign of a wrong clock. When an answer cannot be read, a start counts as a new one and nothing is set aside on that word; the Supervisor's own answer (every 5 minutes) then decides. `/status` says both under `clock`: `boot_known` and `host_clock_set`.
   - A clock far ahead cannot empty a series: the newest 7 days' worth of minute readings and 365 days' worth of hourly values always stay.
   - `/status` has a `clock` block: how often, the last correction, whether the clock is behind now, and any part that could not be put right yet (tried again every minute; a WARNING `clock_repair` meanwhile).
 - **Cooling archive:** a row that comes back for a day already packed is packed beside it (`<day>#002`), and later days go on being packed. Before, one such row stopped the packing for good. The CSV and JSON of a day now always join everything kept for it.
@@ -343,7 +344,7 @@ Every fast cycle reads `sensor.house_brain_ai_kill_switch_effective`. FULL_STOP 
   | Cooling days | 120 days in full, then packed for good (24 MB) |
   | Messages from the MacBook | For good (16 MB) |
   | The daily App roster, first answers and outside-help days of the O&M learning | For good |
-  | What a wrong clock noted | For good, set aside (0.3.43) |
+  | What a wrong clock noted | For good, set aside (0.3.43; from 0.3.44 only once the Pi itself says that its clock is set) |
   | This App's memory, swap, load, disk and database size readings | 7 days, and always at least the newest 10,080 of each |
   | The hourly values made from them | 365 days, and always at least the newest 8,760 of each |
   | Error counts per integration and day; reliability counts | 30 days |

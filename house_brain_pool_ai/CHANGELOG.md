@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.4 (2026-12-27)
+
+**In plain words:** the Pi has no battery for its clock, so after a power cut it can run on a wrong time for a few
+minutes. Pool AI now asks the Pi whether its clock has been set. Until it has, readings are kept apart and nothing is
+learned from them. If the clock was right after all, they are put back; if it was wrong, they are kept but never used.
+Before this version, a clock that ran ahead and was put right could stop Pool AI's learning for days.
+
+- Why it helps: a power cut can no longer put a made-up pump run or chlorine reading into what Pool AI learns, and an
+  ordinary stop or update is never mistaken for a wrong clock.
+- A water test you log while the Pi's clock runs ahead is not used. If you log one within minutes of a power cut, log it
+  again a little later.
+- After the clock moves ahead by more than two days, old readings are not cleared for a week.
+- Also in this version: readings older than 45 days are no longer thrown away. Each old day is packed small, stored for
+  good, opened again and compared, and only then taken out of the working list. If that ever fails or the room runs out,
+  nothing is taken out, and the page and the App's health say so. The room is 80 MB, enough for years, so the App's
+  database may now grow to 144 MB (was 64).
+- Anything to watch: right after a power cut the History part of the page may say it is waiting for the clock. That is
+  normal and ends when the internet is back; after a day without internet it goes on anyway. Nothing new is read from
+  Home Assistant, and Pool AI still changes nothing. Going back to 0.1.3 is safe: it leaves the
+  kept days alone, but it throws away readings older than 45 days again.
+
 ## 0.1.3 (2026-12-20)
 
 **In plain words:** if you log a real pool water test and then, within 30 minutes, **Log Pool Water Test** is

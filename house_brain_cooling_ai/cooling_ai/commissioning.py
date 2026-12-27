@@ -338,6 +338,18 @@ class Commissioning:
             self.bytes = sum(len(json.dumps(v, separators=(',', ':'))) for v in self.days.values())
         self.refit()
 
+    def clock_put_back(self, now, keep):
+        """0.3.2: starts seen at a time later than now were seen on a clock that ran ahead: their day is kept apart as it
+        was (pi_clock.py), then loses them. The baseline never begins in the future."""
+        for day, rec in list(self.days.items()):
+            if any(t > now for t in rec['seen']):
+                keep('commissioning-day:' + day, now, rec)
+                rec['starts'] = [s for s in rec['starts'] if s['t'] <= now]
+                rec['seen'] = [t for t in rec['seen'] if t <= now]
+                self.store.put('commissioning:day:' + day, rec)
+        self.since = min(self.since, int(now))
+        self.store.put('commissioning:since', self.since)
+
     def verdict(self, record):
         if record['t'] < self.since:
             record['verdict'] = 'BASELINE'          # history from before this release: never judged

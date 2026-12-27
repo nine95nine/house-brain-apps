@@ -1,6 +1,6 @@
 # House Brain Pool AI
 
-Version 0.1.3 (shadow; 0.1.1 adds `GET /answer`, A4; 0.1.2 ignores a test logged with FC 0 and CYA 0; 0.1.3 keeps a real test when a reset press follows it within 30 minutes, see below). Boot is manual. Only `SHADOW` mode exists. Design:
+Version 0.1.4 (shadow; 0.1.1 adds `GET /answer`, A4; 0.1.2 ignores a test logged with FC 0 and CYA 0; 0.1.3 keeps a real test when a reset press follows it within 30 minutes, see below; 0.1.4 keeps apart what a wrong clock stamped, `docs/validation/CLOCK_REPAIR_WATER_COOLING_POOL_DESIGN_REVIEW_2026-12-27.md`, MB-FABRIC-231). Boot is manual. Only `SHADOW` mode exists. Design:
 `docs/house-brain/POOL_AI_DESIGN_R1.md` (owner approval 2026-11-08 with decisions D1–D3).
 
 ## In plain words
@@ -65,6 +65,29 @@ to 45 days of readings in its own database (at most one number a minute; gaps ke
 Your tests, the test pairs, the daily salt and the pump runs are kept longer (up to 400–500 of each), so
 learning carries past 45 days. A failed read is retried at most 3 times, 15 and then 30 minutes apart.
 
+**When the Pi's clock is wrong (0.1.4).** The Pi has no battery clock. After a power cut it starts with an old or wrong
+time and jumps once the internet is back. Pool AI asks the Pi itself, read-only and without any new permission: the
+random name of this start (`boot_id`), the seconds since the start, and the kernel's word that the clock was set from
+the network. Until it is, readings go to the table `set_aside` and nothing is learned, read back or cleaned up. When the
+clock turns out right (it moved less than 2 minutes) they are put back; when it had to be moved they stay apart for
+good. Anything stamped later than now once the clock is set is moved there too, and what Home Assistant recorded in that
+stretch is left out of the nightly read. A press of **Log Pool Water Test** that names a time later than the moment it
+was read is not a test. An ordinary stop, update or restart never moves anything. After a day without the network's time
+the clock is believed; if the kernel does not answer, 30 minutes after a start or as soon as the clock is seen to move.
+After a jump of more than two days nothing is cleared by age for a week. Limits, none of which loses a reading: a start
+that ended before its clock was set leaves its readings apart, right or wrong, and a test logged on a clock that was
+behind keeps that earlier time.
+
+**Old days are kept for good, not deleted (0.1.4, MB-FABRIC-238, `docs/validation/POOL_COOLING_KEPT_DAYS_DESIGN_REVIEW_2026-12-27.md`).**
+The learners read the last 45 days. Once an hour the oldest whole local day past that (and past 2 more days, in case the
+clock is a little ahead) goes into the table `kept_days`: its readings and the notes on how they were read, packed as one
+record with a SHA-256 checksum. The record is compared, opened again on its own read-only connection, and only the readings
+that came out of it leave the working table. `kept_days` refuses a change or a delete. One record is opened again each
+hour, in turn; one that no longer opens is named on the page. It may hold 80 MB (about 26 KB for a busy made-up day: some eight years). When it is full, or a copy does not
+match, nothing is cleared, and the page and `/health` (`APP_DATABASE_UNWRITABLE`) say so. The copies stay in this App's
+own database, on the Pi and in its backups; no one but the App reads them yet. They hold no secret, name or
+place, but the whole-home power among them shows when the house is busy: treat a copy of this database as private.
+
 ## Outputs
 
 - **Ingress page** (sidebar): plain words first, full evidence behind "tap to open".
@@ -84,8 +107,8 @@ Every cycle reads `sensor.house_brain_ai_kill_switch_effective`. FULL_STOP holds
 
 - About 1,453 local requests a day: states each minute (1,440), plus 13 history reads a night after the first catch-up (507 once). No external calls and no paid API. $0.
 - Python standard library only.
-- 256 MiB address cap. App-owned SQLite (mode 0600, at most 64 MB). If the database cannot be written, the cycle fails and is reported as a problem; the App keeps running.
+- 256 MiB address cap. App-owned SQLite (mode 0600, at most 144 MB: 80 for the kept days, 64 for the rest). If the database cannot be written, the cycle fails and is reported as a problem; the App keeps running.
 
 ## Recovery
 
-Stop the App; it holds nothing that needs undoing. Its database can be deleted to start learning again. The last 40 days come back from the recorder; older tests and pairs are gone.
+Stop the App; it holds nothing that needs undoing. To start learning again, keep a copy of its database first (from 0.1.4 it holds the kept days, which cannot be rebuilt), then remove it. The last 40 days come back from the recorder; older tests and pairs are only in that copy.

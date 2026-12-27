@@ -163,6 +163,18 @@ class Messages:
                 m.update(fields)
         self._save(doc)
 
+    def reword(self, parts: dict) -> bool:
+        """0.9.78 (MB-FABRIC-240): the open message of a problem whose cause turned out to be another one says the new
+        words (what happened, detail, what to do). No push, no new message; its time and state stay."""
+        doc = self._doc()
+        for m in reversed(doc["items"]):
+            if m.get("key") == parts["key"] and m.get("state") == OPEN:
+                m.update(happened=_clean(parts["happened"]), todo=[_clean(s) for s in parts["todo"]][:6],
+                         detail=[_clean(d, 300) for d in parts["detail"]][:3])
+                self._save(doc)
+                return True
+        return False
+
     def note_fix(self, key: str, text: str) -> None:
         """0.9.23: the result of a fix run for problem ``key`` ("Fixed: …" / "The fix did not help: …") on its newest
         message, so the page shows what happened where the owner tapped "Fix it"."""

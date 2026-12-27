@@ -39,6 +39,7 @@ from . import (
     legacy_migrate,
     mac_install,
     net,
+    package_archive,
     release_status,
     reported,
     selfreport,
@@ -55,7 +56,7 @@ from .journal import INSTALL_STAGES, LOOKUP_STAGES, Journal
 from .lookup import is_lookup, parse_lookup, run_lookup
 from .manifest import RE_REQUEST_ID, Manifest, ManifestError, parse
 from .migration.deployer_startup_service import startup_hold
-from .reask import check_ledger, is_reask, page_id, page_offers, page_original, page_raw, parse_reask
+from .reask import PAGE_SUFFIX, check_ledger, is_reask, page_id, page_offers, page_original, page_raw, parse_reask
 from .web import INGRESS_PEER, ApprovalBoard, IngressServer
 from .migration.deployer_working_journal import WorkingError, set_adoption
 from .root_bindings import RootBindingError, root_binding_code
@@ -98,6 +99,8 @@ def panel_url(instance: str) -> str | None:
 
 
 MAX_REQUESTS_PER_POLL = 10
+LOOK_BACK_PER_POLL = 25           # 0.3.77: unknown ids looked up on GitHub in one check
+LOOK_BACK_KNOWN = 10              # 0.3.77: newest known ids looked up after a lost history
 BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 RE_BOOT_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -304,7 +307,11 @@ class Service:
         self.stop = False
         self.diag = diagnose.Tracker(LOG)
         self.last_result = ""
-        self._not_reported: set[str] = set()   # 0.3.76: ids whose result is certainly not on GitHub (this run)
+        # 0.3.76/0.3.77: what GitHub certainly says about an id (None: no result there), kept for this App run
+        self._earlier: dict[str, reported.Reported | None] = {}
+        self._looked_back: set[str] = set()
+        self._unknown: frozenset[str] = frozenset()      # ids on the branch that the history does not know
+        self._settled_by_reask: dict[str, reported.Reported] = {}
         self.in_standby = False          # 0.3.7: another Deployer is active (see standby_reason)
         # 0.3.5 (P1): one id per App start and the host boot it runs in, for "why was it interrupted"
         self.run_id = uuid.uuid4().hex[:16]
@@ -498,29 +505,148 @@ class Service:
             LOG.warning("history size notice not recorded: %s", type(err).__name__)
         return usage
 
+    def _earlier_result(self, request_id: str, raw: bytes) -> reported.Reported | None:
+        """The Deployer's own earlier result for this id on GitHub. A failed read is None, asked as before (0.3.76).
+        A moved-history request is never looked up: its own path knows after the restart what was done (0.3.23)."""
+        if request_id in self._earlier:
+            return self._earlier[request_id]
+        found = None
+        if legacy_migrate.kind(raw) is None:
+            try:
+                known, found = reported.find(self.gh, _issue_of(raw), request_id)
+            except reported.Unsure:
+                raise
+            except Exception as err:  # noqa: BLE001 - a failed read asks as before
+                LOG.info("earlier result of %s not readable (%s): asking as usual", request_id, type(err).__name__)
+                return None
+            if not known:
+                return None
+        self._earlier[request_id] = found
+        return found
+
     def _already_reported(self, request_id: str, raw: bytes, digest: str, key: str) -> bool:
         """0.3.76 (MB-FABRIC-121): True when this id's result is on GitHub from this Deployer itself but not in its
         history. Nothing is asked. The ledger gets REFUSED, never the earlier outcome: that word proves dashboard
-        ownership and allows a re-ask, and a comment must not grant either. Any doubt: False, the owner is asked."""
-        if self.o.dry_run or request_id in self._not_reported:
+        ownership and allows a re-ask, and a comment must not grant either. Any doubt: False, the owner is asked.
+        0.3.77 (MB-FABRIC-236): a missed ask is no result (False: asked as before), unless a re-ask settled it; a
+        result that froze the Deployer freezes it again."""
+        if self.o.dry_run:
             return False
         try:
-            known, earlier = reported.find(self.gh, _issue_of(raw), request_id)
-        except Exception as err:  # noqa: BLE001 - a failed read asks as before
-            LOG.info("earlier result of %s not readable (%s): asking as usual", request_id, type(err).__name__)
-            return False
+            earlier = self._earlier_result(request_id, raw)
+        except reported.Unsure as err:   # only half read: nothing is asked now, and it is read again next time
+            self.diag.add(diagnose.half_read(request_id, err.__cause__ or err))
+            return True
+        if earlier is None or earlier.missed:
+            earlier = self._settled_by_reask.get(request_id)
         if earlier is None:
-            if known:
-                self._not_reported.add(request_id)
             return False
-        reason = diagnose.already_reported(request_id, earlier.outcome, earlier.at)
+        freeze = bool(earlier.frozen_by) and not self._freeze_confirmed(earlier.frozen_by)
         with self._writer_operation():
+            if freeze:   # first, so that a stop right here cannot lose it
+                self.j.freeze(earlier.frozen_by)
             self.j.record(key, digest, REFUSED)
-            self.j.audit(request_id, "ALREADY_REPORTED", earlier_outcome=earlier.outcome, reported_at=earlier.at)
+            original = _reask_of(raw)
+            if original:   # a filed re-ask: the original's "Try again" is not offered for something settled
+                self.j.annotate(key, reask_of=original)
+                self.j.link_reask(original, key)
+            self._record_lost(earlier.frozen_by or earlier.by, request_id)
+            self.j.audit(request_id, "ALREADY_REPORTED", earlier_outcome=earlier.outcome, reported_at=earlier.at,
+                         by=earlier.by, frozen_by=earlier.frozen_by if freeze else "")
         self.last_result = f"{request_id}: already handled on {earlier.at[:10]}"
+        if freeze:
+            self._say_frozen_again(earlier)
+            return True
+        reason = diagnose.already_reported(request_id, earlier.outcome, earlier.at, earlier.by, earlier.complete)
         self.diag.add(reason)
-        approval.inform(self.ha, self.o.notify_service, "Deployer: already done, not asked again", reason.line())
+        approval.inform(self.ha, self.o.notify_service,
+                        diagnose.already_reported_title(earlier.outcome, earlier.by), reason.line())
         return True
+
+    def _freeze_confirmed(self, frozen_by: str) -> bool:
+        """The owner's own word in the App's settings, which a lost history does not take away. An Undo's freeze is
+        cleared by its install's id: the settings page takes no "#"."""
+        return bool(self.o.clear_freeze_for) and self.o.clear_freeze_for == frozen_by.removesuffix(undo.SUFFIX)
+
+    def _say_frozen_again(self, earlier: reported.Reported) -> None:
+        reason = diagnose.frozen_again(earlier.frozen_by, earlier.at)
+        self.diag.add(reason)
+        if not self.j.noted(reason.key):
+            self.j.note(reason.request_id, reason.key)
+        approval.inform(self.ha, self.o.notify_service, "House Brain Deployer: paused again for safety", reason.line())
+
+    def _look_back(self, unknown: list[str], known: list[str], ledger: dict, head: str) -> bool:
+        """0.3.77 (MB-FABRIC-236): before anything is asked, every id this history does not know is looked up once per
+        App run, so that a lost freeze comes back before another request can run. After a power cut, or when a lost
+        result was found, also the newest known ids: their Undo and "Try again" have no request of their own.
+        True: this check ends here."""
+        self._unknown = frozenset(unknown)
+        fresh = [r for r in unknown if r not in self._looked_back]
+        lost = self.forensics is not None and self.forensics.previous.get("verdict") == "killed_or_power_loss"
+        for request_id in fresh[:LOOK_BACK_PER_POLL]:
+            self.beat()
+            try:
+                raw = self._request_raw(request_id, head)
+                earlier = self._earlier_result(request_id, raw)
+            except (net.NetError, reported.Unsure):
+                earlier = None   # named, and held or asked, by the check itself
+            if earlier is not None and earlier.frozen_by:   # a busy writer raises here: then it is looked up again
+                self._already_reported(request_id, raw, hashlib.sha256(raw).hexdigest(), request_id)
+                if self.j.frozen_by():
+                    return True
+            self._looked_back.add(request_id)
+            if earlier is None:
+                continue
+            lost = True
+            original = _reask_of(raw)
+            if original and not earlier.missed:
+                self._settled_by_reask[original] = earlier
+        if len(fresh) > LOOK_BACK_PER_POLL:
+            self.diag.add(diagnose.reading_back(len(fresh) - LOOK_BACK_PER_POLL))
+            return True
+        if not lost:
+            return False
+        newest = sorted(known, key=lambda r: str(ledger[r].get("at")), reverse=True)[:LOOK_BACK_KNOWN]
+        for request_id in [r for r in newest if r not in self._looked_back]:
+            self.beat()
+            try:
+                earlier = self._earlier_result(request_id, self._request_raw(request_id, head))
+            except (net.NetError, reported.Unsure):
+                earlier = None
+            if earlier is not None and self._restore_lost(request_id, earlier, ledger):
+                return True
+            self._looked_back.add(request_id)
+        return False
+
+    def _record_lost(self, by: str, original: str) -> None:
+        """Close an Undo or a page re-ask of ``original`` whose result only GitHub still has. Neither has a request
+        of its own, so nothing else would write it down; a filed re-ask has one and is held by its own check."""
+        ledger = self.j.ledger()
+        if by in ledger or by in self._unknown:
+            return
+        if by.endswith(undo.SUFFIX):
+            self.j.record(by, "undo", REFUSED)
+        elif by.startswith(original + PAGE_SUFFIX):
+            self.j.record(by, hashlib.sha256(page_raw(by, original)).hexdigest(), REFUSED)
+            self.j.annotate(by, reask_of=original)
+            self.j.link_reask(original, by)
+
+    def _restore_lost(self, original: str, earlier: reported.Reported, ledger: dict) -> bool:
+        """A result of this known id's Undo or page re-ask that is on GitHub but not in the history: it is written
+        down as closed, so "Try again" is not offered for something settled, and its freeze comes back. True: frozen."""
+        by = earlier.frozen_by or earlier.by
+        if by in ledger or by in self._unknown or earlier.missed:
+            return False
+        freeze = bool(earlier.frozen_by) and not self._freeze_confirmed(by)
+        with self._writer_operation():
+            if freeze:
+                self.j.freeze(by)
+            self._record_lost(by, original)
+            self.j.audit(by, "ALREADY_REPORTED", earlier_outcome=earlier.outcome, reported_at=earlier.at, by=by,
+                         frozen_by=by if freeze else "")
+        if freeze:
+            self._say_frozen_again(earlier)
+        return freeze
 
     @_writer_guarded
     def recover(self, head: str) -> None:
@@ -616,6 +742,9 @@ class Service:
         if mac_install.is_request(original_raw):   # 0.3.75: a missed MacBook approval can be asked again
             return self._mac_install(request_id, original_raw, digest, self.key(request_id), reask_of=rq.reask_of,
                                      issue=issue)
+        if package_archive.is_request(original_raw):   # 0.3.77: a missed "put the old backups away?"
+            return self._package_archive(request_id, original_raw, digest, self.key(request_id), reask_of=rq.reask_of,
+                                         issue=issue)
         if is_lookup(original_raw):
             self._reask_refused(request_id, digest, rq.reask_of, "REASK_LOOKUP", "", issue)
             return False
@@ -1005,6 +1134,67 @@ class Service:
             self.j.freeze(rid)
         integration_install.clear(folder, rid, digest)
 
+    def _package_archive(self, request_id: str, raw: bytes, digest: str, key: str, reask_of: str = "",
+                         issue: int | None = None) -> bool:
+        """0.3.77 (MB-FABRIC-35): move the old backup copies into one dated archive folder, after one owner tap.
+        The caller holds the writer operation (``_reask`` is already inside one, and it cannot be taken twice)."""
+        def done(to: int | None, result: Result) -> None:
+            if reask_of:
+                self._finish_reask(request_id, digest, to, result, reask_of, writer_result=True)
+            else:
+                self.finish(request_id, digest, to, result, key=key, writer_result=True)
+        try:
+            req = package_archive.parse(raw)
+        except ManifestError as err:
+            done(issue, Result(REFUSED, [f"old backups: {err.code}"]))
+            return True
+        if req.request_id != (reask_of or request_id):
+            done(req.tracking_issue, Result(REFUSED, ["request_id does not match its directory"]))
+            return True
+        limited = self._limit_reason(request_id)
+        if limited:
+            self.j.audit(request_id, "RATE_LIMITED")
+            self.diag.add(limited)
+            self._announce_hold(limited, req.tracking_issue)
+            self._offer_lift()
+            return True
+        req = dataclasses.replace(req, request_id=request_id, digest=digest, tracking_issue=issue or req.tracking_issue)
+        if reask_of:
+            if not self.o.dry_run:
+                self.j.link_reask(reask_of, request_id)
+            self.j.audit(request_id, "REASK", reask_of=reask_of, requested_by=req.requested_by)
+        result = package_archive.run(self.ensure_engine(), req, self._data_dir(), self.o.dry_run, self._legacy_installs(),
+                                     reask_of)
+        done(req.tracking_issue, result)
+        if result.outcome == FAILED_MANUAL:
+            self.j.freeze(request_id)
+        if not self.o.dry_run:
+            package_archive.clear(self._data_dir())
+        return True
+
+    @_writer_guarded
+    def _recover_package_archive(self) -> None:
+        """0.3.77: go on with the list the owner approved; the same files, never a new one."""
+        folder = self._data_dir()
+        try:
+            pending = package_archive.load(folder)
+        except package_archive.ArchiveError as err:
+            LOG.warning("old backups: %s; kept as %s", err, package_archive.set_aside(folder))
+            return
+        rid = pending["request_id"]
+        prior = self.j.ledger().get(rid)
+        if prior is None:
+            result = package_archive.work(self.ensure_engine(), pending)
+            if pending["reask_of"]:
+                self._finish_reask(rid, pending["digest"], pending["tracking_issue"], result, pending["reask_of"],
+                                   writer_result=True)
+            else:
+                self.finish(rid, pending["digest"], pending["tracking_issue"], result, key=rid, writer_result=True)
+            prior = {"outcome": result.outcome}
+        if prior.get("outcome") == FAILED_MANUAL:
+            self.j.freeze(rid)
+        package_archive.clear(folder)
+
     def _http_inspect(self, request_id: str, raw: bytes, digest: str) -> None:
         try:
             m = parse(raw)
@@ -1225,7 +1415,7 @@ class Service:
 
     def frozen(self) -> str | None:
         rid = self.j.frozen_by()
-        if rid and self.o.clear_freeze_for == rid and not self.j.load_txn():
+        if rid and self._freeze_confirmed(rid) and not self.j.load_txn():
             self.j.clear_freeze()
             self.j.audit(rid, "FREEZE_CLEARED_BY_OWNER")
             return None
@@ -1279,7 +1469,8 @@ class Service:
         runtime = getattr(self, "migrated_runtime", None)
         folder = runtime.journal_root if runtime is not None and runtime.journal_root else self.j.dir
         return (os.path.lexists(os.path.join(folder, "txn.json"))
-                or integration_install.exists(self._data_dir()))   # 0.3.58: an open add-on install counts too
+                or integration_install.exists(self._data_dir())    # 0.3.58: an open add-on install counts too
+                or package_archive.exists(self._data_dir()))       # 0.3.77: and a move of old backups
 
     def _offer_back(self, owner: str | None = None) -> None:
         """0.3.24: show which history is in use; offer the owner-only Go back while a selection exists and no
@@ -1551,6 +1742,10 @@ class Service:
         if integration_install.exists(self._data_dir()):
             self._recover_integration()
             return
+        # 0.3.77: an approved move of old backups that was cut off goes on with the same list before anything new.
+        if package_archive.exists(self._data_dir()):
+            self._recover_package_archive()
+            return
         rid_frozen = self.frozen()
         if rid_frozen:
             reason = diagnose.frozen(rid_frozen)
@@ -1572,6 +1767,9 @@ class Service:
         ids = [r for r in ids if r not in handled] + [r for r in ids if r in handled]
         if self.board is not None:     # 0.3.40: the page shows what is coming up (read-only)
             self.board.set_queued([r for r in ids if r not in handled])
+        if not selected and not self.o.dry_run and self._look_back(
+                [r for r in ids if r not in handled], [r for r in ids if r in ledger], ledger, head):
+            return  # 0.3.77: frozen again, or its own earlier results are still being read
         for request_id in ids[:MAX_REQUESTS_PER_POLL]:
             try:
                 raw = self.gh.read_file(f"{REQUESTS_DIR}/{request_id}/manifest.json", head)
@@ -1590,6 +1788,7 @@ class Service:
             dell = dell_ai_setup.is_request(raw)    # 0.3.65: the Dell AI agent set-up (a change, owner-approved)
             dell_update = dell_ai_update.is_request(raw)   # 0.3.66: the Dell instructions swap (a change)
             mac = mac_install.is_request(raw)       # 0.3.75: an update of a service on the Sessions MacBook (a change)
+            old_backups = package_archive.is_request(raw)   # 0.3.77: move the old backup copies away (a change)
             if selected and legacy != legacy_migrate.UNSELECT:
                 # A selection waits for the next start; new results would not be in the moved history.
                 self.diag.add(diagnose.Reason("LEGACY_SELECTED_WAITING", diagnose.HOLD,
@@ -1601,7 +1800,7 @@ class Service:
             lookup = lookup or dash is not None or d5
             # lookups are read-only in both modes; the Companion set-up changes Home Assistant, so it is keyed per mode
             key = request_id if lookup and companion != "setup" else self.key(request_id)
-            if dash in ("rename", "undo") or d5 or integration or dell or dell_update or mac:
+            if dash in ("rename", "undo") or d5 or integration or dell or dell_update or mac or old_backups:
                 key = self.key(request_id)   # dashboard writes preserve dry-run ID separation
             seen = ledger.get(key)
             if seen:
@@ -1618,6 +1817,8 @@ class Service:
                 continue
             self.diag.checked_requests += 1
             if self._already_reported(request_id, raw, digest, key):
+                if self.j.frozen_by():
+                    return     # 0.3.77: frozen again; nothing else runs
                 continue   # 0.3.76: nothing is asked; the next request can run in this poll
             if integration:
                 self._integration(request_id, raw, digest, key)
@@ -1632,6 +1833,10 @@ class Service:
                 if self._mac_install(request_id, raw, digest, key):
                     return  # at most one request per poll
                 continue
+            if old_backups:
+                with self._writer_operation():
+                    self._package_archive(request_id, raw, digest, key)
+                return  # at most one request per poll
             if lookup:
                 if enroll:
                     self._writer_enroll(request_id, raw, digest)
@@ -1689,6 +1894,14 @@ def _issue_of(raw: bytes) -> int | None:
     except (ValueError, AttributeError):
         return None
     return issue if isinstance(issue, int) and not isinstance(issue, bool) and 0 < issue < 10**7 else None
+
+
+def _reask_of(raw: bytes) -> str:
+    """The original a filed re-ask names; empty for every other request and for a broken one."""
+    try:
+        return parse_reask(raw).reask_of if is_reask(raw) else ""
+    except ManifestError:
+        return ""
 
 
 HANDOFF_PORT = 8096                 # R2 (owner 2026-10-07): the GitHub hand-off address; config.yaml "ports"

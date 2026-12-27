@@ -19,6 +19,11 @@ the status), never the end of the App; the hourly prune no longer touches the st
 0.2.3 (MB-FABRIC-180): the App starts with the house, so it can now be running while a Pi without a battery clock has
 its time put right; a clock that was ahead and is put back no longer stops learning and the hourly prune until the
 wrong time comes round.
+
+0.2.4 (MB-FABRIC-223): until the Pi's clock is known to be set after a start, readings are kept apart and nothing is
+learned, forecast, scored, read back or cleaned up; what a clock that ran ahead stamped is set aside and never read as
+real (pi_clock.py, series.py). A day older than 120 days is kept for good before it leaves the working tables
+(kept_days.py); while that is not possible, the App's database is reported as a problem and nothing is cleared.
 """
 import resource
 import sqlite3
@@ -30,6 +35,7 @@ from .azmet import Weather, local_today
 from .demand import daily_weather, score as weather_score, shift, zone_days
 from .entities import CONTEXT, OFFLINE_STEMS, R7_IDS, RO_IDS, ZONES, live, number, token, zone_ids
 from .forecasts import Forecasts
+from .pi_clock import elapsed
 from .ro import summary as ro_summary
 from .series import Series, local_midnight
 from .store import Store
@@ -37,6 +43,7 @@ from .transport import MAX_BYTES, NEAR_CAP_BYTES, TransportError
 from .yard import ledger, threshold_rule
 
 FAST_S, LEARN_S, PRUNE_S = 60, 300, 3600
+DB_CAP_MB = 128            # 0.2.4: was 64; at most 80 MB of it is the kept days (kept_days.MAX_BYTES)
 RO_WINDOW_S = 14 * 86400
 YARD_WINDOW_S = 30 * 86400
 SCORE_DAYS = 60            # days walked by the watering ratio (28-day baseline + 7-day window + margin)
@@ -44,19 +51,14 @@ STALE_S = 48 * 3600        # weather older than this is a problem (AZMET_WEATHER
 SLOW_READ_S = 20           # a recorder read slower than this leaves the minute's weather call to a later minute
 
 
-def elapsed(now, last, every):
-    """True once `every` seconds have passed since `last`, or when `last` is ahead of now (the clock was put back)."""
-    return not 0 <= now - last < every
-
-
 class Runtime:
-    def __init__(self, data_dir, client, gate, max_mb=64, weather=None, clock=time.monotonic):
+    def __init__(self, data_dir, client, gate, max_mb=DB_CAP_MB, weather=None, clock=time.monotonic, host=None):
         self.clock = clock
         self.stalls = {'minutes_skipped': 0, 'slow_history_reads': 0, 'weather_calls_deferred': 0}
         self.failure = None
         self.store = Store(Path(data_dir) / 'water_ai.sqlite', max_mb=max_mb)
         self.client, self.gate = client, gate
-        self.series = Series(self.store)
+        self.series = Series(self.store, host)
         self.forecasts = Forecasts(self.store)
         self.last = {'fast': 0., 'learn': 0., 'prune': 0.}
         self.cycle_at = self.good_at = None
@@ -116,11 +118,16 @@ class Runtime:
             return False
 
     def collect(self, states, now):
-        self.inputs['store'] = True
+        self.inputs['store'] = not self.series.kept.stuck
+        if self.series.look_at_clock(now) is not None:
+            self.clock_put_back(now)
+        self.series.clock.save()
         self.series.add_live(states, now)
         self.now_view = self.view(states)
         self.inputs['ro'] = self.now_view['ro']['ok']
         self.inputs['yard'] = any(z['live'] for z in self.now_view['zones'].values())
+        if self.series.clock.waiting:
+            return True         # readings are kept apart; the rest waits until the clock is known to be set
         read_started = self.clock()
         try:
             self.backfill_last = self.series.backfill_step(self.read_history, now)
@@ -145,10 +152,20 @@ class Runtime:
             self.score_weather(now)
         if elapsed(now, self.last['prune'], PRUNE_S):
             self.last['prune'] = now
-            # Only the App's own 120-day series are pruned. The store's legacy tables (samples, hourly, events, copied
-            # from Energy AI and never used here) are no longer touched (0.2.2, A3).
+            # Only the App's own 120-day series are cleared, each day kept for good first (0.2.4). The store's
+            # legacy tables (samples, hourly, events, copied from Energy AI, never used here) are not touched (0.2.2, A3).
             self.series.prune(now)
+            self.inputs['store'] = not self.series.kept.stuck
         return True
+
+    def clock_put_back(self, now):
+        """The forecasts noted later than now, and the start of the weather's 48-hour grace, were noted on a wrong clock."""
+        clock = self.series.clock
+        with self.store.db:
+            self.forecasts.clock_put_back(now, lambda rows: clock.aside(clock.left, rows))
+        if self.weather is not None and self.weather.state.get('started_at', now) > now:
+            self.weather.state['started_at'] = now
+            self.weather._save()
 
     def read_history(self, entity, start, end):
         """One recorder read for the series backfill; None when it failed (never filled in)."""

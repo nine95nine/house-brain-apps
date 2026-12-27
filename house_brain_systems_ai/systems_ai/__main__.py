@@ -10,6 +10,7 @@ import time
 
 from .archive import day_csv, day_json
 from .health import build, digest, proposals
+from . import host_clock
 from .interlock import safety_interlock
 from .investigations import stall_threshold
 from . import radar  # noqa: F401 - 0.2.1: the World Change Radar runs only inside Runtime.step, behind gate()
@@ -95,8 +96,10 @@ def main():
             onm_key=onm_key, onm=runtime.desk.submit if onm_key else None, receipts=runtime.receipts, tls=tls,
             research_enabled=research_enabled, watch=runtime.link_watch)
         Thread(target=link_server.run, daemon=True).start()
+    boot = host_clock.boot()
     try:
         while not stop.is_set():
+            runtime.host = (boot, host_clock.is_set())       # 0.3.44: asked before the time is read, never after
             runtime.step(time.time(), time.monotonic())
             stop.wait(1)
     finally:
