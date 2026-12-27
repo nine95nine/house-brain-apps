@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.9.77
+
+**What changed:** Maintenance no longer switches Home Assistant off to restore a backup when a failed Home Assistant
+update has already put the old version back. It first waits until the Supervisor has finished, then does one of three
+things. If the update was refused and Home Assistant never went down, it tells you nothing changed. If the old version
+is running again and passes a full check, the house stays on and the Maintenance page asks you to choose **Keep
+running** or **Restore**; no answer keeps it running. If the old version is not well or does not answer, it restores the
+backup by itself, as before. Before any restore your phone gets one message: do not unplug the Pi. A restore is only
+called done when there is proof it finished; without proof you are told it may have been cut short, with the backup's
+name and what the history database reports. Undo of a Home Assistant update follows the same rules. A refused update is
+tried again at most three times, a day apart. The weekly "installs by itself" list no longer shows versions that are
+blocked, declined or on hold.
+
+**Also new:** Maintenance keeps nine days of memory readings for each App and posts one small table a day on GitHub
+issue #454, with no phone message. It uses the readings it already took every 15 minutes, so the Pi is not asked
+anything extra. The table shows which Apps are worth moving off the Pi.
+
+**Why it helps you:** on December 21 a failed update led to a restore of a Home Assistant that was already running
+again. The restore was cut in half by a power cycle, damaged the history database and was still reported as done. This
+version is built so each of those steps cannot happen the same way again.
+
+**Anything to watch:** nothing to set up. If your phone says "Do not unplug the Pi", leave the plug alone until the next
+message, often 40 minutes or more. This was tested on a pretend house only. It is not proven on your house until a real
+Home Assistant update has gone through it.
+
 ## 0.9.76
 
 **What changed:** when a problem leaves the Maintenance list without anything fixing it (for example the damaged

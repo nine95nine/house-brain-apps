@@ -69,10 +69,12 @@
       "version": "0.1.4"
     },
     "house_brain_maintenance": {
-      "files": 82,
-      "source_commit": "027a5cb8a46aaa6bd8e4af37aa1e95aa2a63462c",
-      "source_manifest_sha256": "9028c7ca11def5d2b5ebd477ec56834c9aaad14c0d38b8cb4c4e9643ee60afb6",
-      "version": "0.9.76"
+      "files": 84,
+      "review_record": "docs/validation/MAINTENANCE_0_9_77_CORE_RESTORE_DESIGN_REVIEW_2026-12-23.md",
+      "review_record_blob": "dae764dc180b6a77b5d6bbb05b4fa497b6541e43",
+      "source_commit": "2dc3fd9508a3f8c12c9a3a6eec96a8bd92de9809",
+      "source_manifest_sha256": "cf0c361efadefaf32159f12a897fb4bd67a9d369772ef78e6f6c69d34c1b41fb",
+      "version": "0.9.77"
     },
     "house_brain_maintenance_inventory_scout": {
       "files": 7,
@@ -114,9 +116,9 @@
     }
   },
   "released_apps": [
-    "house_brain_deployer"
+    "house_brain_maintenance"
   ],
   "schema_version": "house_brain_apps_store_manifest.v1",
-  "source_commit": "40fe685c86dab4f1157243805c88568d3eb33d4f",
+  "source_commit": "2dc3fd9508a3f8c12c9a3a6eec96a8bd92de9809",
   "source_repository": "private engineering repository"
 }

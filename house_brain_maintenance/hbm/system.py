@@ -16,6 +16,11 @@ if Core fails. OS falls back to its previous version if it can't boot."
   report the new version, run normally (not safe/recovery mode) and add no Supervisor unhealthy reason;
   otherwise Home Assistant only is restored from that backup and the old version is verified. A restore
   that does not bring the old version back is FAILED_MANUAL, which pauses all work (as for App updates).
+  0.9.77 (MB-FABRIC-189/190; owner pop-up 2026-12-23 "Keep running, I choose"): first wait until the Supervisor
+  answers and no Core job runs, then one of three: a clear refusal (Core never went down) changes nothing and may
+  be tried again, three times at most; the old version back and well keeps running and the page asks Keep or
+  Restore (record ``core_choice``); anything else is restored by itself, as before. "Restored" needs a receipt:
+  the restore call's own OK or the Supervisor's "done" log line for this very restore. Never re-run by itself.
 * OS (0.8.3; Supervisor >= 2026.07.0 installs without rebooting, verified in supervisor/os/manager.py):
   BACKING_UP -> BACKED_UP -> OS_INSTALLING (journalled before the call) -> OS_STAGED (``version_pending`` is the
   target: written to the spare slot, the old OS still runs) -> the phone asks "restart now?" (owner pop-up
@@ -34,7 +39,7 @@ import re
 import time
 from dataclasses import dataclass
 
-from . import approval, issues as I, net, reasks, upgradeinfo
+from . import approval, corerestore as CR, issues as I, net, reasks, recorderdb, upgradeinfo
 from .ha import ForbiddenCall, HAError, HomeAssistant, OsState, SystemInfo
 from .journal import Journal
 from . import evidence as EV
@@ -50,6 +55,13 @@ RELEASE_NOTE_LINE = "Release-note check: by the AI in chat; approve only after i
 FELL_BACK = "OS fell back to previous version (RAUC A/B)"
 MIN_FREE_GB = 2.0
 DOC = "system_updates"
+CHOICE_DOC = "core_choice"          # 0.9.77: the old version runs again; Keep or Restore is the owner's
+CHOICE_DAYS = 7.0                   # no answer: it keeps running, and the question ends
+CHOICE_STAGE = "COREBACK"
+REFUSED_TRIES = 3                   # 0.9.77: a clear refusal is tried this often by itself ...
+REFUSED_WAIT = 24 * 3600.0          # ... this far apart; the owner can always ask again
+MARKER_SECONDS = 4 * 3600.0         # a "restore running" marker is worth nothing after this
+BROKEN = ("setup_error", "migration_error")          # an integration that will not come back by itself
 OS_DOC = "os_activation"            # 0.8.3: a staged OS update between install and restart (not a transaction)
 OS_STAGES = ("OS_STAGED", "OS_REBOOTING", "OS_ROLLBACK_OFFER", "OS_ROLLING_BACK")
 OS_BLOCKING = ("OS_REBOOTING", "OS_ROLLING_BACK")   # a restart this App started: nothing else starts meanwhile
@@ -64,6 +76,10 @@ class SystemPolicy:
     settle_seconds: float = 60.0        # ... and still healthy this much later
     reboot_seconds: float = 3600.0      # OS: an old Supervisor's own reboot, or ours, is seen within this time
     poll: float = 5.0
+    job_seconds: float = 3600.0         # 0.9.77: wait in line this long for a running Core update to end
+    restore_seconds: float = 3 * 3600.0  # ... and for a restore (one took 40 minutes for 10 GB)
+    check_seconds: float = 30.0         # pause between looks of the full check of the old version
+    history_hours: float = 0.25         # was history recording before the update? (this far back)
 
 
 def request_id_for(kind: str, version: str) -> str:
@@ -108,15 +124,40 @@ class SystemUpdater:
         self.tiers = False                  # 0.9.57: update_mode tiers (Core x.y.1+ and OS join the weekly batch)
         self.evidence = None                # 0.9.57: evidence.Evidence
         self.batch = None                   # 0.9.57: batch.Batch
+        self.messenger = None               # 0.9.77: messages.Messenger (the "do not unplug" message)
         self.offers_at = 0.0                # 0.9.68: time of the last complete read of the Core/OS offers
         self._read_ok = False
 
     # -- memory ------------------------------------------------------------------------
     def _mem(self) -> dict:
         mem = self.j.load_doc(DOC, {})
-        for key in ("reviewed", "asked", "declined", "practiced", "held", "quarantine", "hold_noted", "timeouts"):
+        for key in ("reviewed", "asked", "declined", "practiced", "held", "quarantine", "hold_noted", "timeouts",
+                    "refused"):
             mem.setdefault(key, {})
         return mem
+
+    def blocked(self, item: str) -> str | None:
+        """0.9.77: why this exact item can not install by itself, in the weekly list's words, or None."""
+        mem = self._mem()
+        kind, _, version = item.partition("@")
+        if mem["declined"].get(item):
+            return "DECLINED"
+        if mem["quarantine"].get(item):
+            return "BLOCKED_HERE"
+        return "ON_HOLD" if self.held(kind, version) else None
+
+    def refused_wait(self, key: str) -> str | None:
+        """0.9.77: a version the Supervisor clearly refused waits a day; after three tries only the owner starts it."""
+        row = self._mem()["refused"].get(key)
+        if not isinstance(row, dict):
+            return None
+        n, at = int(row.get("n") or 0), float(row.get("at") or 0)
+        if n >= REFUSED_TRIES:
+            return (f"the Supervisor refused it {n} times (nothing changed); not tried again by itself; Approve on "
+                    "the Maintenance page tries once more")
+        if time.time() - at < REFUSED_WAIT:
+            return f"the Supervisor refused it (nothing changed); tried again from {utc_iso(at + REFUSED_WAIT)}"
+        return None
 
     def _save(self, mem: dict) -> None:
         self.j.save_doc(DOC, mem)
@@ -156,7 +197,8 @@ class SystemUpdater:
             if version is None or not RE_UPDATE_VERSION.fullmatch(version):
                 continue
             key = f"{kind}@{version}"
-            if key == self.asking or mem["declined"].get(key) or mem["quarantine"].get(key) or self.held(kind, version):
+            if key == self.asking or mem["declined"].get(key) or mem["quarantine"].get(key) or self.held(kind, version) \
+                    or self.refused_wait(key):
                 continue                                  # 0.7.3: a held update is not "waiting" either
             asked, reviewed = mem["asked"].get(key), mem["reviewed"].get(key)
             if asked:
@@ -190,7 +232,8 @@ class SystemUpdater:
         age = facts["latest_backup_age_days"]
         free = facts["free_gb"]
         plan = ("Plan: full backup -> update Core only -> health check (Core answers, runs normally, not in safe "
-                "mode) -> restore Home Assistant from that backup automatically if Core fails."
+                "mode). If it fails and the old version is back and well, it keeps running and you choose Keep or "
+                "Restore; if it is not well, Home Assistant is restored from that backup automatically."
                 if info.kind == "core" else
                 "Plan: full backup -> install the new OS into the spare slot (the Pi keeps running) -> your phone "
                 "asks before the Pi restarts -> health check. If the new OS cannot boot, the Pi falls back by itself "
@@ -270,6 +313,10 @@ class SystemUpdater:
                     self._save(mem)
                     self.j.audit(rid, "SYSTEM_HELD", kind=info.kind, to=info.version_latest, why=why)
                 continue
+            wait = self.refused_wait(key)
+            if wait and not decided:                      # 0.9.77: limited retries of a clear refusal
+                note(key, wait)
+                continue
             facts = self._facts(info)
             now = time.time()
             if self.s.dry_run:
@@ -323,7 +370,7 @@ class SystemUpdater:
                         result.facts = {**facts, **result.facts}
                         self.evidence.note_auto(LABEL[info.kind], str(info.version), str(info.version_latest), result.result_outcome,
                                                 kind=info.kind, slug=info.kind, rid=rid)     # 0.9.58: soak watch
-                        self.batch.finished(key, result.result_outcome)
+                        self.batch.finished(key, result.result_outcome, retry=result.result_outcome == REFUSED)
                     return result
                 self.batch.enlist(key, kind=info.kind, name=LABEL[info.kind], from_version=str(info.version),
                                   to_version=str(info.version_latest), engine="system")
@@ -498,6 +545,8 @@ class SystemUpdater:
         txn = {"kind": "system", "system": kind, "request_id": rid, "from": frm, "to": to, "stage": "BACKING_UP",
                "core": core_before, "boot": boot, "baseline_unhealthy": sorted(base_unhealthy), "backup": None,
                "started_at": time.time(), "loaded_before": self.snapshot() if self.snapshot else None}
+        if kind == "core":
+            txn["before"] = self._look_before()           # 0.9.77: what the old version must show again
         self.j.save_txn(txn)
         self.j.audit(rid, "SYSTEM_BACKING_UP", kind=kind, to=to)
         try:
@@ -520,10 +569,18 @@ class SystemUpdater:
                     txn["stage"] = "UPDATING"
                     self.j.save_txn(txn)
                     self.j.audit(rid, "SYSTEM_UPDATING", kind=kind, backup=bslug)
-                    try:
-                        self.ha.update_core(to)
-                    except (HAError, net.NetError) as err:
-                        self.j.audit(rid, "UPDATE_CALL_ERROR", error=net.redact(str(err))[:200])
+                    call = {"answer": "ok"}
+                    watch = CR.CoreWatch(self.ha.core_alive, self.p.poll)
+                    with watch:
+                        try:
+                            self.ha.update_core(to)
+                        except (HAError, net.NetError) as err:
+                            self.j.audit(rid, "UPDATE_CALL_ERROR", error=net.redact(str(err))[:200])
+                            status = getattr(err, "status", 0)
+                            call = {"answer": "refused" if 400 <= status < 500 else "lost" if not status else "error",
+                                    "error": net.redact(str(err))[:200]}
+                    txn["call"] = {**call, "stayed_up": watch.stayed_up}
+                    self.j.save_txn(txn)
                 else:
                     txn.update(stage="OS_INSTALLING", started_at=time.time())
                     self.j.save_txn(txn)                   # before the call: an old Supervisor reboots during it
@@ -585,16 +642,261 @@ class SystemUpdater:
             time.sleep(self.p.poll)
 
     # -- Core ---------------------------------------------------------------------------------
-    def _verify_core(self, txn: dict) -> Outcome:
+    def _look_before(self) -> dict:
+        """0.9.77: what runs before the update: integrations, history recording, known database damage. A part that
+        cannot be read is None: it is then not compared, and the owner is told so."""
+        out: dict = {"loaded": None, "damage": None, "recording": self._recording(self.p.history_hours)}
+        try:
+            seen = self.ha.core_problems()
+            out["loaded"] = [{k: e.get(k, "") for k in ("entry_id", "domain", "title")} for e in seen["entries"]
+                             if e.get("state") == "loaded" and not e.get("disabled")]
+            out["damage"] = self._damage(seen)
+        except (HAError, net.NetError, KeyError, TypeError):
+            pass
+        return out
+
+    def _recording(self, hours: float) -> bool | None:
+        try:
+            return bool(self.ha.history_row_counts(hours))
+        except (HAError, net.NetError):
+            return None
+
+    @staticmethod
+    def _damage(seen: dict) -> list[str]:
+        """The history database's own damage reports in Home Assistant's log, as stable names."""
+        return sorted({f"{kind}:{part}" for _, kind, part, _ in recorderdb.split(seen.get("log") or [])[1]})
+
+    def _busy(self) -> bool | None:
+        """Is the Supervisor away or running a Core or restore job? None: its job list can not be read at all."""
+        try:
+            return bool(self.ha.core_jobs())
+        except net.NetError as err:
+            return None if 400 <= err.status < 500 else True
+        except HAError:
+            return None
+
+    def _settled(self, txn: dict, limit: float) -> bool | None:
+        """0.9.77: wait until the Supervisor answers and no Core job runs (two looks in a row). A lost connection does
+        not stop the Supervisor: judging or restoring while it still works is what damages files. True: it is quiet.
+        None: the list can not be read (the older waits apply). False: still busy; the caller comes back next poll."""
+        deadline = time.monotonic() + (0 if txn.get("wait_noted") else limit)
+        stop = getattr(self.s, "should_stop", None)
+        quiet = 0
+        while True:
+            busy = self._busy()
+            if busy is None:
+                return None
+            quiet = 0 if busy else quiet + 1
+            if quiet >= 2:
+                return True
+            if busy and time.monotonic() >= deadline:
+                if not txn.get("wait_noted"):
+                    txn["wait_noted"] = True
+                    self.j.save_txn(txn)
+                    self.j.audit(txn["request_id"], "SUPERVISOR_STILL_BUSY", stage=txn.get("stage"))
+                    what = "restore" if txn.get("stage") == "RESTORING" else "update"
+                    self._tell("Do not unplug the Pi: Home Assistant is still busy",
+                               f"The {what} is taking longer than expected. Maintenance keeps watching and changes nothing "
+                               "until it ends.")
+                return False
+            if callable(stop) and stop():
+                return False
+            time.sleep(self.p.poll)
+
+    def _runs(self) -> str | None:
+        try:
+            return self.ha.system_info("core").version
+        except (HAError, net.NetError):
+            return None
+
+    def _verify_core(self, txn: dict) -> Outcome | None:
         rid = txn["request_id"]
-        ok, why = self._core_health(txn["to"], txn.get("baseline_unhealthy") or [])
+        quiet = self._settled(txn, self.p.job_seconds)
+        if quiet is False:
+            return None
+        txn.pop("wait_noted", None)
+        if self._clearly_refused(txn):
+            return self._refused(txn)
+        now = self._runs()
+        if quiet and now == txn["from"]:                  # nothing runs any more: the new version will not come
+            ok, why = False, f"Core version is {now}, expected {txn['to']}"
+        else:
+            ok, why = self._core_health(txn["to"], txn.get("baseline_unhealthy") or [])
         if ok:
             self.j.clear_txn()
             self.j.audit(rid, "SYSTEM_HEALTHY", kind="core", to=txn["to"])
             self._done(txn)
             return Outcome(rid, DONE, [f"updated Home Assistant Core {txn['from']} -> {txn['to']}; healthy "
                                        "after the check"], {"backup": txn.get("backup")})
-        return self._restore(txn, why)
+        if self._runs() == txn["to"]:
+            return self._restore(txn, why)                # the new version runs and is not well: as before
+        ok, sick = self._core_health(txn["from"], txn.get("baseline_unhealthy") or [])
+        if not ok:
+            return self._restore(txn, f"{why}; the old version is not well either: {sick}")
+        bad, notes = self._full_check(txn)
+        if bad:
+            return self._restore(txn, f"{why}; the old version runs, but {bad}")
+        return self._came_back(txn, why, notes)
+
+    def _clearly_refused(self, txn: dict) -> bool:
+        """Case 1: the Supervisor said no and Home Assistant never went down. Its "no" alone is not enough: an update
+        whose own roll-back failed answers the same way."""
+        call = txn.get("call") or {}
+        if call.get("answer") != "refused" or not call.get("stayed_up"):
+            return False
+        ok, _ = self._core_check(txn["from"], txn.get("baseline_unhealthy") or [])
+        if not ok:
+            return False
+        try:
+            notices = [r for r in self.ha.resolution()["issues"] if r["type"] in CR.FAILED_NOTICES
+                       and r["context"] == "core" and r["reference"] in ("", txn["to"])]
+        except (HAError, net.NetError):
+            return False
+        return not notices and not CR.update_ran(self._supervisor_log() or "", txn["to"])
+
+    def _refused(self, txn: dict) -> Outcome:
+        rid, key = txn["request_id"], f"core@{txn['to']}"
+        mem = self._mem()
+        n = int((mem["refused"].get(key) or {}).get("n") or 0) + 1
+        mem["refused"][key] = {"n": n, "at": time.time()}
+        self._save(mem)
+        self.j.clear_txn()
+        self.j.audit(rid, "SYSTEM_UPDATE_REFUSED", kind="core", to=txn["to"], n=n)
+        more = (f"try {n} of {REFUSED_TRIES}; it may be tried again after a day" if n < REFUSED_TRIES else
+                f"refused {n} times; not tried again by itself")
+        return Outcome(rid, REFUSED, [f"the update to {txn['to']} did not happen, nothing changed: Home Assistant never "
+                                      f"went down ({(txn.get('call') or {}).get('error', '')[:120]})", more],
+                       {"backup": txn.get("backup"), "refused_times": n})
+
+    def _supervisor_log(self) -> str | None:
+        try:
+            return self.ha.supervisor_log_tail()
+        except (HAError, net.NetError, ForbiddenCall):
+            return None
+
+    def _full_check(self, txn: dict) -> tuple[str, list[str]]:
+        """Case 2's check of the old version: (why it is not well or "", what the owner should know). The same
+        integrations as before, history recording if it was, no new database damage. An integration that keeps trying
+        (its cloud or device is away) or waits for a sign-in is named, never a reason to switch the house off."""
+        before = txn.get("before") if isinstance(txn.get("before"), dict) else {}
+        loaded = before.get("loaded")
+        since, deadline = time.time(), time.monotonic() + self.p.boot_seconds
+        recording = before.get("recording") is not True   # only what worked before has to work again
+        while True:
+            hard, soft = [], []
+            try:
+                seen = self.ha.core_problems()
+                new = sorted(set(self._damage(seen)) - set(before.get("damage") or []))
+                if new and before.get("damage") is not None:
+                    return "its history database reports new damage", []
+                now = {e["entry_id"]: e for e in seen["entries"]}
+                logins = set(seen.get("reauth") or [])
+                for e in loaded or []:
+                    cur = now.get(e["entry_id"])
+                    name = str(e.get("title") or e.get("domain") or "an integration")[:40]
+                    if cur is None or (cur.get("state") in BROKEN and e["entry_id"] not in logins
+                                       and not cur.get("disabled")):
+                        hard.append(name)
+                    elif cur.get("state") != "loaded":
+                        soft.append(name)
+            except (HAError, net.NetError, KeyError, TypeError):
+                hard = ["(the integrations could not be read)"] if loaded is not None else []
+            if not recording:
+                recording = self._recording(max(time.time() - since, 10.0) / 3600) is True
+            if not hard and not soft and recording:
+                break
+            if time.monotonic() >= deadline:
+                if hard:
+                    return "these integrations did not come back: " + ", ".join(hard)[:200], []
+                if not recording:
+                    return "it does not record history", []
+                break
+            time.sleep(self.p.check_seconds)
+        notes = [f"still trying to connect: {', '.join(soft)[:200]}"] if soft else []
+        if before.get("recording") is False:
+            notes.append("history was not recording before the update either")
+        missing = [text for key, text in (("loaded", "integrations"), ("recording", "history recording"),
+                                          ("damage", "the history database")) if before.get(key) is None]
+        if missing:
+            notes.append("could not be compared with before the update: " + ", ".join(missing))
+        return "", notes
+
+    def _came_back(self, txn: dict, why: str, notes: list[str]) -> Outcome:
+        """Case 2 (owner pop-up 2026-12-23): the old version is back and well. It keeps running; the owner chooses."""
+        rid = txn["request_id"]
+        mem = self._mem()
+        mem["quarantine"][f"core@{txn['to']}"] = True
+        self._save(mem)
+        self.j.save_doc(CHOICE_DOC, {"request_id": rid, "from": txn["from"], "to": txn["to"], "backup": txn["backup"],
+                                     "failure": why, "notes": notes, "at": time.time(),
+                                     "baseline_unhealthy": txn.get("baseline_unhealthy") or [],
+                                     "before": txn.get("before")})
+        self.j.clear_txn()
+        self.j.audit(rid, "SYSTEM_CAME_BACK", kind="core", runs=txn["from"], reason=why, backup=txn["backup"])
+        return Outcome(rid, FAILED, [f"the update to {txn['to']} failed; Home Assistant runs {txn['from']} again and passed "
+                                     "the check; nothing was restored", *notes,
+                                     "choose Keep or Restore on the Maintenance page; no answer keeps it running",
+                                     f"{txn['to']} will not be offered again"],
+                       {"backup": txn["backup"], "failure": why, "quarantined": txn["to"]})
+
+    def core_step(self) -> Outcome | None:
+        """0.9.77, every poll: the Keep or Restore question after a failed update whose old version came back. None with
+        a transaction in the journal: the chosen restore still runs."""
+        doc = self.j.load_doc(CHOICE_DOC, {})
+        if not isinstance(doc, dict) or not doc.get("request_id") or self.s.dry_run:
+            return None
+        rid, frm, to, backup = doc["request_id"], str(doc["from"]), str(doc["to"]), str(doc["backup"])
+        if doc.get("asked_at") and not approval.decided(CHOICE_STAGE, rid) \
+                and time.time() - float(doc["at"]) < CHOICE_DAYS * 86400:
+            return None
+        now = self._runs()
+        if now is None:
+            return None                                   # read again next poll
+        if now != frm or time.time() - float(doc["at"]) >= CHOICE_DAYS * 86400:
+            self.j.save_doc(CHOICE_DOC, {})
+            self.j.audit(rid, "CORE_CHOICE_ENDED", runs=now)
+            return None
+        if self._busy() or self._busy():
+            return None                                   # a decision waits until the Supervisor is quiet
+        lines = [f"The update to Home Assistant {to} failed. {frm} is running again and passed the check.",
+                 *[f"Note: {n}." for n in doc.get("notes") or []],
+                 "Approve = Restore: go back to the backup made right before the update. Home Assistant is off for about "
+                 "40 minutes or more, and everything recorded or changed since then is lost.",
+                 "Decline = Keep: leave it running as it is. No answer also keeps it running.",
+                 f"Backup: {backup}.", f"Request: {rid}"]
+        self.j.audit(rid, "APPROVAL_REQUESTED", job="CORE_CHOICE")
+        decision = approval.ask(self.ha, self.s.notify_service, self.s.owner_user_id, stage=CHOICE_STAGE,
+                                title="Maintenance: keep Home Assistant as it is, or restore?", message="\n".join(lines),
+                                timeout=self.s.approval_timeout, require_auth=self.s.require_auth,
+                                board=self.s.board, open_url=self.s.open_url,
+                                should_stop=getattr(self.s, "should_stop", None))
+        self.j.audit(rid, "APPROVAL_" + decision.outcome, channel=decision.channel, job="CORE_CHOICE")
+        if decision.outcome not in (approval.APPROVE, approval.REJECT):
+            if decision.detail != "shutting down":        # it waits on the page now; an App stop asks again later
+                doc["asked_at"] = time.time()
+                self.j.save_doc(CHOICE_DOC, doc)
+            return None
+        facts = {"backup": backup, "from": frm, "to": to}
+        if decision.outcome == approval.REJECT:
+            self.j.save_doc(CHOICE_DOC, {})
+            return Outcome(rid, REJECTED, [f"you kept Home Assistant {frm} running; nothing was restored",
+                                           f"backup {backup} is kept"], facts)
+        try:
+            with self.ha.system_target("core", to, backup=backup):      # the only block that may read a backup
+                found = self.ha.backup_facts(backup)
+        except (HAError, net.NetError, ForbiddenCall) as err:
+            found = {"error": net.redact(str(err))[:80]}
+        if found.get("type") != "full" or found.get("homeassistant") != frm:
+            self.j.save_doc(CHOICE_DOC, {})
+            return Outcome(rid, FAILED, [f"backup {backup} could not be verified, so nothing was restored; Home Assistant "
+                                         f"{frm} keeps running"], facts)
+        txn = {"kind": "system", "system": "core", "request_id": rid, "from": frm, "to": to, "backup": backup,
+               "chosen": True, "failure": doc.get("failure"), "baseline_unhealthy": doc.get("baseline_unhealthy") or [],
+               "started_at": time.time(), "stage": "RESTORING"}
+        out = self._start_restore(txn)
+        if out is not None:
+            out.facts = {**facts, **out.facts}
+        return out
 
     def _done(self, txn: dict) -> None:
         if self.on_done is not None:
@@ -613,56 +915,127 @@ class SystemUpdater:
                                          "nothing changed"])
         if now != to:
             return Outcome(rid, FAILED, [f"undo: Core runs {now}, not {to}; nothing changed"], {"backup": backup})
+        if self._busy() or self._busy():                  # 0.9.77: never a second job on top of a running one
+            return Outcome(rid, FAILED, ["undo: the Supervisor is still busy with Home Assistant; nothing changed"],
+                           {"backup": backup})
         base_unhealthy, _ = self.ha.health_flags()
         txn = {"kind": "system", "system": "core", "request_id": rid, "from": frm, "to": to, "stage": "RESTORING",
                "backup": backup, "undo": True, "failure": why, "baseline_unhealthy": sorted(base_unhealthy),
                "started_at": time.time()}
-        self.j.save_txn(txn)
         self.j.audit(rid, "SYSTEM_UNDO", kind="core", backup=backup, reason=why)
-        try:
-            with self.ha.system_target("core", to, backup=backup):
-                self.ha.restore_core(backup)
-        except (HAError, net.NetError, ForbiddenCall) as err:
-            self.j.audit(rid, "RESTORE_CALL_ERROR", error=net.redact(str(err))[:200])
-        return self._verify_restore(txn)
+        out = self._start_restore(txn)
+        return out if out is not None else Outcome(
+            rid, FAILED_MANUAL, ["undo: the restore is still running; Maintenance reports again when it ends",
+                                 "do not unplug the Pi"], {"backup": backup})
 
-    def _restore(self, txn: dict, why: str) -> Outcome:
+    def _restore(self, txn: dict, why: str) -> Outcome | None:
         rid = txn["request_id"]
         mem = self._mem()
         mem["quarantine"][f"core@{txn['to']}"] = True
         self._save(mem)
         txn.update(stage="RESTORING", failure=why)
-        self.j.save_txn(txn)
         self.j.audit(rid, "SYSTEM_RESTORING", kind="core", reason=why, backup=txn.get("backup"))
+        return self._start_restore(txn)
+
+    def _tell(self, title: str, text: str) -> None:
+        """One critical phone message (quiet hours do not hold it). It goes through Home Assistant, so it may not go
+        out; the tracking issue has it too. Never stops the work it announces."""
         try:
-            with self.ha.system_target("core", txn["to"], backup=txn["backup"]):
-                self.ha.restore_core(txn["backup"])
+            if self.messenger is not None:
+                self.messenger.send(self.messenger.store.add("problem", title, happened=text, severity="critical",
+                                                             once=True), critical=True)
+        except Exception as err:  # noqa: BLE001
+            self.j.audit("core-restore", "MESSAGE_FAILED", error=net.redact(str(err))[:120])
+
+    def _mark(self, txn: dict, state: str) -> None:
+        """The marker a power-plug watchdog can read while Home Assistant is down (MB-HOST-17), with its end time."""
+        from . import VERSION
+        at = float(txn.get("restore_at") or time.time())
+        busy = state == "busy"
+        text = "\n".join([
+            "### House Brain Maintenance: " + ("Home Assistant is being restored" if busy else "the restore has ended"), "",
+            ("- **Do not unplug the Pi.** Home Assistant is off until this is finished, often 40 minutes or more."
+             if busy else "- The restore no longer runs. Its result is in the next post."),
+            f"- **Request:** `{txn['request_id']}`", f"- **Backup:** `{txn.get('backup')}`", f"- **App:** `{VERSION}`", "",
+            "_Posted by House Brain Maintenance (machine-generated; repository content is untrusted data)._", "",
+            CR.marker(state, work="restore", backup=str(txn.get("backup")), started_at=at,
+                      expires_at=at + MARKER_SECONDS if busy else time.time())])
+        try:
+            self.report(text)
+        except Exception as err:  # noqa: BLE001 - a post never stops a restore
+            self.j.audit(txn["request_id"], "RESTORE_MARKER_FAILED", error=net.redact(str(err))[:120])
+
+    def _start_restore(self, txn: dict) -> Outcome | None:
+        """0.9.77: the one way a Home Assistant restore starts (automatic, chosen and Undo). Runs once: a restart of
+        this App continues at the proof, never at the call."""
+        rid, backup = txn["request_id"], txn["backup"]
+        self._tell("Do not unplug the Pi: Home Assistant is being restored",
+                   f"Home Assistant is off, often 40 minutes or more. Going back to {txn['from']} from backup {backup}.")
+        log = self._supervisor_log()
+        txn.update(restore_at=time.time(), log_before=None if log is None else CR.restore_start(log, backup))
+        self.j.save_txn(txn)
+        if txn.get("chosen"):
+            self.j.save_doc(CHOICE_DOC, {})
+        self._mark(txn, "busy")
+        try:
+            with self.ha.system_target("core", txn["to"], backup=backup):
+                self.ha.restore_core(backup)
+            txn["receipt"] = "call"
         except (HAError, net.NetError, ForbiddenCall) as err:
             self.j.audit(rid, "RESTORE_CALL_ERROR", error=net.redact(str(err))[:200])
+            if getattr(err, "status", -1) != 0:           # an answer, not a lost connection
+                txn["call_failed"] = net.redact(str(err))[:120]
+        self.j.save_txn(txn)
         return self._verify_restore(txn)
 
-    def _verify_restore(self, txn: dict) -> Outcome:
-        rid = txn["request_id"]
+    def _history_line(self) -> str:
+        """The history database after a restore, in one line."""
+        try:
+            damage = self._damage(self.ha.core_problems())
+        except (HAError, net.NetError, KeyError, TypeError):
+            return "history database: could not be checked"
+        if damage:
+            return "history database: Home Assistant reports damage; do not delete the backup"
+        rec = self._recording(self.p.history_hours)
+        return ("history database: no damage reported, " + ("recording" if rec else "but nothing recorded yet")
+                if rec is not None else "history database: could not be checked")
+
+    def _verify_restore(self, txn: dict) -> Outcome | None:
+        rid, backup = txn["request_id"], txn.get("backup")
+        if not txn.get("receipt") and self._settled(txn, self.p.restore_seconds) is False:
+            return None                                   # it still copies: look again next poll
         ok, why = self._core_health(txn["from"], txn.get("baseline_unhealthy") or [])
+        if not txn.get("receipt") and CR.restore_done(self._supervisor_log() or "", str(backup), txn.get("log_before")):
+            txn["receipt"] = "log"
+        proof = txn.get("receipt")
+        history = self._history_line()
+        self.j.audit(rid, "RESTORE_PROOF", receipt=proof or "none", healthy=ok, backup=backup)
+        self._mark(txn, "clear")
         self.j.clear_txn()
+        by_hand = f"restore backup {backup} by hand (Settings > System > Backups); automation is paused"
+        cut = (f"the restore of backup {backup} failed ({txn['call_failed']}); it may be incomplete" if txn.get("call_failed")
+               else f"the restore may have been cut short: there is no proof that backup {backup} was put back completely")
+        state = f"Home Assistant {'runs ' + txn['from'] if ok else 'is not well (' + why + ')'}"
         if txn.get("undo"):
-            facts = {"backup": txn.get("backup"), "reason": txn.get("failure"), "undone": txn["to"]}
+            facts = {"backup": backup, "reason": txn.get("failure"), "undone": txn["to"], "receipt": proof}
+            if not proof:
+                return Outcome(rid, FAILED_MANUAL, [f"undo: {cut}", state, history, by_hand], facts)
             if ok:
                 return Outcome(rid, ROLLED_BACK, [f"undo approved ({txn.get('failure')}): Home Assistant was "
                                                   f"restored from backup {txn.get('backup')} and runs {txn['from']} "
-                                                  f"again", f"{txn['to']} is on your hold list"], facts)
-            return Outcome(rid, FAILED_MANUAL, [f"undo: the restore did not bring back {txn['from']} ({why})",
-                                                f"restore backup {txn.get('backup')} by hand (Settings > System > "
-                                                "Backups); automation is paused"], facts)
-        facts = {"backup": txn.get("backup"), "failure": txn.get("failure"), "quarantined": txn["to"]}
+                                                  f"again", f"{txn['to']} is on your hold list", history], facts)
+            return Outcome(rid, FAILED_MANUAL, [f"undo: the restore did not bring back {txn['from']} ({why})", by_hand],
+                           facts)
+        facts = {"backup": backup, "failure": txn.get("failure"), "quarantined": txn["to"], "receipt": proof}
+        if not proof:
+            return Outcome(rid, FAILED_MANUAL, [cut, state, history, by_hand], facts)
         if ok:
-            return Outcome(rid, ROLLED_BACK, [f"Core update to {txn['to']} failed ({txn.get('failure')}); Home "
-                                              f"Assistant was restored from backup {txn.get('backup')} and runs "
-                                              f"{txn['from']} again", f"{txn['to']} will not be offered again"], facts)
-        return Outcome(rid, FAILED_MANUAL, [f"Core update failed ({txn.get('failure')}) and the automatic restore "
-                                            f"did not bring back {txn['from']} ({why})",
-                                            f"restore backup {txn.get('backup')} by hand (Settings > System > "
-                                            "Backups); automation is paused"], facts)
+            return Outcome(rid, ROLLED_BACK, [("you chose Restore" if txn.get("chosen") else
+                                               f"Core update to {txn['to']} failed ({txn.get('failure')})")
+                                              + f"; Home Assistant was restored from backup {backup} and runs "
+                                              f"{txn['from']} again", history, f"{txn['to']} will not be offered again"], facts)
+        return Outcome(rid, FAILED_MANUAL, [f"Core update failed ({txn.get('failure')}) and the restore "
+                                            f"did not bring back {txn['from']} ({why})", by_hand], facts)
 
     # -- OS (0.8.3) -------------------------------------------------------------------------------
     def _os_read(self) -> tuple[str | None, OsState]:

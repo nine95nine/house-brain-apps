@@ -12,7 +12,8 @@ Owner-approved App updates and maintenance jobs for the House Brain Home Assista
   update routes open for exactly one App at a time.
 - Core/OS updates (0.6.0, owner decision 2026-10-06): a review on the tracking issue when Core or the OS has
   an update, then an iPhone approval; only after Approve: full backup -> update (Core and OS separately, never
-  automatically) -> health check -> automatic restore of Home Assistant from that backup if Core fails. The OS
+  automatically) -> health check -> if Core fails: the old version keeps running when it is back and well (the owner
+  chooses Keep or Restore, 0.9.77), otherwise automatic restore of Home Assistant from that backup. The OS
   falls back to its previous version by itself (A/B) if it cannot boot.
 - One-tap local App source install (0.7.4, owner decision 2026-10-10): `STAGE_LOCAL_APP_SOURCE` verifies a pinned
   carrier from `main` (commit + SHA-256), runs its own `check`, asks once, then stages it, refreshes the store

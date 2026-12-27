@@ -172,6 +172,16 @@ class Updater:
             return None
         return self.offers_at, frozenset(r["item"] for r in self.queue.values() if isinstance(r, dict) and r.get("item"))
 
+    def blocked(self, item: str) -> str | None:
+        """0.9.77: why this exact item (``app:<slug>@<version>``) can not install by itself, or None."""
+        slug, _, version = item.partition(":")[2].rpartition("@")
+        mem = self._mem()
+        if mem["declined"].get(f"{slug}@{version}"):
+            return "DECLINED"
+        if mem["quarantine"].get(slug) == version:
+            return "BLOCKED_HERE"
+        return "ON_HOLD" if self.held(slug, version) else None
+
     def held(self, slug: str, version: str | None) -> str | None:
         return self.holds.why_held("app", version, slug) if self.holds is not None else None
 

@@ -123,6 +123,18 @@ class EntityUpdater:
         mem.setdefault("successes", 0)
         return mem
 
+    def blocked(self, item: str) -> str | None:
+        """0.9.77: why this exact item (``entity:<entity_id>@<version>``) can not install by itself, or None."""
+        key = item.partition(":")[2]
+        entity_id, _, version = key.rpartition("@")
+        mem = self._mem()
+        if mem["declined"].get(key):
+            return "DECLINED"
+        if mem["quarantine"].get(entity_id) == version:
+            return "BLOCKED_HERE"
+        held = self.p.hold | (self.holds.entity_ids() if self.holds is not None else frozenset())
+        return "ON_HOLD" if entity_id in held else None
+
     def _save(self, mem: dict) -> None:
         self.j.save_doc(DOC, mem)
 

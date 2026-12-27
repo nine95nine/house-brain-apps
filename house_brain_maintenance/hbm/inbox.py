@@ -35,7 +35,7 @@ import time
 
 RE_REQUEST = re.compile(r"(?m)^Request: ([A-Za-z0-9][A-Za-z0-9._:@/-]{0,119})\s*$")   # fix ids: fix-app:<slug>
 RESUMABLE = frozenset({"UPDATE", "SYSTEM", "OSBOOT", "OSBACK", "PIFW", "FIX", "AFTER", "MIGRATE", "MIGRATE_REMOVE",
-                       "KEYS", "SCOUTMOVE",
+                       "KEYS", "SCOUTMOVE", "COREBACK",             # 0.9.77: keep or restore Home Assistant
                        "JOB"})   # 0.9.35: a chat-filed request whose phone ask was missed (owner 2026-10-26)
 LOG_MAX = 50                    # 0.9.35: page decisions not yet reported on the tracking issue
 DECISION_TTL = 24 * 3600.0

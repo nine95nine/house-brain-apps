@@ -82,6 +82,7 @@ class Batch:
         self.clock, self.localtime, self.mktime, self.ask = clock, localtime, mktime, ask
         self.ha = None                  # set by the Service (for the phone ask)
         self.messenger = None           # set by the Service: Watcher._say-like callable (title, happened, done)
+        self.blocked = None             # 0.9.77: set by the Service: (engine, item) -> why it can not install, or None
         self.offers = None              # 0.9.68: set by the Service: () -> {engine: (read_at, set of items) or None}
 
     def _load(self) -> dict:
@@ -95,6 +96,8 @@ class Batch:
         """Put a tier B update into the open batch (idempotent). Returns the batch doc."""
         doc = self._load()
         now = self.clock()
+        if (doc["done"].get(item) or {}).get("retry") and item not in doc["items"]:
+            del doc["done"][item]                                # 0.9.77: clearly refused, nothing changed: it may rejoin
         if not RE_ITEM.fullmatch(item or "") or item in doc["skipped"] or item in doc["done"]:
             return doc
         if (doc["install_at"] and doc["install_at"] + WINDOW_HOURS * 3600 <= now
@@ -123,11 +126,12 @@ class Batch:
         doc["skipped"][item] = self.clock()
         self._save(doc)
 
-    def finished(self, item: str, outcome: str) -> None:
+    def finished(self, item: str, outcome: str, retry: bool = False) -> None:
         doc = self._load()
         row = doc["items"].pop(item, None) or {}
         doc["done"][item] = {**{k: row[k] for k in ("name", "from", "to", "engine") if k in row},   # 0.9.68: kept for
-                             "outcome": str(outcome)[:20], "at": self.clock()}               # the window result
+                             "outcome": str(outcome)[:20], "at": self.clock(),               # the window result
+                             **({"retry": True} if retry else {})}
         doc["done"] = dict(list(doc["done"].items())[-40:])
         self._save(doc)
 
@@ -156,14 +160,26 @@ class Batch:
             return {}
         return snaps if isinstance(snaps, dict) else {}
 
+    def _blocked(self, engine: str, item: str) -> str | None:
+        try:
+            return self.blocked(engine, item) if callable(self.blocked) else None
+        except Exception:  # noqa: BLE001 - not known: the row stays; the engine still refuses it at the install
+            return None
+
     def reconcile(self, doc: dict | None = None) -> int:
         """0.9.68: drop rows that are no longer offered or were replaced, judged only by an engine read that is complete
-        and newer than the row. Returns how many rows left the list (saved)."""
+        and newer than the row. 0.9.77: a version this App will not install (failed here before, declined, on hold)
+        leaves at once. Returns how many rows left the list (saved)."""
         doc = self._load() if doc is None else doc
         snaps = self._snapshots()
         now = self.clock()
         n = 0
         for item, row in list(doc["items"].items()):
+            why = self._blocked(str(row.get("engine") or ""), item)
+            if why:
+                self._settle(doc, item, why, now)
+                n += 1
+                continue
             snap = snaps.get(row.get("engine"))
             if not (isinstance(snap, tuple) and len(snap) == 2 and isinstance(snap[1], (set, frozenset))):
                 continue
@@ -308,9 +324,13 @@ class Batch:
     def _result_text(self, rows: list[dict], start: float) -> str:
         from . import VERSION
         plain = {"DONE": "installed and checked healthy", "RESTORED": "installed, broke something, put back from the backup",
-                 "FAILED": "tried, did not install (nothing changed)", "FAILED_MANUAL": "tried, needs a look",
+                 "FAILED": "tried, did not install", "FAILED_MANUAL": "tried, needs a look",
                  "HELD_BY_CARD": "kept back by its evidence card", "NOT_REACHED": "not reached in the window",
-                 "SUPERSEDED": "replaced by a newer version", "NO_LONGER_OFFERED": "already installed or withdrawn"}
+                 "SUPERSEDED": "replaced by a newer version", "NO_LONGER_OFFERED": "already installed or withdrawn",
+                 "ROLLED_BACK": "tried, failed, put back from the backup",
+                 "REFUSED": "refused by the Supervisor (nothing changed)", "REJECTED": "declined by you",
+                 "BLOCKED_HERE": "failed here before, not tried again", "DECLINED": "declined by you",
+                 "ON_HOLD": "on hold"}
         lines = ["### House Brain Maintenance: weekly batch result", "",
                  f"What happened to each update on the list in the window of **{when(start, self.localtime)}** "
                  f"({SL.zone_text(start)}):", "",
@@ -329,8 +349,8 @@ class Batch:
                  f"These tier B updates install by themselves on **{when(doc['install_at'], self.localtime)}** unless "
                  "the owner taps Hold (one week) or decides each one on the Maintenance page. Each is checked again right "
                  "before it installs; a red evidence card waits.", "", *self._lines(doc), "",
-                 *([f"- **Left the list this week:** {left} (already installed, replaced by a newer version or "
-                    "withdrawn)"] if (left := sum(1 for d in doc["settled"].values()
+                 *([f"- **Left the list this week:** {left} (already installed, replaced by a newer version, "
+                    "withdrawn, declined, on hold or blocked after a failure)"] if (left := sum(1 for d in doc["settled"].values()
                                                  if float(d.get("at") or 0) >= doc["install_at"] - 7 * 86400)) else []),
                  f"- **App:** `{VERSION}`",
                  f"- **Time zone of these times:** {SL.zone_text(doc['install_at'])}", "",   # 0.9.61 (deep-dive R1 A13)

@@ -26,6 +26,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
+from . import appmemory as AM
 from . import backupcheck as B, housekeeping as K, pihealth as P, approval, issues as I, net, drivesettings as DS
 from . import digest as DG
 from . import autofix as AF
@@ -662,6 +663,7 @@ class Watcher:
         self._maybe_details_post(now)                          # 0.9.21: new or changed problem details on #454
         self._maybe_backup_report(now)
         self._maybe_health_score(now)
+        self._maybe_app_memory_post(now)                       # 0.9.77: yesterday's per-App memory table
         self._maybe_housekeeping_report(now)
         self._messages_tick()                                  # 0.9.18
         open_count = sum(1 for r in self._state()["open"].values() if r.get("alerted"))
@@ -1157,6 +1159,7 @@ class Watcher:
             doc["stats_at"] = now
             doc["outliers"] = [f.key for f in P.outlier_findings(doc, stats, getattr(self, "app_names", {}))]
             doc["outlier_rows"] = {s: v for s, v in stats.items()}
+            self._note_app_memory(stats, now)
         for key in doc.get("outliers") or []:            # between stats reads the last result stands
             slug = key.split(":", 2)[2]
             s = (doc.get("outlier_rows") or {}).get(slug) or {}
@@ -1170,6 +1173,29 @@ class Watcher:
         self.pi_now = {"throttled": throttled, "temp": temp, "rate": P.write_rate_gb_per_day(doc)}
         self.j.save_doc(P.DOC, doc)
         return out
+
+    def _note_app_memory(self, stats: dict, now: float) -> None:
+        """0.9.77: keep the readings just taken (9 days, MiB and percent). Never stops or changes the outlier check."""
+        try:
+            doc = AM.load(self.j.load_doc(AM.DOC, {}))
+            if AM.note(doc, stats, getattr(self, "app_names", {}), now):
+                self.j.save_doc(AM.DOC, doc)
+        except Exception as err:  # noqa: BLE001 - a record only
+            self.j.audit("health", "APP_MEMORY_FAILED", error=type(err).__name__)
+
+    def _maybe_app_memory_post(self, now: float) -> None:
+        """0.9.77: one small table for each finished UTC day on the tracking issue; no phone message."""
+        if not self.p.pi_health:
+            return
+        doc = AM.load(self.j.load_doc(AM.DOC, {}))
+        day = AM.due_day(doc, now)
+        if day is None:
+            return
+        from . import VERSION
+        doc["posted"] = day                              # first: a crash never posts a day twice; the outbox resends
+        self.j.save_doc(AM.DOC, doc)
+        self.j.audit("health", "APP_MEMORY_POST", day=day)
+        self._post(I.scrub(AM.table_text(doc, day, VERSION), 60000))
 
     def _hk_findings(self, now: float) -> list[I.Finding]:
         """0.8.7: automations and traces hourly, dead references daily, database size 6-hourly, log trend each check.

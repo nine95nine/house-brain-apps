@@ -187,7 +187,11 @@ def render_waiting(items: list[dict], queued: dict | None, nonce: str, action: s
 STAGE_LABEL = {"UPDATE": "Update", "SYSTEM": "Home Assistant update", "OSBOOT": "OS restart", "OSBACK": "OS rollback",
                "PIFW": "Pi firmware", "FIX": "Fix", "AFTER": "After an update", "MIGRATE": "Deployer",
                "KEYS": "Broker keys", "JOB": "Request", "STAGE": "App install", "SCOUTMOVE": "Scout to the store",
-               "UNRETIRE": "Retired device"}
+               "UNRETIRE": "Retired device", "COREBACK": "Home Assistant: keep or restore"}
+# 0.9.77: stages whose two answers are not "install" and "never again": (approve, decline) button, then what each does
+CHOICE_WORDS = {"COREBACK": (("Restore", "Keep running"),
+                             ("The restore starts within seconds. Home Assistant is off until it ends. Do not unplug the Pi.",
+                              "Home Assistant keeps running. Nothing is restored."))}
 
 
 def render_inbox(items: list[dict], nonce: str, action: str) -> str:
@@ -215,22 +219,25 @@ def render_inbox(items: list[dict], nonce: str, action: str) -> str:
             out.append('<p class="m">This one-time request cannot be resumed here; ask the AI to file it again.</p>'
                        "</div>")
             continue
+        yes, no = CHOICE_WORDS.get(i.get("stage"), (("Approve", "Decline"),))[0]
         out.append(f'<form method="post" action="{e(action)}"><input type="hidden" name="nonce" value="{e(nonce)}">'
                    f'<input type="hidden" name="key" value="{e(i["key"])}">'
-                   '<button class="a" name="choice" value="approve">Approve…</button>'
-                   '<button class="r" name="choice" value="reject">Decline…</button></form></div>')
+                   f'<button class="a" name="choice" value="approve">{yes}…</button>'
+                   f'<button class="r" name="choice" value="reject">{no}…</button></form></div>')
     return "".join(out)
 
 
 def render_confirm(item: dict, choice: str, code: str, action: str) -> str:
     e = html.escape
-    verb = "Approve" if choice == "approve" else "Decline"
+    (yes, no), (starts, stays) = CHOICE_WORDS.get(item.get("stage"), (
+        ("Approve", "Decline"), ("It starts within seconds with its usual safety steps.",
+                                 "This version is not offered again.")))
+    verb = yes if choice == "approve" else no
     warn = ""
     if choice == "approve" and item.get("ai_verdict") in ("HOLD", "DECLINE"):
         warn = f'<p style="color:#ff8a80"><b>The AI recommends {e(item["ai_verdict"].lower())}:</b> {e(item.get("ai", ""))}</p>'
     body = (f"<h1>{verb}?</h1><p><b>{e(item.get('title', ''))}</b></p><pre>{e(item.get('detail', ''))}</pre>{warn}"
-            + ('<p class="m">It starts within seconds with its usual safety steps.</p>' if choice == "approve" else
-               '<p class="m">This version is not offered again.</p>')
+            + f'<p class="m">{starts if choice == "approve" else stays}</p>'
             + f'<form method="post" action="{e(action)}"><input type="hidden" name="code" value="{e(code)}">'
             + f'<button class="{"a" if choice == "approve" else "r"}" name="go" value="1">Yes, {verb.lower()}</button>'
             + "</form><p class=\"m\">Changed your mind? Just go back; nothing happens.</p>")
@@ -638,10 +645,11 @@ def make_handler(board: ApprovalBoard, allowed_peer: str, recovery=None, connect
                 return self._send(status, render(pending, last, self._action(), inbox_notes.get(status, ""),
                                                  extra=self._extra()))
             if route == "/inbox/decide":
-                status, _, chosen = inbox.decide((form.get("code") or [""])[0], user)
+                status, key, chosen = inbox.decide((form.get("code") or [""])[0], user)
                 pending, last = board.snapshot()
-                note = ({"approve": "Approved: it starts within seconds.",
-                         "reject": "Declined: it is not offered again."}.get(chosen, "") if status == 200
+                words = CHOICE_WORDS.get(str(key).split(":", 1)[0], (
+                    (), ("Approved: it starts within seconds.", "Declined: it is not offered again.")))[1]
+                note = (dict(zip(("approve", "reject"), words)).get(chosen, "") if status == 200
                         else inbox_notes.get(status, ""))
                 return self._send(status, render(pending, last, self._action(), note, extra=self._extra()))
             if route == "/messages/handled":           # 0.9.18: marks the message only, never switches anything

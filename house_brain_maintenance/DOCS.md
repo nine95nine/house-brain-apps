@@ -46,9 +46,11 @@ reads whether Core or the OS has an update. It never installs one by itself, als
 3. **Full backup.** After Approve it makes a full backup (`hbm-pre-core-<version>` or `hbm-pre-os-<version>`)
    and checks it exists. If there is not enough free disk, or the backup fails, it stops: nothing is updated.
 4. **Core:** it updates Core to exactly the approved version and checks that Core answers, reports that
-   version, runs normally (not safe mode) and that Home Assistant did not become unhealthy. If that fails, it
-   **restores Home Assistant only** from that backup by itself (not your Apps or folders), checks the old
-   version is back and reports ROLLED_BACK. If even the restore fails, it pauses all work and tells you.
+   version, runs normally (not safe mode) and that Home Assistant did not become unhealthy. If that fails and
+   the old version is running and well again, it stays on and you choose Keep or Restore (from 0.9.77, below). If
+   the old version is not well, it **restores Home Assistant only** from that backup by itself (not your Apps or
+   folders), checks the old version is back and reports ROLLED_BACK. If the restore fails or cannot be proven
+   finished, it pauses all work and tells you.
 5. **OS (changed in 0.8.3).** Since Supervisor 2026.07 an OS update is *installed* into the Pi's spare slot
    without a restart; the old OS keeps running until the next restart. So:
    - It installs exactly the approved version. Nothing restarts yet.
@@ -354,7 +356,8 @@ once I click them on my pop-up ... with the solution that the AI took, or with t
 - Uninstall, stop or rebuild Apps, change other Apps' settings (except one Broker key option of the Observer,
   Inspector, AI Access and Scout during an automatic key change, from 0.8.0), make
   full backups except right before a Core/OS update you approved, or restore anything but the one App
-  it just updated or, after a failed Core update, Home Assistant only from the backup it just made.
+  it just updated or, after a failed Core update, Home Assistant only from the backup it just made (by itself
+  only when the old version is not well; otherwise only when you choose Restore).
   The only stops are the store switch-overs you approve, each once (the Deployer from 0.6.6, the Engineering
   Observer from 0.9.8, the Engineering Inspector from 0.9.9): the local App is stopped (the Observer and Deployer
   are also set to manual start; the Inspector is manual-only already), never uninstalled by the Observer or
@@ -772,6 +775,33 @@ has not answered for 6 hours while problems waited.
   30 minutes, and the fix is offered again if the problem is still there.
 - **When the AI reviewer is silent for days**, each morning summary says so ("AI reviewer silent for 3 days …"); with
   nothing else to report the line goes to the tracking issue only, not to your phone. Nothing installs by itself.
+
+## When a Home Assistant update fails — from 0.9.77
+
+On 2026-12-21 an approved Core update failed, the Supervisor put the old version back, and this App then restored a
+backup over a Home Assistant that was running. A power cycle cut that restore and it was still reported as done.
+
+- **It waits first.** After a failed or lost update call it waits until the Supervisor answers and no Home Assistant job
+  runs. After an hour you get one "still busy" message; it keeps watching and changes nothing.
+- **The update did not happen.** The Supervisor said no, Home Assistant answered the whole time, and neither the
+  Supervisor's notices nor its log show a start or a roll-back: nothing is restored and that version is not blocked. It
+  is tried again at most three times in all, a day apart; after that only **Approve** on the Maintenance page starts it.
+- **The old version is back and well.** The same integrations as before, history recording if it was, no new database
+  damage, not in safe or recovery mode: Home Assistant **keeps running** and the page asks **Keep running** or
+  **Restore**. No answer keeps it running; the question ends after a week, or when another version runs. The failed
+  version stays blocked. An integration that still tries to connect, or waits for a sign-in, is named in the question
+  and is never a reason to switch the house off.
+- **The old version is not well, or does not answer:** Home Assistant is restored from the backup by itself, as before.
+- **Before any restore** one urgent phone message says not to unplug the Pi. The tracking issue gets the same text with
+  a machine line (`house_brain_core_restore.v1`, with an end time) that a power-plug watchdog can read while Home
+  Assistant is down. If Home Assistant is already down the phone message cannot go out; the post still does.
+- **"Restored" needs a receipt:** the restore call's own OK, or the Supervisor's log line that this very restore is
+  done. Without one you read "the restore may have been cut short", the backup's name and what the history database
+  reports, and all work pauses. A restore is never run again by itself.
+- **Undo** of a Core update uses the same warning, wait and receipt.
+- **The weekly list** leaves out versions that failed here, that you declined or that are on hold.
+- **New read-only routes, exactly these two:** `GET /jobs/info` (names of running jobs only) and `GET /supervisor/logs`
+  (searched for the lines above; its text is never posted). No new power to change anything.
 
 ## "No longer reported" is not "fixed"; earlier problems are not blamed on an update — from 0.9.76
 
@@ -1200,6 +1230,11 @@ Read-only checks of the Raspberry Pi itself, in the morning summary like every o
   shows "not checked"), and how many GB a day are written.
 - **App outliers:** an App at 90 % or more of its memory limit, or 90 % CPU, three reads in a row (at most every
   15 minutes). The fix is yours: restart it, check its log or look for an update.
+- **App memory by day (from 0.9.77):** the same readings are kept for nine days, in MiB and as a percent of each App's
+  own limit. After each UTC day (5 PM in Arizona) one table goes to the tracking issue: average, busy (95 %) and highest
+  MiB per App, plus hour-by-hour averages for `tools/pi_app_memory_baseline.py --app-tables`. No phone message, no
+  extra Supervisor call. Not measured: Home Assistant itself, the Supervisor, this App, the Inventory Scout, and swap.
+  `pi_health: false` switches it off.
 - **Weekly health score:** every Sunday after the morning-summary hour, 100 minus points for what is open
   (critical 15, Pi/backup 8, other warnings 5), with last week's score; on GitHub and one phone line.
 

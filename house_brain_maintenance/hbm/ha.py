@@ -427,6 +427,8 @@ def project_activity(attrs: Any) -> dict:
 
 RE_INSTANCE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 
+CORE_RESTORE_JOBS = frozenset({"backup_manager_partial_restore", "backup_manager_full_restore"})   # 0.9.77
+
 _STATIC_ALLOW: tuple[tuple[str, str], ...] = (
     ("GET", r"/addons/self/info"),
     ("GET", r"/addons"),
@@ -439,6 +441,8 @@ _STATIC_ALLOW: tuple[tuple[str, str], ...] = (
     ("GET", r"/os/info"),                                   # 0.6.0: OS version / update (read-only, projected)
     ("GET", r"/core/api/config"),                           # 0.6.0: Core run state / safe mode (projected)
     ("GET", r"/resolution/info"),
+    ("GET", r"/jobs/info"),                                 # 0.9.77: is a Core update or restore running (projected)
+    ("GET", r"/supervisor/logs"),                           # 0.9.77: the receipt of a finished restore (read-only)
     ("GET", r"/host/info"),
     ("GET", r"/backups"),
     ("GET", r"/core/api/"),
@@ -1987,7 +1991,9 @@ class HomeAssistant:
         self._supervisor("POST", "/os/boards/raspberrypi/firmware/update", timeout=900)
 
     def app_stats(self, slug: str) -> dict:
-        """0.8.6: ``{"memory_percent", "cpu_percent"}`` of one App (floats or None); everything else dropped."""
+        """0.8.6: ``{"memory_percent", "cpu_percent"}`` of one App (floats or None); everything else dropped.
+        0.9.77: plus ``memory_mib`` from the same answer (the Supervisor reports ``memory_usage`` in bytes; it answers 0
+        when Docker had no figure, which is not a reading)."""
         if not isinstance(slug, str) or not RE_SLUG.fullmatch(slug):
             raise ForbiddenCall("app stats slug")
         data = self._supervisor("GET", f"/addons/{slug}/stats", timeout=15)
@@ -1995,7 +2001,10 @@ class HomeAssistant:
 
         def pct(v):
             return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 10000 else None
-        return {"memory_percent": pct(data.get("memory_percent")), "cpu_percent": pct(data.get("cpu_percent"))}
+        used = data.get("memory_usage")
+        used = used if isinstance(used, int) and not isinstance(used, bool) and 0 < used < 1 << 40 else None
+        return {"memory_percent": pct(data.get("memory_percent")), "cpu_percent": pct(data.get("cpu_percent")),
+                "memory_mib": used / (1 << 20) if used is not None else None}
 
     def reboot_host(self) -> None:
         """0.8.3, only inside ``os_activation_target("reboot")``. The connection may drop as the host goes down."""
@@ -2566,6 +2575,31 @@ class HomeAssistant:
         path = "/core/logs/boots/-1" if previous_boot else "/core/logs"
         data = self._call("GET", path, timeout=20, raw=True, query=f"?lines={min(max(lines, 2), 2000)}")
         return bytes(data or b"")[:524288].decode("utf-8", "replace")
+
+    def supervisor_log_tail(self, lines: int = 2000) -> str:
+        """0.9.77: plain-text tail of the Supervisor's own log (kept by the host, so it survives a restart)."""
+        data = self._call("GET", "/supervisor/logs", timeout=20, raw=True, query=f"?lines={min(max(lines, 2), 2000)}")
+        return bytes(data or b"")[-1048576:].decode("utf-8", "replace")
+
+    def core_jobs(self) -> list[str]:
+        """0.9.77: the names of Core and restore jobs the Supervisor is running right now. Its list is in memory only:
+        an empty list means "nothing runs now", never "it succeeded"."""
+        data = self._supervisor("GET", "/jobs/info")
+        jobs = data.get("jobs") if isinstance(data, dict) else None
+        if not isinstance(jobs, list):
+            raise HAError("SUPERVISOR_RESULT", "/jobs/info")
+        out: list[str] = []
+        todo = list(jobs)
+        while todo:
+            row = todo.pop()
+            if not isinstance(row, dict) or row.get("done") is True:
+                continue                                  # a finished parent has no running child
+            name = str(row.get("name") or "")
+            if name.startswith("home_assistant_core_") or name in CORE_RESTORE_JOBS:
+                out.append(name[:60])
+            kids = row.get("child_jobs")
+            todo.extend(kids if isinstance(kids, list) else [])
+        return sorted(out)
 
     @staticmethod
     def _note_id_ok(notification_id: str) -> bool:

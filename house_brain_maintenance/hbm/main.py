@@ -630,7 +630,10 @@ class Service:
             scale = self.health_scale
             self.system = SystemUpdater(self.ha, self.j, settings, SystemPolicy(
                 lead_seconds=3600.0 * scale, reask_hours=float(self.o.update_reask_hours), boot_seconds=900.0 * scale,
-                settle_seconds=60.0 * scale, reboot_seconds=3600.0 * scale, poll=self.poll), self.report_text)
+                settle_seconds=60.0 * scale, reboot_seconds=3600.0 * scale, poll=self.poll,
+                job_seconds=3600.0 * scale, restore_seconds=3 * 3600.0 * scale, check_seconds=30.0 * scale),
+                self.report_text)
+            self.system.messenger = self.messenger      # 0.9.77: "do not unplug the Pi" before a restore
             if self.o.upgrade_checks:                   # 0.8.4: Safer upgrades (read-only, cached)
                 self.system.upgrade_info = UpgradeInfo(self.j)
             if self.o.pi_firmware_updates:              # 0.8.6: Pi firmware, asked like Core/OS, never automatic
@@ -733,6 +736,7 @@ class Service:
                 self.batch.ha = self.ha
                 self.updater.batch = self.entities.batch = self.system.batch = self.batch
                 self.batch.offers = self._batch_offers           # 0.9.68: settled rows leave the batch list
+                self.batch.blocked = self._batch_blocked         # 0.9.77: so do blocked, declined and held ones
             from .drill import Drill                                             # 0.9.58
             from .soak import Soak
             self.soak = Soak(self.j, self.ha, self.report_text)
@@ -1062,7 +1066,7 @@ class Service:
                 return
             if txn.get("kind") == "system":
                 out = self.system.recover(txn)
-                if out is None:                       # OS update: waiting for the host to reboot
+                if out is None:                       # OS: waiting for the reboot; Core: the Supervisor is still busy
                     self.status("SYSTEM_UPDATING", {"version": VERSION, "kind": txn.get("system"),
                                                     "to": txn.get("to"), "request_id": txn.get("request_id")})
                     return
@@ -1079,6 +1083,8 @@ class Service:
         if self.poll_energy_pending():                  # 0.9.24: setup_only off again after a restart mid-delivery
             return
         if self.frozen():
+            return
+        if self.poll_core_choice():                     # 0.9.77: keep or restore after a failed Core update
             return
         if self.poll_firmware_watch():                  # 0.9.36: a watched firmware device reported back
             return
@@ -1245,6 +1251,11 @@ class Service:
             snap = getattr(eng, "offer_snapshot", None)
             out[name] = snap() if callable(snap) else None
         return out
+
+    def _batch_blocked(self, engine: str, item: str) -> str | None:
+        """0.9.77: asked live, so the weekly list never promises a version the engine will skip."""
+        eng = {"app": self.updater, "entity": self.entities, "system": self.system}.get(engine)
+        return eng.blocked(item) if eng is not None else None
 
     def poll_update_queue(self) -> None:
         """0.8.9: post the waiting list when it changed. Never stops the poll (a GitHub fault only waits)."""
@@ -1545,6 +1556,17 @@ class Service:
             self.status("OS_RESTARTING", {"version": VERSION})
         return blocking
 
+    def poll_core_choice(self) -> bool:
+        """0.9.77: the owner's Keep or Restore. True when it reported something or a chosen restore still runs."""
+        self.ensure_engine()
+        if self.system is None:
+            return False
+        out = self.system.core_step()
+        if out is not None:
+            self.finish_system("core", str(out.facts.get("to") or ""), out)
+            return True
+        return (self.j.load_txn() or {}).get("kind") == "system"
+
     def finish_system(self, kind: str, to: str, out) -> None:
         self.finish(out.request_id, SYSTEM_JOBS.get(kind, "UPDATE_SYSTEM"), f"system:{kind}@{to}",
                     self.o.report_issue or None, Result(out.result_outcome, out.reasons, out.facts))
@@ -1786,6 +1808,11 @@ class Service:
                       if self.j.load_txn() else Result(FAILED, [f"preflight: {reason}; nothing asked or changed"]))
             result.facts.update(extra)
             self.finish(rid, job, digest, issue, result)
+            return
+        if out is None and kind == "core":           # 0.9.77: the Supervisor still works on it, the result follows
+            self.finish(rid, job, digest, issue, Result(DONE, [
+                "approved; the Supervisor is still busy with Home Assistant; the result is posted when it ends"],
+                {"kind": "CORE", "to": version, "automatic": False, **extra}))
             return
         if out is None:                              # OS update started: the Pi reboots, the result follows
             self.finish(rid, job, digest, issue, Result(DONE, [
