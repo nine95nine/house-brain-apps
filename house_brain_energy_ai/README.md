@@ -4,7 +4,7 @@ Persistent local energy analytics, learned forecasts and bounded shadow planning
 Runs without a chatbot, LLM API or third-party Python distributions. Native
 controllers retain equipment authority. Startup refuses control modes.
 
-Installed on the household Home Assistant (aarch64) since October 2026 (0.1.13
+Installed on the household Home Assistant (aarch64) since October 2026 (0.1.14
 since 2026-12-27) and running in SHADOW only: advice on its own page and one
 status sensor, no device control. Source tests and synthetic replay do not
 establish household savings, appliance identity or physical acceptance.

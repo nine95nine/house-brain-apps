@@ -57,8 +57,12 @@ def always_on(store, now, base, tariff):
     yearly_rate = sum(_rate(tariff, year_start + h * 3600) for h in range(8760))
     names = list(monthly)
     change = (round(monthly[names[-1]] - monthly[names[-2]], 1) if len(names) >= 2 else None)
+    # 0.1.15: a month comparison hides a change in the middle of a month; compare with the value 7 days earlier.
+    week_ago = (datetime.strptime(max(days), '%Y-%m-%d') - timedelta(days=7)).strftime('%Y-%m-%d')
+    week = round(latest - days[week_ago], 1) if week_ago in days else None
     return {'status': 'ESTIMATED', 'latest_overnight_w': latest, 'monthly_median_w': dict(list(monthly.items())[-13:]),
             'month_over_month_change_w': change,
+            'week_over_week_change_w': week,
             'yearly_cost_dollars_at_latest': round(latest / 1000 * yearly_rate, 2),
             'basis': 'quietest 1-5 am hour of each night, median over nights; includes necessary always-on services; '
                      'base energy rates only',

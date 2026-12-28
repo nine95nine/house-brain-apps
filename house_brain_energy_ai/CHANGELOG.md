@@ -2,6 +2,12 @@
 
 Plain-words notes for each version of this App, newest first. Home Assistant shows them on the Update screen.
 
+## 0.1.15 — 2026-12-27
+
+**What changed:** "Using power right now" can show loads the house already knows about: ones that are measured, and ones that are only an estimate (marked "estimate, not measured"). Three totals follow the list: measured, estimates, Sense's guesses. Sense's device names now carry the house's own reviewed verdict (confirmed, not proven, or "this name is wrong"). The screen says when the pool panel is not answering instead of showing nothing, says "car charging" when the car charges, and no longer repeats a fridge warning for ever. Once a day it keeps how much of the house was explained. "vs last month" became "vs 7 days ago", and Sense's own "Always On" is shown beside the house's quiet level with a sentence on why they differ.
+**Why it helps:** Less power sits under "Not explained", and you can see at a glance what is a reading and what is a guess. A change in the middle of a month is no longer hidden.
+**Anything to watch:** Right after this update nothing new appears in the list yet: the extra lines need one settings delivery through the Maintenance App, which you approve separately. Do the update first, then the delivery. To go back to 0.1.14 after that delivery, the old settings must be delivered first, then the App. An estimate does not notice a device that is off; if estimates are more than what is left of the house reading they are shown but not counted. The battery backup line moves in steps of about 3 W. Yesterday's share appears the day after the update. Advice only, no control of any device.
+
 ## 0.1.14 — 2026-12-27
 
 **What changed:** Solar no longer counts as "missing" after dark for no reason. The App used to note the time and then ask Home Assistant for the readings; a reading that arrived in that short moment looked as if it came from the future and was thrown away for one minute. The App now notes the time when the answer arrives. Dark panels at 0 W also stay "idle" when the house meter itself skips a few minutes. When a short fault does happen, the status line names the house totals first with how old each reading was, and counts the Sense devices instead of listing them, so the important part is no longer cut off.

@@ -87,6 +87,7 @@ class Runtime:
         self.reviewed={}
         self.status={"state":"STARTING","physical_actions":False}
         self.power_steps=power_now.Steps()
+        self.power_days=power_now.Days(self.store)
         self.paused=self.store.get("paused",False)
         self.held=False
         self.good_cycles=0
@@ -215,9 +216,16 @@ class Runtime:
         # 0.1.12: the live screen. A fault in it must never stop the cycle it only describes.
         try:
             changes=self.power_steps.observe(states,values,now)
-            screen=power_now.view(states,values,self.tariff,now,self.insights.get("always_on"))
+            screen=power_now.view(states,values,self.tariff,now,self.insights.get("always_on"),
+                known=self.adapters.get("known_loads"),register=self.identity_register,
+                charging=(self.adapters.get("ev") or {}).get("charging"))
             diagnostics["power_now"]={**screen,"changes":changes,
                                       "started_with_w":power_now.started_with(screen["on_without_watts"],changes)}
+            try:
+                # 0.1.15: the daily record is a by-product; its fault must not blank the live screen.
+                diagnostics["power_now"]["yesterday"]=self.power_days.observe(screen,now)
+            except (ValueError,KeyError,TypeError,AttributeError):
+                diagnostics["power_now"]["yesterday"]=None
         except (ValueError,KeyError,TypeError,AttributeError):
             diagnostics["power_now"]={"status":"SCREEN_FAULT","physical_actions":False}
         if now-self.last_review>=3600:

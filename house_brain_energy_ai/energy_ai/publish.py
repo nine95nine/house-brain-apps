@@ -130,6 +130,14 @@ def _advice(i, diag):
     return '; '.join(parts)
 
 
+def _explained(day):
+    """0.1.15: yesterday's share of the house that was explained; percentages only, no device names."""
+    if not isinstance(day, dict):
+        return ''
+    return (f"; {day['day']}: {day['measured_percent']}% measured, {day['estimated_percent']}% estimated, "
+            f"{day['sense_guess_percent']}% Sense's guess, {day['unexplained_percent']}% not explained")
+
+
 def lines(status):
     """Attribute name -> short value; mirrors the page's 'In plain words' section."""
     diag = status.get('diagnostics') or {}
@@ -155,8 +163,9 @@ def lines(status):
         'data_status': _data_health(status),   # not 'data_health': the read policy drops attribute names with a restricted word
         'plan': _plan(status),
         'always_on': (f"{_num(a.get('latest_overnight_w'))} W, about {money(a.get('yearly_cost_dollars_at_latest'))}/yr"
-                      + (f" ({'+' if a['month_over_month_change_w'] >= 0 else ''}{_num(a['month_over_month_change_w'])} W vs last month)"
-                         if isinstance(a.get('month_over_month_change_w'), (int, float)) else '')
+                      + (f" ({'+' if a['week_over_week_change_w'] >= 0 else ''}{_num(a['week_over_week_change_w'])} W vs 7 days ago)"
+                         if isinstance(a.get('week_over_week_change_w'), (int, float)) else '')
+                      + _explained((diag.get('power_now') or {}).get('yesterday'))
                       if a.get('status') == 'ESTIMATED' else 'waiting for overnight data'),
         'this_month': (f"about {money(p.get('projected_dollars'))} base charges (range "
                        f"{money((p.get('band_dollars') or {}).get('low'))}-{money((p.get('band_dollars') or {}).get('high'))}); "

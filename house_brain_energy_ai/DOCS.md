@@ -1,7 +1,7 @@
 # Setup and recovery
 
-Installed and running in SHADOW on the household Home Assistant (0.1.13 since
-2026-12-27; this source is 0.1.14, published and installed only on the owner's
+Installed and running in SHADOW on the household Home Assistant (0.1.14 since
+2026-12-27; this source is 0.1.15, published and installed only on the owner's
 yes). Source publication, app installation, restart and control commissioning
 are separate gates. Boot is manual; only SHADOW and BUILD/REPLAY are supported.
 
@@ -121,6 +121,20 @@ owners, not a recommendation. An optional private weather_reference adapter name
 outdoor-temperature entity. Hourly temperatures are kept with the other rollups, a temperature-aware
 daily load estimate is fitted on older days and scored on later ones, and monthly cooling degree-hours
 are shown. The forecast in use and its promotion rules are unchanged.
+
+0.1.15 (Master Backlog MB-HOME-14): the live section takes an optional private `known_loads` adapter, at most 16
+rows of `label`, `entity`, `kind`, `evidence_ref` and optionally `full_scale_w`, `max_age_s`, `note`. Kinds:
+`MEASURED_WATTS` (a W or kW reading), `MEASURED_PERCENT` (a percent of `full_scale_w`, shown as coarse) and
+`ESTIMATE_WATTS` (a label or sum figure; no freshness rule, counted last and dropped when it is more than what is
+left of the house reading). A measured reading older than `max_age_s` (default 900) is named under "Not
+reporting", never shown as zero. The setting is refused whole on any doubt (with the existing adapter refusal codes) and is optional: without it the App
+runs as before. Version 0.1.14 and older refuse a settings bundle that carries it, so install 0.1.15 before the
+delivery, and deliver the earlier bundle before going back. Also new: pool switches that read unavailable are
+named as "not answering"; the private EV adapter's `charging` entity adds "Car charging" to the on/off list; a
+Sense name carries the reviewed register's ruling for the same row label (a label used twice is "not
+reviewed"); one record a day of the explained share is kept under the store key `power_now_days` (written at
+most hourly, never deleted) and yesterday's shares join the status sensor's `always_on` line; that line compares
+with the value 7 days earlier instead of last month.
 
 0.1.14 (Master Backlog MB-FABRIC-216): readings are judged at the time Home Assistant's answer arrived, not
 the time just before the request, so a reading written in between is no longer refused as "future". Solar at

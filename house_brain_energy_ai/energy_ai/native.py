@@ -17,7 +17,7 @@ BILLING_FIELDS = frozenset({'status', 'on_peak', 'off_peak', 'price', 'tou', 'ho
 
 def validate_adapters(config):
     base = {'schema_version', 'billing', 'telemetry', 'surfaces', 'questions'}
-    optional = {'solar_reference', 'rate_plan_alternatives', 'weather_reference', 'ev'}
+    optional = {'solar_reference', 'rate_plan_alternatives', 'weather_reference', 'ev', 'known_loads'}
     if not isinstance(config, dict) or not base <= set(config) <= base | optional:
         raise ValueError('ADAPTER_FIELDS')
     if type(config['schema_version']) is not int or config['schema_version'] != 1:
@@ -53,6 +53,10 @@ def validate_adapters(config):
                 raise ValueError('ADAPTER_ROW')
             if any(not isinstance(v,str) or not 1<=len(v)<=512 for v in row.values()):
                 raise ValueError('ADAPTER_TEXT')
+    if 'known_loads' in config:
+        # 0.1.15: loads the household already measures or has an estimate for; labels and entities stay private.
+        from .power_now import validate_known_loads
+        validate_known_loads(config['known_loads'])
     if 'ev' in config:
         # 0.1.8: the EV tab's read-only bindings (charge level, plug state, optional wall-energy counter).
         # 0.1.9: optional own charging signal; a wall meter only with its evidence; never the battery-side counter.
