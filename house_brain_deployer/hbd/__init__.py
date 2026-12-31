@@ -1,4 +1,4 @@
 """House Brain Deployer: pull-based, owner-approved Home Assistant package deployment."""
 
-VERSION = "0.3.77"
+VERSION = "0.3.78"
 SCHEMA = "house_brain_deploy_request.v1"
