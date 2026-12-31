@@ -24,11 +24,11 @@
     },
     "house_brain_deployer": {
       "files": 86,
-      "review_record": "docs/validation/DEPLOYER_0_3_77_DESIGN_REVIEW_2026-12-27.md",
-      "review_record_blob": "ada731082ca7044243d3daf96c192e748a71298e",
-      "source_commit": "afe3ded389c4fdabf4ffd283f9d691c07c3e495b",
-      "source_manifest_sha256": "ec0ea98d9e3328ae4c3951703251a89e87d4f5573c857a7a7042bfc65c7e4d2d",
-      "version": "0.3.77"
+      "review_record": "docs/validation/DEPLOYER_0_3_78_CORE_2026_12_4_DESIGN_REVIEW_2026-12-30.md",
+      "review_record_blob": "de19a412f38b048fc1adb9aa0033859f9b5b30cc",
+      "source_commit": "c01d6687126f6cc36042d60f36f86b46f671873c",
+      "source_manifest_sha256": "ce4464d75ceb8c9a27446b9433783a397ccef7c9663ced27b28d668026e402d0",
+      "version": "0.3.78"
     },
     "house_brain_energy_ai": {
       "files": 44,
@@ -118,9 +118,9 @@
     }
   },
   "released_apps": [
-    "house_brain_engineering_inspector"
+    "house_brain_deployer"
   ],
   "schema_version": "house_brain_apps_store_manifest.v1",
-  "source_commit": "e0c18d9799ecebbb60526fc35984bdc851e638d3",
+  "source_commit": "c01d6687126f6cc36042d60f36f86b46f671873c",
   "source_repository": "private engineering repository"
 }
