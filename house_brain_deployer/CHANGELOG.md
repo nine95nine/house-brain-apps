@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.3.78 — 2026-12-30: dashboard updates work again on Home Assistant 2026.12.4
+
+**What changed.** Before it changes a dashboard, the Deployer checks that your Home Assistant version is one it has
+been checked against. Home Assistant updated on December 30 from 2026.12.2 to 2026.12.4 (2026.12.3 failed here on
+December 21 and was skipped). 2026.12.4 wasn't on the list, so every dashboard change stopped safely without doing
+anything. This update adds 2026.12.4. It was compared line by line with 2026.12.2: the parts the Deployer uses to read
+and save dashboards are exactly the same.
+
+**Why it helps you.** Once this Deployer update is installed, dashboard updates (like the Home Center changes) work
+again on the Home Assistant version you run now.
+
+**Anything to watch.**
+- Nothing changes until you send a dashboard update and tap Approve on your phone, the same as before.
+- It works on 2026.12.4 and on every version already on the list. Any other version is still refused before anything
+  is written, and a later version needs its own check. A dashboard update that was refused before this update needs a
+  new request.
+- No restart of Home Assistant and no new settings.
+
+<details><summary>Technical details</summary>
+
+Not merged, published, installed or live qualified merely because this changelog is present. Design review (R3):
+`docs/validation/DEPLOYER_0_3_78_CORE_2026_12_4_DESIGN_REVIEW_2026-12-30.md`. Part of the owner's approved Home Assistant
+update work of 2026-12-30 (MB-HOME-29, MB-HOME-34).
+- `hbd/dashboard_d5_runner.QUALIFIED_CORE_VERSIONS` gains `2026.12.4` (now nine tags); the exact set is pinned by
+  `tests/test_hbd_dashboard_d5_mimic.py`, which refuses 2026.12.5, 2027.1.0 and the near-miss strings
+  `"2026.12.4 "`, `"2026.12.4.0"` and `"2026.12.40"`, keeping the earlier 2026.12.3 near-miss strings.
+- Evidence (blobless fetch of `home-assistant/core` tags, read twice: `tools/core_d5_fence.py qualify` and by hand):
+  2026.12.4 (`cd52891c`) keeps `lovelace/dashboard.py`, `const.py`, `websocket.py` and `helpers/collection.py`
+  byte-identical to 2026.12.2 (`9bb855bb`); the whole `components/lovelace` tree is unchanged; the only
+  `components/hassio` change is `update.py` (+5 lines, the Supervisor update entity after a failed update), and
+  `hassio/services.py` (the `backup_partial` service the Deployer calls) is unchanged. Matrix record:
+  `docs/validation/DASHBOARD_D5_CORE_VERSION_QUALIFICATION_MATRIX_2026-11-13.md` (2026-12-30 addition).
+- The custody list keeps only published releases (adds 0.3.76 and 0.3.77, both published to the store).
+- No other source change: no new outcome, ledger field, history file or option (rollback-safe to 0.3.77).
+
+</details>
+
 ## 0.3.77 — 2026-12-27: tells the truth after a power cut, and can tidy up old backups
 
 **What changed.** A power cut can take the Deployer's newest notes. It then looks for its own results on GitHub, and
