@@ -59,7 +59,7 @@ SENDER_SCHEMA: Final = "house_brain_engineering_inspector.entity_sender.v1"
 # 0.2.3 (live 2026-10-06): Cloudflare's edge answered 403 (error 1010) to Python's default "Python-urllib"
 # user agent before the Broker ran (ENTITY_SNAPSHOT_BROKER_HTTP_ERROR). The POST now names the App, like the
 # Maintenance App 0.5.1, the Scout and the Observer. Keep it equal to config.yaml ``version``.
-APP_VERSION: Final = "0.2.39"
+APP_VERSION: Final = "0.2.40"
 USER_AGENT: Final = f"house-brain-engineering-inspector/{APP_VERSION}"
 OPTIONS_PATH: Final = Path("/data/options.json")
 APP_DIR: Final = Path(__file__).resolve().parent
@@ -79,7 +79,7 @@ KEY_RE: Final = re.compile(r"\A[\x21-\x7e]{32,512}\Z")
 # this pattern exactly (UTC "Z" stamps, so no "+" that a query string would turn into a space) and every id in it must
 # be on the embedded read policy's history_list. One read per 5-minute cycle (288/day), REST, so no extra websocket.
 HISTORY_WINDOW_S: Final = 86400
-MAX_HISTORY_IDS: Final = 40   # 0.2.31 (owner pop-up "Raise cap to 40 now"; read policy 1.15.0 has 31 ids, 1,148 path chars;
+MAX_HISTORY_IDS: Final = 60   # 0.2.31 (owner pop-up "Raise cap to 40 now"; read policy 1.15.0 has 31 ids, 1,148 path chars;
 # 0.2.32: read policy 1.16.0 adds sensor.house_brain_family_cause, 32 ids;
 # 0.2.33: read policy 1.17.0 adds input_boolean.spa_stop_pending and sensor.jandy_onetouch_recovery_observer, 34 ids);
 # 0.2.16 was 32. The path bound (4096 chars) still holds: 40 ids at the current ~37-char average is ~1.5k chars.

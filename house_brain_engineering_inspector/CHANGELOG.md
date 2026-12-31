@@ -4,6 +4,12 @@ Plain-words notes for each version of this App, newest first. Home Assistant sho
 
 The Engineering Inspector is a read-only helper. It reads the house's sensor values, removes private details, and sends a short summary so the AI helpers can see how the house is doing. It reads and reports; it does not control or switch anything.
 
+## 0.2.40 — 2026-12-30
+
+**What changed:** The AI helpers can now read the last 24 hours of changes for 17 more weather values: the 13 weather advisory sensors (hb_weather_*) plus the garden Bluetooth link, the patio Bluetooth link, Weather Underground publishing and the quality of your own weather station. The history list (history_list) grows from 35 to 52 entries, and the limit (MAX_HISTORY_IDS) from 40 to 60.
+**Why it helps:** After a hot afternoon or a gap in readings, an AI can look back to see whether the yard ran hotter than the neighbors, whether dew point drifted, or when a Bluetooth sensor stopped reporting.
+**Anything to watch:** Only these named weather and status values are added. The same privacy filter applies, and this App still only reads and reports; it does not switch anything.
+
 ## 0.2.39 — 2026-12-27
 
 **What changed:** The AI helpers can now see which House Brain Apps are running and which are not, for example Water AI and House Health AI. Until now they saw only each App's version number, and a line that was cut off with "+6 more". Uses read rules version 1.20.0.

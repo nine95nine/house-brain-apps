@@ -1,6 +1,6 @@
 # House Brain Engineering Inspector
 
-Version 0.2.39. The house's read-only "eyes" for the owner's AI helpers.
+Version 0.2.40. The house's read-only "eyes" for the owner's AI helpers.
 
 ## What it does
 
@@ -21,7 +21,7 @@ read. The only thing it sends out is the snapshot, and only to the address in it
   from Systems AI's list, which Maintenance passes on at most every 30 minutes; `digest_at` says how old it is, and a
   list older than two hours reads "not shown". Systems AI
   itself, the Family Map and the pool bridge are not on that list.
-- **Up to 24 hours of changes** for a short list of sensors (at most 40).
+- **Up to 24 hours of changes** for a short list of sensors (at most 60). From 0.2.40 this includes the 13 weather advisory sensors (hb_weather_*) and the garden and patio Bluetooth, Weather Underground publishing and own-station quality statuses.
 - **Bluetooth health:** the name, type and free slots of each scanner. No device addresses.
 - **Storage health** (read once an hour): operating system version, disk space, and whether Home Assistant calls the
   system healthy.
